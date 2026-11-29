@@ -1,0 +1,777 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Lentille gravitationnelle</title>
+<meta name="description" content="Schéma 3D interactif d'une lentille gravitationnelle : une masse au premier plan dévie la lumière d'une galaxie lointaine. Arcs, anneau d'Einstein, croix d'Einstein, matière noire, et microlentille avec sa courbe de lumière et le pic d'une planète. Exemples : Abell 1689, SMACS 0723, Q2237+0305.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, textureHalo, legende, faisceau, alea, textures, halo } from "../commun/schema.js";
+
+// ---------- Échelle ----------
+// Schéma non à l'échelle : la galaxie lointaine, la lentille et la Terre sont alignées sur l'axe X,
+// la lentille à mi-chemin (D unités de chaque côté). Les angles sont exprimés en rayons d'anneau
+// d'Einstein (θE) : dans le plan de la lentille, 1 θE vaut R3 unités, R3 grandissant avec la masse.
+// Les calculs (images, éclat) suivent l'équation des lentilles ; seuls les angles sont exagérés.
+const D = 13;
+const F = 2.4;              // demi-champ de l'image calculée, en θE
+const N = 200;              // résolution de l'image calculée (pixels de côté)
+const R_SOURCE = 0.9;       // rayon de la galaxie lointaine dans le schéma (unités 3D)
+const Q_ALLONGEE = 0.55;    // rapport des axes de la lentille allongée
+const PHI_SOURCE = 20 * Math.PI / 180; // direction du décalage de la source sur le ciel
+const R_AMAS = 3e12;        // au-delà de cette masse, la lentille est dessinée comme un amas
+
+// microlentille : étoile-lentille de 0,3 M☉ à 4 kpc devant une étoile du bulbe à 8 kpc
+const R3M = 2.2;            // rayon de l'anneau de l'étoile-lentille dans le schéma
+const TE = 20;              // durée de traversée d'un rayon d'anneau (jours)
+const Q_PLANETE = 1e-3, S_PLANETE = 1.3; // planète de la masse de Saturne, à 1,3 rayon d'anneau
+// la planète est placée pour que l'étoile lointaine passe sur sa zone d'influence quand l'écart vaut 0,3
+const C_PLANETE = S_PLANETE - 1 / S_PLANETE;
+const PHI_PLANETE = Math.atan2(0.3, Math.sqrt(C_PLANETE ** 2 - 0.09));
+
+const EXEMPLES = {
+  croix: {
+    nom: "Croix d'Einstein", de: "de la croix d'Einstein", masse: 1.5e10, theta: 0.9, allongee: true, align: 0.06, source: "quasar",
+    sousTitre: "Exemple : croix d'Einstein (Q2237+0305), dans Pégase",
+    chiffres: "Galaxie spirale à ≈ 500 millions d'années-lumière · ≈ 1,5 × 10¹⁰ M☉ dans l'anneau · quasar dont la lumière est partie il y a ≈ 10 milliards d'années · 4 images dans un carré de 1,6″ · découverte en 1985 (Huchra)",
+  },
+  a1689: {
+    nom: "Abell 1689", de: "d'Abell 1689", masse: 1.9e14, theta: 45, allongee: false, align: 0.22, source: "galaxie",
+    sousTitre: "Exemple : amas Abell 1689, dans la Vierge",
+    chiffres: "Lumière partie il y a ≈ 2,2 milliards d'années · ≈ 2 × 10¹⁴ M☉ dans l'anneau · anneau de ≈ 45″ de rayon, l'un des plus grands connus · plus de 100 images d'une trentaine de galaxies (Hubble, 2002)",
+  },
+  smacs: {
+    nom: "SMACS 0723", de: "de SMACS 0723", masse: 8.7e13, theta: 24, allongee: true, align: 0.3, source: "galaxie",
+    sousTitre: "Exemple : amas SMACS 0723, premier champ profond de James Webb",
+    chiffres: "Lumière partie il y a ≈ 4,6 milliards d'années · ≈ 9 × 10¹³ M☉ à moins de 420 000 années-lumière du centre · image du 11 juillet 2022 : 12,5 h de pose, sur un champ grand comme un grain de sable tenu à bout de bras",
+  },
+};
+
+// ---------- État ----------
+let mode = "forte";
+let ex = EXEMPLES.a1689;              // exemple de référence (distances, type de source)
+let logM = Math.log10(ex.masse);
+let alignForte = ex.align, alignMicro = 0.3;
+let typeSource = ex.source;
+let sale = true;                      // image et rayons à recalculer
+
+// ---------- Mise en forme des nombres ----------
+const nb = (x, chiffres = 2) => x.toLocaleString("fr-FR", { maximumSignificantDigits: chiffres });
+function sci(x) {
+  let e = Math.floor(Math.log10(x)), m = Math.round(x / 10 ** e * 10) / 10;
+  if (m >= 10) { m /= 10; e++; }
+  const exp = String(e).replace(/[-0-9]/g, (c) => "⁻⁰¹²³⁴⁵⁶⁷⁸⁹"["-0123456789".indexOf(c)]);
+  return `${m === 1 ? "" : nb(m) + " × "}10${exp}`;
+}
+const fmtMasse = (m) => `${sci(m)} M☉`;
+const fmtAngle = (a) => (a < 60 ? `${nb(a)}″` : `${nb(a / 60)}′`);
+
+// ---------- Grandeurs de la lentille forte ----------
+const masse = () => 10 ** logM;
+const thetaE = () => ex.theta * Math.sqrt(masse() / ex.masse);   // rayon de l'anneau (secondes d'arc)
+const R3 = () => 1.1 + 0.5 * (logM - 10);                         // 1 θE dans le schéma
+const q = () => (S.state.allongee ? Q_ALLONGEE : 1);
+const RS = () => R_SOURCE / (2 * R3());                           // rayon de la galaxie lointaine, en θE
+const estAmas = () => masse() >= R_AMAS;
+const exempleCourant = () => Object.values(EXEMPLES).find((e) => Math.abs(Math.log10(e.masse) - logM) < 0.005);
+
+// ---------- Équation des lentilles ----------
+// Déviation (en θE) d'une lentille isotherme : ronde (q = 1) ou elliptique, grand axe vertical
+// (modèle « SIE », normalisé pour que l'anneau moyen fasse 1 θE). La source vue en β = θ − α(θ).
+function deviation(u, v, qq, out) {
+  if (qq > 0.999) {
+    const r = Math.hypot(u, v) || 1e-9;
+    out[0] = u / r; out[1] = v / r; return;
+  }
+  const x = v, y = u; // x : grand axe
+  const f = Math.sqrt(1 - qq * qq), k = Math.sqrt(qq) / f, psi = Math.hypot(qq * x, y) || 1e-9;
+  out[1] = k * Math.atan(f * x / psi);
+  out[0] = k * Math.atanh(f * y / psi);
+}
+
+// Profil de lumière de la source (θE), écrit dans c = [r, g, b]
+const INCL = 0.72, ROT = 0.5;
+function profilGalaxie(pu, pv, c) { // en rayons de la galaxie
+  const x = pu * Math.cos(ROT) + pv * Math.sin(ROT), y = (-pu * Math.sin(ROT) + pv * Math.cos(ROT)) / INCL;
+  const r = Math.hypot(x, y);
+  if (r > 1.4) { c[0] = c[1] = c[2] = 0; return; }
+  const coeur = Math.exp(-((r / 0.16) ** 2));
+  const bras = 0.5 + 0.5 * Math.cos(2 * Math.atan2(y, x) - 6 * Math.log(r + 0.08));
+  const bord = r < 1.1 ? 1 : 1 - (r - 1.1) / 0.3;
+  const disque = Math.exp(-r / 0.32) * (0.2 + 0.8 * bras * bras * bras) * bord;
+  c[0] = 1.25 * coeur + 0.85 * disque; c[1] = 1.12 * coeur + 0.92 * disque; c[2] = 0.85 * coeur + 1.05 * disque;
+}
+function profil(du, dv, c) {
+  if (typeSource === "quasar") {
+    const r2 = du * du + dv * dv, p = 3 * Math.exp(-r2 / 0.0016), h = 0.25 * Math.exp(-Math.sqrt(r2) / 0.1);
+    c[0] = p + 0.9 * h; c[1] = 0.97 * p + 0.9 * h; c[2] = 0.9 * p + h;
+    return;
+  }
+  const rs = RS();
+  profilGalaxie(du / rs, dv / rs, c);
+}
+
+// Images ponctuelles de la source (centre) : minima de |β(θ) − βs| puis méthode de Newton
+function trouverImages(bu, bv, qq) {
+  const a = [0, 0];
+  const Fn = (u, v, o) => { deviation(u, v, qq, a); o[0] = u - a[0] - bu; o[1] = v - a[1] - bv; return o; };
+  const n = 90, L = 2.8, h = 2 * L / n, g = new Float32Array((n + 1) * (n + 1)), o = [0, 0];
+  for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) { Fn(-L + i * h, -L + j * h, o); g[j * (n + 1) + i] = o[0] * o[0] + o[1] * o[1]; }
+  const res = [], f0 = [0, 0], f1 = [0, 0], f2 = [0, 0];
+  for (let j = 1; j < n; j++) for (let i = 1; i < n; i++) {
+    const k = j * (n + 1) + i, v0 = g[k];
+    if (v0 > 0.08) continue;
+    let min = true;
+    for (let dj = -1; dj <= 1 && min; dj++) for (let di = -1; di <= 1; di++) if ((di || dj) && g[k + dj * (n + 1) + di] < v0) { min = false; break; }
+    if (!min) continue;
+    let u = -L + i * h, v = -L + j * h, ok = false, det = 1;
+    for (let it = 0; it < 40; it++) {
+      Fn(u, v, f0);
+      const e = 1e-5;
+      Fn(u + e, v, f1); Fn(u, v + e, f2);
+      const j11 = (f1[0] - f0[0]) / e, j21 = (f1[1] - f0[1]) / e, j12 = (f2[0] - f0[0]) / e, j22 = (f2[1] - f0[1]) / e;
+      det = j11 * j22 - j12 * j21;
+      if (Math.hypot(f0[0], f0[1]) < 1e-7) { ok = true; break; }
+      if (Math.abs(det) < 1e-12) break;
+      let du = (j22 * f0[0] - j12 * f0[1]) / det, dv = (-j21 * f0[0] + j11 * f0[1]) / det;
+      const l = Math.hypot(du, dv); if (l > 0.2) { du *= 0.2 / l; dv *= 0.2 / l; }
+      u -= du; v -= dv;
+    }
+    if (!ok || Math.hypot(u, v) < 0.03) continue;
+    if (res.some((r) => Math.hypot(r.u - u, r.v - v) < 0.02)) continue;
+    res.push({ u, v, mu: Math.abs(1 / det) });
+  }
+  return res;
+}
+
+// ---------- Schéma ----------
+const etroit = () => innerWidth < 760;
+const S = createSchema({
+  surtitre: "Support de formation · Gravitation",
+  titre: "Lentille gravitationnelle",
+  sousTitre: ex.sousTitre,
+  distanceMin: 4, distanceMax: 140,
+  apercu: { titre: "Vu depuis la Terre" },
+  commandes: [
+    { type: "curseur", id: "masse", label: "Masse de la lentille", min: 10, max: 15.5, pas: 0.01, valeur: logM,
+      format: (v) => fmtMasse(10 ** v), onInput: (v) => { logM = v; sale = true; } },
+    { type: "curseur", id: "alignement", label: "Alignement", min: 0, max: 1.4, pas: 0.01, valeur: alignForte,
+      format: (v) => (v < 0.005 ? "parfait" : `écart ${nb(v)}`),
+      onInput: (v) => { if (mode === "forte") alignForte = v; else alignMicro = Math.max(v, 0.02); sale = true; } },
+    { type: "raccourcis", id: "scene", label: "Scène", boutons: [
+      { id: "forte", label: "Lentille forte", onClick: () => choisirMode("forte") },
+      { id: "micro", label: "Microlentille", onClick: () => choisirMode("micro") },
+    ] },
+    { type: "raccourcis", id: "exemples", label: "Exemples", boutons: [
+      { id: "croix", label: "Croix d'Einstein", onClick: () => choisirExemple("croix") },
+      { id: "a1689", label: "Abell 1689", onClick: () => choisirExemple("a1689") },
+      { id: "smacs", label: "SMACS 0723", onClick: () => choisirExemple("smacs") },
+    ] },
+    { type: "bascule", id: "allongee", label: "Lentille allongée", actif: ex.allongee, onChange: () => { sale = true; } },
+    { type: "bascule", id: "matiere", label: "Matière noire", actif: false },
+    { type: "bascule", id: "mirages", label: "Mirages", actif: true },
+    { type: "bascule", id: "trajets", label: "Trajets lumière", actif: true },
+    { type: "bascule", id: "planete", label: "Planète", actif: true, onChange: () => { sale = true; } },
+  ],
+  vues: [
+    // sur téléphone (écran en hauteur), l'alignement source-lentille-Terre est dressé à la verticale
+    { id: "iso", label: "3/4", pos: () => (etroit() ? [24, 32, 104] : [23, 12, 27]), cible: () => (etroit() ? [1, 0, 0] : [2.5, -0.5, 0]), haut: () => (etroit() ? [-1, 0, 0] : [0, 1, 0]), exacte: true },
+    { id: "cote", label: "De côté", pos: () => (etroit() ? [0, 0.5, 110] : [3, 2.5, 40]), cible: () => (etroit() ? [0, 0, 0] : [3, 0, 0]), haut: () => (etroit() ? [-1, 0, 0] : [0, 1, 0]), exacte: true },
+    { id: "terre", label: "Depuis la Terre", pos: [D - 0.75, 0, 0], cible: [0, 0, 0], immersif: true, fov: () => fovTerre(), fovMin: 4, fovMax: 90 },
+  ],
+  intro: () => (mode === "forte" ? introForte() : introMicro()),
+});
+
+function introForte() {
+  return `
+    <div class="eyebrow">Le trajet de la lumière</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Une galaxie lointaine envoie sa lumière dans toutes les directions." },
+      { couleur: COULEURS.ambre, texte: "Une galaxie ou un amas massif, au premier plan, courbe l'espace-temps : la lumière qui passe à côté est déviée." },
+      { couleur: COULEURS.orange, texte: "Des rayons partis dans des directions différentes contournent la masse par plusieurs côtés et se rejoignent sur la Terre." },
+      { couleur: COULEURS.corail, texte: "On voit donc la galaxie plusieurs fois, étirée en arcs, en anneau ou en croix, et plus brillante." },
+    ])}
+    <p>Le curseur « Alignement » règle l'écart entre la galaxie lointaine et l'axe Terre-lentille, en rayons d'anneau. Un peu décalée, elle donne un arc et une contre-image ; pile derrière, un anneau ; derrière une lentille allongée, quatre images en croix.</p>
+    <p>C'est une conséquence directe de la <a class="voir" href="../courbure-espace-temps/">courbure de l'espace-temps</a>, celle que l'éclipse de 1919 a mesurée près du Soleil. Elle sert à peser les amas, matière noire comprise, et à grossir des galaxies trop lointaines pour être vues autrement.</p>
+    <p class="spec">Ce n'est pas une loupe : la déviation est la plus forte près du centre et diminue en s'éloignant, il n'y a donc pas de foyer. Toutes les couleurs sont déviées de la même façon. Le pied d'un verre à vin posé devant une lampe donne le même genre d'arcs. Distances raccourcies, angles très exagérés.</p>`;
+}
+function introMicro() {
+  return `
+    <div class="eyebrow">Une étoile passe devant une autre</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Une étoile lointaine, vers le centre de la Voie lactée, brille normalement." },
+      { couleur: COULEURS.ambre, texte: "Une étoile plus proche, souvent une naine rouge trop faible pour être vue, passe presque devant elle." },
+      { couleur: COULEURS.orange, texte: "Sa masse dévie la lumière en deux images trop proches pour être séparées : l'étoile lointaine semble s'éclairer pendant quelques semaines, puis redevient normale." },
+      { couleur: COULEURS.corail, texte: "Si l'étoile proche a une planète, celle-ci ajoute un pic bref, de quelques heures à quelques jours." },
+    ])}
+    <p>Le curseur « Alignement » règle à quelle distance du centre de l'anneau passe l'étoile lointaine, en rayons d'anneau : plus elle passe près, plus le pic est haut. L'encart trace la courbe de lumière qu'on mesure depuis la Terre.</p>
+    <p class="spec">Les relevés OGLE, MOA et KMTNet surveillent des centaines de millions d'étoiles vers le centre de la Voie lactée. Environ une sur un million est amplifiée à un instant donné : ils en suivent ≈ 3 000 par an.</p>`;
+}
+
+// ---------- Groupes des deux scènes ----------
+const groupeForte = new THREE.Group(), groupeMicro = new THREE.Group();
+S.scene.add(groupeForte, groupeMicro);
+const hasard = alea(2237);
+const gauss = () => Math.sqrt(-2 * Math.log(hasard() + 1e-12)) * Math.cos(2 * Math.PI * hasard());
+function nuage(pos, col, taille) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+  const p = new THREE.Points(g, new THREE.PointsMaterial({ size: taille, map: textureHalo(), vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  p.frustumCulled = false;
+  return p;
+}
+const cAmbre = new THREE.Color(COULEURS.ambre), cEtoile = new THREE.Color(COULEURS.etoile), cOrange = new THREE.Color(COULEURS.orange);
+const invisible = (geo) => mesh(geo, M.lumineux(0x000000, 0));
+
+// ---------- Galaxie lointaine (position réelle) ----------
+const sourcePart = S.part("source", "Galaxie lointaine", { etiquette: false, parent: groupeForte,
+  texte: "Une galaxie ordinaire, bien plus loin que la lentille. Sa lumière part dans toutes les directions ; seuls les rayons déviés par la masse au premier plan arrivent sur la Terre. Elle paraît déformée, dédoublée et souvent bien plus brillante : la lentille sert de télescope naturel pour voir les galaxies les plus lointaines.",
+  chiffres: "Premier champ profond de James Webb (2022) : des galaxies dont la lumière est partie il y a plus de 13 milliards d'années · Earendel (Hubble, 2022) : sans doute l'étoile isolée la plus lointaine connue, lumière partie il y a 12,9 milliards d'années, visible seulement parce que l'amas WHL0137-08 la grossit (des dizaines à des milliers de fois selon les études)",
+});
+const sourceGrp = new THREE.Group();
+const modeleGalaxieSource = (() => {
+  const pos = [], col = [], c = [0, 0, 0];
+  while (pos.length < 1800 * 3) {
+    const pu = (hasard() * 2 - 1) * 1.4, pv = (hasard() * 2 - 1) * 1.4;
+    profilGalaxie(pu, pv, c);
+    const l = (c[0] + c[1] + c[2]) / 3.3;
+    if (hasard() > l) continue;
+    pos.push(gauss() * 0.03, pv * R_SOURCE, -pu * R_SOURCE);
+    const k = 0.55 / Math.max(c[0], c[1], c[2]);
+    col.push(c[0] * k, c[1] * k, c[2] * k);
+  }
+  return nuage(pos, col, 0.11);
+})();
+const modeleQuasar = new THREE.Group();
+modeleQuasar.add(halo(COULEURS.etoile, 1.3), mesh(new THREE.SphereGeometry(0.1, 16, 12), M.lumineux(COULEURS.etoile)));
+sourceGrp.add(modeleGalaxieSource, modeleQuasar, invisible(new THREE.SphereGeometry(0.8, 16, 12)));
+S.add(sourcePart, sourceGrp);
+const etiqSource = S.label("Galaxie lointaine (position réelle)", () => sourceGrp.position.clone().add(new THREE.Vector3(0, 1.05, 0)), { partId: "source", visible: () => mode === "forte" && sourcePart.group.visible });
+
+// ---------- Masse au premier plan (galaxie ou amas), à l'échelle 1 θE ----------
+const lentillePart = S.part("lentille", "Galaxie au premier plan", { etiquette: false, parent: groupeForte });
+const lentilleModele = new THREE.Group();
+const modeleGalaxie = (() => {
+  const pos = [], col = [];
+  for (let i = 0; i < 1500; i++) {
+    const s = i < 600 ? 0.09 : 0.26;
+    pos.push(gauss() * s, gauss() * s, gauss() * s);
+    const c = cAmbre.clone().lerp(cEtoile, hasard() * 0.5).multiplyScalar(i < 600 ? 0.6 : 0.4);
+    col.push(c.r, c.g, c.b);
+  }
+  return nuage(pos, col, 0.1);
+})();
+// membres de l'amas (u horizontal sur le ciel, v vertical, w éclat, s taille), en θE
+const MEMBRES = [{ x: 0, u: 0, v: 0, w: 1.6, s: 0.1 }];
+for (let i = 0; i < 27; i++) MEMBRES.push({ x: gauss() * 0.5, u: gauss() * 0.55, v: gauss() * 0.55, w: 0.3 + hasard() * 0.5, s: 0.035 + hasard() * 0.04 });
+const modeleAmas = (() => {
+  const pos = [], col = [];
+  for (const m of MEMBRES) {
+    const n = Math.round(30 + 70 * m.w);
+    for (let i = 0; i < n; i++) {
+      pos.push(m.x + gauss() * m.s, m.v + gauss() * m.s, -m.u + gauss() * m.s);
+      const c = (hasard() < 0.3 ? cOrange : cAmbre).clone().lerp(cEtoile, hasard() * 0.4).multiplyScalar(0.55);
+      col.push(c.r, c.g, c.b);
+    }
+  }
+  return nuage(pos, col, 0.08);
+})();
+lentilleModele.add(modeleGalaxie, modeleAmas, invisible(new THREE.SphereGeometry(0.45, 16, 12)));
+S.add(lentillePart, lentilleModele);
+const etiqLentille = S.label("", () => new THREE.Vector3(0, -(estAmas() ? 1.05 : 0.6) * R3() / Math.sqrt(q()) - 0.35, 0), { partId: "lentille", visible: () => mode === "forte" });
+
+// ---------- Matière noire (halo invisible) ----------
+const haloPart = S.part("halo", "Matière noire", { etiquette: false, parent: groupeForte,
+  texte: "La masse mesurée par la lentille dépasse de loin celle des étoiles et du gaz visibles. Le reste, invisible, est la matière noire : elle n'émet aucune lumière, mais elle courbe l'espace-temps comme le reste. En 2006, l'amas de la Balle a montré que la masse mesurée ainsi ne se trouve pas là où est le gaz chaud : un argument fort en faveur de la matière noire.",
+  chiffres: "Dans un amas : ≈ 85 % de matière noire, ≈ 13 % de gaz très chaud, ≈ 2 % d'étoiles · c'est l'effet de lentille qui permet de cartographier cette masse invisible",
+});
+const matHalo = M.air(0xb7a6dc, 0.13);
+matHalo.side = THREE.BackSide; // on clique la lentille au travers du halo
+const haloMesh = S.add(haloPart, mesh(new THREE.SphereGeometry(1, 48, 24), matHalo));
+const etiqHalo = S.label("Matière noire", () => new THREE.Vector3(0, haloMesh.scale.y * 0.82, -haloMesh.scale.z * 0.5), { partId: "halo", visible: () => S.state.matiere && mode === "forte" });
+
+// ---------- Anneau d'Einstein (dans le plan de la lentille) ----------
+const anneauPart = S.part("anneau", "Anneau d'Einstein", { etiquette: false, parent: groupeForte,
+  texte: "Si la galaxie lointaine est pile derrière la lentille, sa lumière contourne la masse de tous les côtés à la fois : on la voit étalée en un cercle, l'anneau d'Einstein. Son rayon ne dépend que de la masse et des distances : le mesurer, c'est peser la lentille. Einstein l'a calculé en 1936 en le jugeant impossible à observer ; le premier a été découvert en 1988, en ondes radio.",
+});
+let r3Anneau = -1;
+function construireAnneau() {
+  const r = R3();
+  if (Math.abs(r - r3Anneau) < 1e-4) return;
+  r3Anneau = r;
+  S.viderElement(anneauPart);
+  const n = 40;
+  for (let i = 0; i < n; i++) {
+    const g = new THREE.TorusGeometry(r, 0.03, 6, 6, Math.PI / n).rotateZ(i * 2 * Math.PI / n).rotateY(Math.PI / 2);
+    S.add(anneauPart, mesh(g, M.lumineux(COULEURS.orange, 0.55)));
+  }
+}
+const etiqAnneau = S.label("Anneau d'Einstein", () => new THREE.Vector3(0, R3() * 0.71, R3() * 0.71), { partId: "anneau", visible: () => mode === "forte" });
+
+// ---------- Mirages : l'image calculée, posée là où l'observateur croit voir la galaxie ----------
+const miragesPart = S.part("mirages", "Images vues depuis la Terre", { etiquette: false, parent: groupeForte });
+const cvMirage = document.createElement("canvas"); cvMirage.width = cvMirage.height = N;
+const texMirage = new THREE.CanvasTexture(cvMirage); texMirage.colorSpace = THREE.SRGBColorSpace;
+const lumMirage = new Float32Array(N * N);
+const planMirage = mesh(new THREE.PlaneGeometry(1, 1).rotateY(Math.PI / 2),
+  new THREE.MeshBasicMaterial({ map: texMirage, transparent: true, depthWrite: false, toneMapped: false, side: THREE.DoubleSide,
+    // lumière ajoutée au fond ; l'opacité suit l'éclat, pour ne pas masquer le fond de page là où l'image est noire
+    blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneFactor, blendSrcAlpha: THREE.OneFactor, blendDstAlpha: THREE.OneMinusSrcAlphaFactor }), -D + 0.04, 0, 0);
+// seules les parties éclairées de l'image sont cliquables
+planMirage.raycast = function (rc, hits) {
+  const tmp = [];
+  THREE.Mesh.prototype.raycast.call(this, rc, tmp);
+  for (const h of tmp) {
+    const i = Math.min(N - 1, Math.floor(h.uv.x * N)), j = Math.min(N - 1, Math.floor((1 - h.uv.y) * N));
+    if (lumMirage[j * N + i] > 0.1) hits.push(h);
+  }
+};
+S.add(miragesPart, planMirage);
+const prolongements = new THREE.LineSegments(new THREE.BufferGeometry(),
+  new THREE.LineDashedMaterial({ color: COULEURS.etoile, transparent: true, opacity: 0.4, dashSize: 0.35, gapSize: 0.3, depthWrite: false }));
+groupeForte.add(prolongements);
+let rayonMirageMax = 1;
+const etiqMirages = S.label("Images vues depuis la Terre", () => new THREE.Vector3(-D, 2 * R3() * rayonMirageMax + 0.5, 0), { partId: "mirages", visible: () => S.state.mirages && mode === "forte" });
+
+// ---------- Terre ----------
+const terrePart = S.part("terre", "Observateur sur Terre", { etiquette: false });
+const terre = S.add(terrePart, mesh(new THREE.SphereGeometry(0.45, 48, 24), M.astre(textures.terre()), D, 0, 0));
+S.label("Terre", () => new THREE.Vector3(D, 0.85, 0), { partId: "terre" });
+
+// ---------- Microlentille ----------
+const etoileSourcePart = S.part("etoileSource", "Étoile lointaine", { etiquette: false, parent: groupeMicro,
+  texte: "Une étoile ordinaire du bulbe, au centre de la Voie lactée. Rien ne change pour elle : c'est sa lumière qui est concentrée vers nous pendant que l'autre étoile passe devant. Elle s'éclaire du même facteur dans toutes les couleurs, ce qui distingue l'événement d'une étoile variable.",
+  chiffres: "Distance ≈ 26 000 années-lumière · éclat ×1,34 quand elle passe à 1 rayon d'anneau du centre, ×10 à 0,1 rayon",
+});
+const haloSource = halo(COULEURS.etoile, 1.3);
+const etoileSource = new THREE.Group();
+etoileSource.add(haloSource, mesh(new THREE.SphereGeometry(0.22, 24, 16), M.lumineux(COULEURS.etoile)));
+etoileSource.position.set(-D, 0, 0);
+S.add(etoileSourcePart, etoileSource);
+const enMicro = () => mode === "micro";
+S.label("Étoile lointaine", () => new THREE.Vector3(-D, 0.95, 0), { partId: "etoileSource", visible: enMicro });
+
+const lentilleEtoilePart = S.part("etoileLentille", "Étoile-lentille", { etiquette: false, parent: groupeMicro,
+  texte: "Une étoile plus proche, souvent une naine rouge trop faible pour être vue. Sa masse forme un anneau d'Einstein minuscule : les deux images de l'étoile lointaine sont trop proches pour être séparées, on ne voit qu'un point qui s'éclaire puis s'éteint. La durée de l'événement renseigne sur sa masse.",
+  chiffres: "Ici : naine rouge de 0,3 M☉ à ≈ 13 000 années-lumière · anneau de ≈ 0,5 milliseconde d'arc, soit ≈ 2 UA à sa distance · ≈ 20 jours pour parcourir un rayon d'anneau",
+});
+const etoileLentille = new THREE.Group();
+etoileLentille.add(halo(COULEURS.orange, 1.0), mesh(new THREE.SphereGeometry(0.26, 24, 16), M.lumineux(COULEURS.orange)));
+S.add(lentilleEtoilePart, etoileLentille);
+S.label("Étoile-lentille (naine rouge)", () => etoileLentille.position.clone().add(new THREE.Vector3(0, -0.75, 0)), { partId: "etoileLentille", visible: enMicro });
+
+const planetePart = S.part("planete", "Planète", { etiquette: false, parent: groupeMicro,
+  texte: "Une planète autour de l'étoile-lentille forme sa propre petite lentille. Quand l'étoile lointaine passe près d'elle, la courbe de lumière montre un pic bref, de quelques heures à quelques jours. Cette méthode trouve des planètes froides, loin de leur étoile, et même des planètes errantes, sans étoile.",
+  chiffres: "Ici : une planète de la masse de Saturne, à ≈ 3 UA de son étoile · premières découvertes : OGLE-2003-BLG-235Lb (2004) et OGLE-2005-BLG-390Lb (2006, ≈ 5,5 masses terrestres) · plus de 200 planètes trouvées ainsi",
+});
+const matPlanete = M.astre(null); matPlanete.color.set(0xd8c08a);
+const planete = S.add(planetePart, mesh(new THREE.SphereGeometry(0.13, 24, 16), matPlanete));
+S.label("Planète", () => planete.position.clone().add(new THREE.Vector3(0, 0.45, 0)), { partId: "planete", visible: () => S.state.planete && mode === "micro" });
+
+const anneauMicroPart = S.part("anneauMicro", "Anneau d'Einstein de l'étoile", { etiquette: false, parent: groupeMicro,
+  texte: "Le rayon de l'anneau de l'étoile-lentille donne l'échelle de tout l'événement : plus l'étoile lointaine passe près de son centre, plus elle s'éclaire. On le voit ici en grand ; depuis la Terre, il ne mesure qu'une demi-milliseconde d'arc, 2 000 fois moins que le plus fin détail que la turbulence laisse voir (≈ 1″).",
+  chiffres: "Éclat = (u² + 2) / (u √(u² + 4)), u = distance au centre de l'anneau en rayons d'anneau",
+});
+const anneauMicro = new THREE.Group();
+for (let i = 0; i < 36; i++) anneauMicro.add(mesh(new THREE.TorusGeometry(R3M, 0.025, 6, 6, Math.PI / 36).rotateZ(i * Math.PI / 18).rotateY(Math.PI / 2), M.lumineux(COULEURS.orange, 0.55)));
+S.add(anneauMicroPart, anneauMicro);
+S.label("Anneau d'Einstein", () => anneauMicro.position.clone().add(new THREE.Vector3(0, R3M * 0.71, R3M * 0.71)), { partId: "anneauMicro", visible: () => mode === "micro" });
+
+// trajectoire de l'étoile-lentille et orbite (projetée) de la planète
+const matTirets = () => new THREE.LineDashedMaterial({ color: COULEURS.etoile, transparent: true, opacity: 0.3, dashSize: 0.3, gapSize: 0.25, depthWrite: false });
+const trajectoire = new THREE.Line(new THREE.BufferGeometry(), matTirets());
+const orbite = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(Array.from({ length: 96 }, (_, i) => {
+  const a = i / 96 * 2 * Math.PI; return new THREE.Vector3(0, Math.sin(a) * S_PLANETE * R3M, Math.cos(a) * S_PLANETE * R3M);
+})), matTirets());
+orbite.computeLineDistances();
+groupeMicro.add(trajectoire, orbite);
+
+// ---------- Rayons ----------
+const rayons = faisceau(0.6, 0.4, 128);
+S.scene.add(rayons.group);
+const FIN = new THREE.Vector3(D - 0.45, 0, 0);
+const versPlan = (u, v, x, echelle) => new THREE.Vector3(x, v * echelle, -u * echelle); // (u, v) sur le ciel -> 3D
+
+// ---------- Image calculée (lentille forte) ----------
+const imgSrc = new Float32Array(N * N * 3);   // lumière de la source, déviée
+const imgLentille = new Float32Array(N * N * 3);
+let flux0 = 1, cleFlux0 = "", cleLentille = "";
+let calc = { images: [], couverture: 0, eclat: 1, etat: null };
+
+function calculerFlux0() { // éclat de la source sans lentille, sur la même grille
+  const cle = typeSource + (typeSource === "galaxie" ? RS().toFixed(4) : "");
+  if (cle === cleFlux0) return;
+  cleFlux0 = cle;
+  const c = [0, 0, 0], px = 2 * F / N;
+  let s = 0;
+  for (let j = 0; j < 2 * N; j++) for (let i = 0; i < 2 * N; i++) {
+    profil(-F + (i + 0.5) * px / 2, F - (j + 0.5) * px / 2, c); s += c[0] + c[1] + c[2];
+  }
+  flux0 = s / 4;
+}
+function calculerLentille() { // lumière de la galaxie ou de l'amas au premier plan (encart seulement)
+  const qq = q(), amas = estAmas(), cle = qq + "|" + amas;
+  if (cle === cleLentille) return;
+  cleLentille = cle;
+  const sq = Math.sqrt(qq), px = 2 * F / N;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const u = -F + (i + 0.5) * px, v = F - (j + 0.5) * px;
+    let l = 0;
+    if (!amas) {
+      const re = Math.hypot(u / sq, v * sq);
+      l = 0.9 * Math.exp(-re / 0.07) + 0.3 * Math.exp(-re / 0.25);
+    } else {
+      for (const m of MEMBRES) l += 0.3 * m.w * Math.exp(-Math.hypot(u - m.u * sq, v - m.v / sq) / (m.s * 0.8));
+    }
+    const k = (j * N + i) * 3;
+    imgLentille[k] = l; imgLentille[k + 1] = 0.74 * l; imgLentille[k + 2] = 0.4 * l;
+  }
+}
+function calculer() {
+  const qq = q(), bu = alignForte * Math.cos(PHI_SOURCE), bv = alignForte * Math.sin(PHI_SOURCE);
+  calculerFlux0(); calculerLentille();
+  const a = [0, 0], c = [0, 0, 0], px = 2 * F / N;
+  let flux = 0, lmax = 0;
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    let r = 0, g = 0, b = 0;
+    for (let s = 0; s < 4; s++) {
+      const u = -F + (i + 0.25 + 0.5 * (s & 1)) * px, v = F - (j + 0.25 + 0.5 * (s >> 1)) * px;
+      deviation(u, v, qq, a);
+      profil(u - a[0] - bu, v - a[1] - bv, c);
+      r += c[0]; g += c[1]; b += c[2];
+    }
+    const k = (j * N + i) * 3;
+    imgSrc[k] = r / 4; imgSrc[k + 1] = g / 4; imgSrc[k + 2] = b / 4;
+    const l = (r + g + b) / 4;
+    flux += l; lmax = Math.max(lmax, l);
+  }
+  // part de l'anneau couverte de lumière (72 secteurs, entre 0,55 et 1,6 θE)
+  const sect = new Float32Array(72);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const u = -F + (i + 0.5) * px, v = F - (j + 0.5) * px, r = Math.hypot(u, v);
+    if (r < 0.55 || r > 1.6) continue;
+    const s = Math.min(71, Math.floor((Math.atan2(v, u) + Math.PI) / (2 * Math.PI) * 72)), k = (j * N + i) * 3;
+    sect[s] = Math.max(sect[s], imgSrc[k] + imgSrc[k + 1] + imgSrc[k + 2]);
+  }
+  const couverture = sect.filter((x) => x > 0.12 * lmax).length / 72;
+  const images = trouverImages(bu, bv, qq);
+  calc = { images, couverture, eclat: flux / flux0, bu, bv, etat: null };
+  calc.etat = etatImage();
+}
+function etatImage() {
+  const n = calc.images.length;
+  if (calc.couverture > 0.9) return { code: "anneau", titre: "Anneau d'Einstein", texte: "La source est presque pile derrière la lentille : sa lumière arrive de tous les côtés et forme un cercle." };
+  if (n >= 4) return { code: "croix", titre: "Quatre images en croix", texte: "La lentille allongée sépare la source en quatre images, disposées en croix autour d'elle." };
+  if (n >= 2) return { code: "arc", titre: "Un arc et une contre-image", texte: "La source, un peu décalée, est vue deux fois : un arc étiré du côté où elle se trouve, une image plus petite de l'autre côté." };
+  return { code: "simple", titre: "Une seule image", texte: "La source est trop décalée : une seule image, à peine déformée et un peu plus brillante." };
+}
+
+// tons : la lumière s'additionne puis est ramenée entre 0 et 1
+const ton = (x) => 1 - Math.exp(-1.5 * x);
+const cvEncart = document.createElement("canvas"); cvEncart.width = cvEncart.height = N;
+function peindre() {
+  const ctxM = cvMirage.getContext("2d"), ctxE = cvEncart.getContext("2d");
+  const im = ctxM.createImageData(N, N), ie = ctxE.createImageData(N, N);
+  for (let p = 0; p < N * N; p++) {
+    const k = p * 3, o = p * 4;
+    const r = ton(imgSrc[k]), g = ton(imgSrc[k + 1]), b = ton(imgSrc[k + 2]);
+    im.data[o] = r * 255; im.data[o + 1] = g * 255; im.data[o + 2] = b * 255; im.data[o + 3] = Math.max(r, g, b) * 255;
+    lumMirage[p] = (r + g + b) / 3;
+    ie.data[o] = ton(imgSrc[k] + imgLentille[k]) * 255; ie.data[o + 1] = ton(imgSrc[k + 1] + imgLentille[k + 1]) * 255;
+    ie.data[o + 2] = ton(imgSrc[k + 2] + imgLentille[k + 2]) * 255; ie.data[o + 3] = 255;
+  }
+  ctxM.putImageData(im, 0, 0); ctxE.putImageData(ie, 0, 0);
+  texMirage.needsUpdate = true;
+}
+
+// ---------- Mise à jour de la scène « lentille forte » ----------
+
+function majForte() {
+  const r3 = R3(), qq = q(), sq = Math.sqrt(qq), amas = estAmas();
+  modeleGalaxie.visible = !amas; modeleAmas.visible = amas;
+  lentilleModele.scale.set(r3, r3 / sq, r3 * sq);
+  const kh = amas ? 1.5 : 1.7;
+  haloMesh.scale.set(r3 * kh, r3 * kh / sq, r3 * kh * sq);
+  construireAnneau();
+  modeleGalaxieSource.visible = typeSource === "galaxie"; modeleQuasar.visible = typeSource === "quasar";
+  calculer();
+  peindre();
+  const { bu, bv } = calc;
+  sourceGrp.position.copy(versPlan(bu, bv, -D, 2 * r3));
+  planMirage.scale.set(1, 4 * r3 * F, 4 * r3 * F);
+  // rayons : source → point de passage dans le plan de la lentille → Terre ; prolongés en tirets jusqu'à l'image vue
+  let points = calc.images.map((im) => [im.u, im.v]);
+  if (calc.etat.code === "anneau" && qq > 0.999) {
+    const rr = 1 + Math.hypot(bu, bv);
+    points = Array.from({ length: 16 }, (_, i) => [Math.cos(i * Math.PI / 8) * rr, Math.sin(i * Math.PI / 8) * rr]);
+  }
+  rayonMirageMax = Math.max(1, ...points.map(([u, v]) => Math.hypot(u, v)));
+  const depart = sourceGrp.position.clone(), seg = [];
+  rayons.poser(points.map(([u, v]) => {
+    const p = versPlan(u, v, 0, r3);
+    seg.push(p, versPlan(u, v, -D, 2 * r3));
+    return { pts: [depart, p, FIN], cols: [COULEURS.etoile, COULEURS.ambre] };
+  }));
+  prolongements.geometry.dispose();
+  prolongements.geometry = new THREE.BufferGeometry().setFromPoints(seg);
+  prolongements.computeLineDistances();
+
+  majTextes();
+  encartSale = true;
+}
+
+function majTextes() {
+  const e = exempleCourant(), te = thetaE(), amas = estAmas();
+  lentillePart.nom = amas ? "Amas de galaxies" : "Galaxie au premier plan";
+  etiqLentille.el.textContent = lentillePart.nom;
+  lentillePart.texte = amas
+    ? "Un amas réunit des centaines de galaxies, du gaz très chaud et surtout de la matière noire. C'est la plus puissante des lentilles : ses arcs s'écartent de plusieurs dizaines de secondes d'arc. Mesurer ces arcs donne la masse de l'amas, toute sa masse, visible ou non."
+    : "Une galaxie massive, entre nous et la source, courbe l'espace-temps autour d'elle. Les rayons qui passent de part et d'autre sont déviés vers l'intérieur, d'autant plus qu'ils passent près du centre. Plus la masse est grande, plus les images s'écartent : le rayon de l'anneau grandit comme la racine carrée de la masse.";
+  lentillePart.chiffres = (e && mode === "forte" ? e.chiffres + " · " : "") + `Allongée (bascule « Lentille allongée »), elle donne quatre images en croix`;
+  etiqSource.el.textContent = typeSource === "quasar" ? "Quasar lointain (position réelle)" : "Galaxie lointaine (position réelle)";
+  sourcePart.nom = typeSource === "quasar" ? "Quasar lointain" : "Galaxie lointaine";
+  anneauPart.chiffres = `θE = √(4GM/c² × D_LS / (D_L × D_S)) · ici ≈ ${fmtAngle(te)} pour ${fmtMasse(masse())} · 4 fois plus de masse : un anneau 2 fois plus grand`;
+  miragesPart.texte = `Depuis la Terre, on voit la source dans la direction d'où arrive sa lumière, c'est-à-dire autour de la lentille : ce sont des mirages. ${calc.etat.texte} La lentille ne crée pas de lumière, mais elle en dirige davantage vers nous : l'ensemble paraît plus brillant.`;
+  miragesPart.chiffres = `Ici : ${calc.etat.titre.toLowerCase()} · éclat total ×${nb(calc.eclat)} · premier mirage découvert : le quasar double Q0957+561, en 1979, deux images à 6″ l'une de l'autre`;
+  terrePart.texte = mode === "forte"
+    ? "Les télescopes voient des images séparées d'environ une seconde d'arc pour une galaxie-lentille, et jusqu'à plus d'une minute d'arc pour les plus gros amas. La croix d'Einstein, de magnitude ≈ 17, a été photographiée par des amateurs bien équipés, sous un ciel très stable."
+    : "Depuis la Terre, on ne voit qu'un point : l'étoile lointaine, dont on mesure l'éclat nuit après nuit. Les deux images, séparées d'une milliseconde d'arc, se confondent.";
+  terrePart.chiffres = mode === "forte"
+    ? "Vue « Depuis la Terre » : regarder la lentille comme le ferait un télescope · croix d'Einstein : 4 images dans 1,6″ · Abell 1689 : anneau de ≈ 1,5′ de diamètre"
+    : "Un événement dure de quelques jours à quelques mois ; le pic d'une planète, de quelques heures à quelques jours";
+  const st = document.querySelector("#panel header p");
+  if (st) st.textContent = mode === "micro" ? "Exemple : une naine rouge passe devant une étoile du bulbe"
+    : e ? e.sousTitre : `Lentille de ${fmtMasse(masse())}, aux distances ${ex.de}`;
+  for (const id of Object.keys(EXEMPLES)) document.querySelector(`#r-${id}`)?.setAttribute("aria-pressed", String(mode === "forte" && e === EXEMPLES[id]));
+  for (const id of ["forte", "micro"]) document.querySelector(`#r-${id}`)?.setAttribute("aria-pressed", String(mode === id));
+  S.refreshInfo();
+}
+
+function fovTerre() {
+  if (mode === "micro") return 46;
+  return Math.min(90, 2 * Math.atan(2 * R3() * 2.1 / (2 * D - 0.75)) * 180 / Math.PI);
+}
+
+// ---------- Changement de scène et d'exemple ----------
+function afficher(sel, on) {
+  const el = document.querySelector(sel); if (!el) return;
+  (el.closest(".slider") || el).style.display = on ? "" : "none";
+}
+function appliquerMode() {
+  const f = mode === "forte";
+  groupeForte.visible = f; groupeMicro.visible = !f;
+  afficher("#c-masse", f);
+  for (const id of ["allongee", "matiere", "mirages"]) afficher(`#t-${id}`, f);
+  afficher("#t-planete", !f);
+  const titre = S.apercu?.el.querySelector(".eyebrow");
+  if (titre) titre.textContent = f ? "Vu depuis la Terre" : "Courbe de lumière";
+  legendePrec = "";
+}
+function choisirMode(m) {
+  if (mode === m) return;
+  mode = m;
+  S.select(null);
+  appliquerMode();
+  S.regler("alignement", m === "forte" ? alignForte : alignMicro);
+  sale = true;
+  S.vue("iso");
+}
+function choisirExemple(id) {
+  ex = EXEMPLES[id];
+  typeSource = ex.source;
+  if (mode !== "forte") { mode = "forte"; S.select(null); appliquerMode(); }
+  alignForte = ex.align;
+  S.regler("allongee", ex.allongee);
+  S.regler("masse", Math.log10(ex.masse));
+  S.regler("alignement", ex.align);
+  sale = true;
+}
+
+// ---------- Microlentille ----------
+const amplification = (u) => (u * u + 2) / (u * Math.sqrt(u * u + 4));
+function etatMicro(t) {
+  const tau = t / TE, u0 = alignMicro, u = Math.hypot(tau, u0), A0 = amplification(u);
+  let A = A0;
+  if (S.state.planete) {
+    const tp = Math.sqrt(Q_PLANETE);
+    const d = Math.hypot(tau - C_PLANETE * Math.cos(PHI_PLANETE), u0 - C_PLANETE * Math.sin(PHI_PLANETE));
+    A = A0 * (1 + 0.15 * (amplification(Math.hypot(d, 0.35 * tp) / tp) - 1)); // pic de la planète, calculé de façon simplifiée
+  }
+  return { tau, u, A, A0 };
+}
+const T_MAX = 45;
+let courbe = null;
+function calculerCourbe() {
+  const n = 1800, pts = [];
+  let amax = 1, tPic = null, rPic = 1;
+  for (let i = 0; i <= n; i++) {
+    const t = -T_MAX + 2 * T_MAX * i / n, e = etatMicro(t);
+    pts.push([t, e.A, e.A0]);
+    amax = Math.max(amax, e.A);
+    if (e.A / e.A0 > rPic) { rPic = e.A / e.A0; tPic = t; }
+  }
+  courbe = { pts, amax, tPic: rPic > 1.05 ? tPic : null };
+}
+function majMicro(t) {
+  const { tau, u } = etatMicro(t), u0 = alignMicro;
+  etoileLentille.position.set(0, -u0 * R3M, tau * R3M);
+  anneauMicro.position.copy(etoileLentille.position);
+  orbite.position.copy(etoileLentille.position);
+  planete.position.set(0, (-u0 + S_PLANETE * Math.sin(PHI_PLANETE)) * R3M, (tau - S_PLANETE * Math.cos(PHI_PLANETE)) * R3M);
+  planetePart.group.visible = S.state.planete; orbite.visible = S.state.planete;
+  // deux images, de part et d'autre de l'étoile-lentille, alignées avec l'étoile lointaine
+  const pu = tau / u, pv = u0 / u, la = -tau, lb = -u0;
+  const r = Math.sqrt(u * u + 4), th = [(u + r) / 2, (u - r) / 2];
+  rayons.poser(th.map((k) => ({ pts: [etoileSource.position, versPlan(la + pu * k, lb + pv * k, 0, R3M), FIN], cols: [COULEURS.etoile, COULEURS.ambre] })));
+}
+function majTrajectoire() {
+  const y = -alignMicro * R3M;
+  trajectoire.geometry.dispose();
+  trajectoire.geometry = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, y, -2.4 * R3M), new THREE.Vector3(0, y, 2.4 * R3M)]);
+  trajectoire.computeLineDistances();
+}
+
+// ---------- Encart ----------
+const ap = S.apercu;
+const TXT = "rgba(196,208,224,0.85)";
+const rgba = (hex, a) => { const c = new THREE.Color(hex); return `rgba(${Math.round(c.r * 255)},${Math.round(c.g * 255)},${Math.round(c.b * 255)},${a})`; };
+let legendePrec = "", encartSale = true, cleEncart = "";
+function legendeEncart(html) { if (html !== legendePrec) { ap.legende.innerHTML = html; legendePrec = html; } }
+function preparerCanvas(ratio) {
+  const cv = ap.canvas, dpr = Math.min(devicePixelRatio, 2), W = cv.clientWidth;
+  if (!W) return null;
+  const H = Math.round(W * ratio);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, W, H };
+}
+function texte(c, t, x, y, align = "center", couleur = TXT, taille = 10) {
+  c.font = `${taille}px Arial`; c.fillStyle = couleur; c.textAlign = align; c.textBaseline = "middle"; c.fillText(t, x, y);
+}
+function dessinerEncartForte() {
+  const cle = [ap.canvas.clientWidth, S.state.labels, encartSale].join("|");
+  if (cle === cleEncart) return;
+  cleEncart = cle; encartSale = false;
+  const p = preparerCanvas(1); if (!p) return;
+  const { ctx: c, W } = p, k = W / (2 * F);
+  c.imageSmoothingEnabled = true;
+  c.drawImage(cvEncart, 0, 0, W, W);
+  c.strokeStyle = "rgba(255,255,255,0.12)"; c.strokeRect(0.5, 0.5, W - 1, W - 1);
+  if (S.state.labels) {
+    // anneau d'Einstein et vraie position de la source
+    c.setLineDash([3, 4]); c.strokeStyle = rgba(COULEURS.orange, 0.55); c.lineWidth = 1;
+    c.beginPath(); c.arc(W / 2, W / 2, k, 0, 2 * Math.PI); c.stroke();
+    const xs = W / 2 + calc.bu * k, ys = W / 2 - calc.bv * k;
+    c.strokeStyle = "rgba(196,208,224,0.7)";
+    c.beginPath(); c.arc(xs, ys, 6, 0, 2 * Math.PI); c.stroke();
+    c.setLineDash([]);
+    if (W > 200) texte(c, "vraie position", xs, ys - 14, "center", "rgba(196,208,224,0.8)", 9.5);
+  }
+  // barre d'échelle en secondes d'arc
+  const te = thetaE(), cible = 0.22 * 2 * F * te;
+  const pas = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120].filter((x) => x <= cible).pop() || 0.1;
+  const L = pas / te * k, xb = 10, yb = W - 12;
+  c.fillStyle = "rgba(246,249,253,0.85)"; c.fillRect(xb, yb, L, 2);
+  texte(c, fmtAngle(pas), xb + L / 2, yb - 8, "center", "rgba(246,249,253,0.85)", 10);
+  legendeEncart(`<p><strong>${calc.etat.titre}</strong> · éclat total ×${nb(calc.eclat)}</p><p>${calc.etat.texte}</p><p class="spec">Rayon de l'anneau ≈ ${fmtAngle(te)} · image calculée avec l'équation des lentilles</p>`);
+}
+function dessinerCourbe(t) {
+  const p = preparerCanvas(0.7); if (!p || !courbe) return;
+  const { ctx: c, W, H } = p;
+  const grad = c.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "#04070e"); grad.addColorStop(1, "#0c1528");
+  c.fillStyle = grad; c.fillRect(0, 0, W, H);
+  c.strokeStyle = "rgba(255,255,255,0.12)"; c.strokeRect(0.5, 0.5, W - 1, H - 1);
+  const x0 = 34, x1 = W - 10, y0 = 14, y1 = H - 26, amax = courbe.amax * 1.08;
+  const X = (tt) => x0 + (x1 - x0) * (tt + T_MAX) / (2 * T_MAX), Y = (A) => y1 - (y1 - y0) * (A - 1) / (amax - 1);
+  // graduations
+  const pasA = amax < 4 ? 0.5 : amax < 10 ? 2 : 5;
+  c.lineWidth = 1;
+  for (let A = 1; A <= amax; A += pasA) {
+    c.strokeStyle = "rgba(255,255,255,0.07)"; c.beginPath(); c.moveTo(x0, Y(A)); c.lineTo(x1, Y(A)); c.stroke();
+    texte(c, `×${nb(A)}`, x0 - 4, Y(A), "right", "rgba(196,208,224,0.7)", 9);
+  }
+  c.strokeStyle = "rgba(196,208,224,0.5)"; c.beginPath(); c.moveTo(x0, y1); c.lineTo(x1, y1); c.stroke();
+  for (const tt of [-40, -20, 0, 20, 40]) {
+    c.beginPath(); c.moveTo(X(tt), y1); c.lineTo(X(tt), y1 + 4); c.stroke();
+    texte(c, tt > 0 ? `+${tt}` : String(tt), X(tt), y1 + 12, "center", "rgba(196,208,224,0.75)", 9);
+  }
+  texte(c, "jours", x1, H - 5, "right", "rgba(196,208,224,0.55)", 9);
+  // courbe sans planète (tirets), puis avec
+  const tracer = (idx, style, largeur, tirets) => {
+    c.strokeStyle = style; c.lineWidth = largeur; c.setLineDash(tirets);
+    c.beginPath(); courbe.pts.forEach((q, i) => (i ? c.lineTo(X(q[0]), Y(q[idx])) : c.moveTo(X(q[0]), Y(q[idx])))); c.stroke();
+    c.setLineDash([]);
+  };
+  if (S.state.planete && courbe.tPic !== null) tracer(2, "rgba(196,208,224,0.35)", 1, [3, 3]);
+  tracer(1, rgba(COULEURS.ambre, 0.95), 1.6, []);
+  if (S.state.planete && courbe.tPic !== null) {
+    const xp = X(courbe.tPic);
+    texte(c, "planète", Math.min(xp + 6, x1 - 24), y0 + 4, "left", rgba(COULEURS.corail, 1), 10);
+    c.strokeStyle = rgba(COULEURS.corail, 0.6); c.beginPath(); c.moveTo(xp + 4, y0 + 8); c.lineTo(xp + 1, y0 + 18); c.stroke();
+  }
+  // instant présent
+  const e = etatMicro(t), xm = X(t), ym = Y(e.A);
+  c.strokeStyle = "rgba(246,249,253,0.35)"; c.beginPath(); c.moveTo(xm, y0); c.lineTo(xm, y1); c.stroke();
+  c.fillStyle = rgba(COULEURS.etoile, 1); c.beginPath(); c.arc(xm, ym, 3.5, 0, 2 * Math.PI); c.fill();
+  const jour = Math.round(t);
+  const phrase = courbe.tPic !== null && S.state.planete && Math.abs(t - courbe.tPic) < 2.5 ? "Le pic de la planète : il dure environ un jour."
+    : e.A0 > 1.1 ? "L'étoile-lentille passe devant : l'éclat monte, puis redescend de façon symétrique."
+    : "Les deux étoiles sont encore trop loin l'une de l'autre sur le ciel : rien de visible.";
+  legendeEncart(`<p><strong>Jour ${jour > 0 ? "+" : ""}${jour}</strong> · éclat ×${nb(e.A)}</p><p>${phrase}</p>`);
+}
+
+// ---------- Animation ----------
+const cam = new THREE.Vector3();
+
+S.onFrame(({ time }) => {
+  const st = S.state, forte = mode === "forte";
+  if (sale) {
+    sale = false;
+    if (forte || !calc.etat) majForte(); // la scène forte fournit aussi les textes communs
+    if (!forte) majTextes();
+    calculerCourbe(); majTrajectoire();
+  }
+  // vu depuis la Terre, on ne voit pas la source à sa vraie place
+  const pres = THREE.MathUtils.smoothstep(S.camera.position.distanceTo(cam.set(D, 0, 0)), 1.5, 4);
+  modeleGalaxieSource.material.opacity = pres;
+  modeleQuasar.visible = typeSource === "quasar" && pres > 0.02;
+  sourcePart.group.visible = pres > 0.02;
+  terre.visible = pres > 0.02;
+  terre.rotation.y = time * 0.15;
+
+  haloPart.group.visible = st.matiere;
+  miragesPart.group.visible = st.mirages;
+  prolongements.visible = st.mirages && st.trajets;
+  rayons.group.visible = st.trajets;
+  rayons.photons.visible = st.anim || S.reduced;
+
+  if (forte) dessinerEncartForte();
+  else {
+    const t = S.reduced ? 5 : ((time * 6) % (2 * T_MAX)) - T_MAX;
+    majMicro(t);
+    // vu depuis la Terre, l'étoile lointaine s'éclaire avec l'amplification
+    haloSource.scale.setScalar(1.3 * (1 + (Math.sqrt(etatMicro(t).A) - 1) * (1 - pres)));
+    dessinerCourbe(t);
+  }
+  if (st.trajets) rayons.animer(time, 4);
+});
+
+appliquerMode();
+S.start();
+</script>
+</body>
+</html>
