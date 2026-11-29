@@ -92,6 +92,7 @@ function bilan(s) {
 
 let tir = null;          // tir en cours
 let attente = null;      // tir différé pendant qu'on glisse le curseur
+const haut = (ordi, tel) => (innerWidth < 760 ? tel : ordi); // 760 px : seuil de la mise en page téléphone
 const PRESETS = [
   { id: "p-retombe", label: "Retombe", v: 6 },
   { id: "p-cercle", label: "Orbite", v: 7.9 },
@@ -124,8 +125,10 @@ const S = createSchema({
     { type: "bascule", id: "station", label: "Station spatiale", actif: false, onChange: (on) => { pStation.group.visible = on; } },
   ],
   vues: [
-    { id: "iso", label: "3/4", pos: [3.6, 3.4, 14], cible: [0.3, 0.5, 0] },
-    { id: "cote", label: "De côté", pos: [0.3, -0.8, 19.5], cible: [0, -0.8, 0] },
+    // vue de départ : de côté, dans le plan des tirs, comme le dessin de Newton (toute la trajectoire visible)
+    // sur téléphone, la vue 3D est décalée vers le haut de l'écran : on vise plus haut pour garder la montagne
+    { id: "cote", label: "De côté", pos: () => [0.3, haut(-0.8, 1), 19.5], cible: () => [0, haut(-0.8, 1), 0] },
+    { id: "iso", label: "3/4", pos: () => [3.6, haut(3.4, 4.6), 14], cible: () => [0.3, haut(0.5, 1.7), 0] },
     { id: "sommet", label: "Depuis le sommet", immersif: true, pos: [-1.25, L + 0.42, 0.6], cible: [2.6, L - 0.6, -0.2], fov: 60, fovMin: 25, fovMax: 100 },
     { id: "large", label: "Vue large", pos: [7, -5, 50], cible: [0, -8, 0] },
   ],
