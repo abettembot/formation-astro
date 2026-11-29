@@ -1,0 +1,995 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Les échelles de l'Univers</title>
+<meta name="description" content="Schéma 3D interactif : un zoom continu de la Terre à l'Univers observable, avec les distances en km, en unités astronomiques et en années-lumière, et le temps de trajet de la lumière.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, css, materiaux as M, textures, textureHalo, legende, alea } from "../commun/schema.js";
+
+// ---------- Échelle ----------
+// Pas d'échelle fixe : l'échelle change avec le zoom. Le zoom z est le logarithme décimal
+// du demi-champ de l'image, en km : de 10^3,9 km (la Terre) à 10^24,2 km (l'Univers observable).
+// Toutes les positions sont réelles, en km et en double précision, dans le repère galactique
+// (X vers le centre de la Galaxie, Y vers le pôle Nord galactique), origine au Soleil.
+// À chaque image, on les ramène dans la scène : 10^z km = U unités.
+// Seules exceptions, signalées dans les fiches : les orbites sont des cercles, et la Voie lactée,
+// les galaxies lointaines, Laniakea et la toile cosmique sont dessinées de façon schématique.
+const U = 10;
+const UA = 1.495978707e8, AL = 9.4607e12, C_KMS = 299792.458, MAL = 1e6 * AL, GAL = 1e9 * AL;
+const R_TERRE = 6371, R_LUNE = 1737.4, R_SOLEIL = 696000, D_LUNE = 384400;
+const DEG = Math.PI / 180;
+const Z_MIN = 3.9, Z_MAX = 24.2;
+
+// ---------- Repères : galactique, écliptique, supergalactique ----------
+// gal(l, b, d) : point de longitude l et latitude b galactiques (degrés), à la distance d
+const gal = (l, b, d = 1) => new THREE.Vector3(d * Math.cos(b * DEG) * Math.cos(l * DEG), d * Math.sin(b * DEG), -d * Math.cos(b * DEG) * Math.sin(l * DEG));
+// quaternion qui passe d'un repère local (axe X, pôle Nord en Y) au repère galactique
+function repere(lx, bx, ln, bn) {
+  const Y = gal(ln, bn), X = gal(lx, bx);
+  X.addScaledVector(Y, -X.dot(Y)).normalize();
+  return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(X, Y, new THREE.Vector3().crossVectors(X, Y)));
+}
+const Q_ECL = repere(96.34, -60.19, 96.38, 29.81);   // écliptique : point vernal et pôle Nord de l'écliptique
+const Q_SG = repere(137.37, 0, 47.37, 6.32);          // plan supergalactique (Groupe local, Laniakea)
+// ecl(λ, β, d) : point de longitude et latitude écliptiques, à la distance d (repère galactique)
+const eclLocal = (lam, bet, d = 1) => new THREE.Vector3(d * Math.cos(bet * DEG) * Math.cos(lam * DEG), d * Math.sin(bet * DEG), -d * Math.cos(bet * DEG) * Math.sin(lam * DEG));
+const ecl = (lam, bet, d) => eclLocal(lam, bet, d).applyQuaternion(Q_ECL);
+
+// ---------- Positions du jour (orbites circulaires, longitudes moyennes J2000) ----------
+const J = Date.now() / 86400000 + 2440587.5 - 2451545.0;
+const longitude = (L0, n) => (((L0 + n * J) % 360) + 360) % 360;
+const L_TERRE = longitude(100.46, 0.985609);
+const L_LUNE = longitude(218.316, 13.176396);
+const P_SOLEIL = new THREE.Vector3();
+const P_TERRE = ecl(L_TERRE, 0, UA);
+const P_LUNE = P_TERRE.clone().add(ecl(L_LUNE, 0, D_LUNE));
+const P_VOYAGER = ecl(256, 35, 173 * UA);
+const P_CG = gal(0, 0, 26000 * AL);
+const P_M31 = gal(121.17, -21.57, 2.54 * MAL);
+const P_M33 = gal(133.61, -31.33, 2.73 * MAL);
+const P_LMC = gal(280.47, -32.89, 160000 * AL);
+const P_SMC = gal(302.8, -44.3, 200000 * AL);
+const P_LG = P_CG.clone().lerp(P_M31, 0.5);
+const P_VIERGE = gal(283.8, 74.5, 54 * MAL);
+const P_LANI = gal(307.8, 9.0, 250 * MAL);            // Grand Attracteur, cœur de Laniakea
+
+// ---------- Cosmologie (ΛCDM, Planck 2018) : temps de trajet de la lumière selon la distance actuelle ----------
+const LCDM = (() => {
+  const H0 = 67.7, OM = 0.311, OR = 9.1e-5, OL = 1 - OM - OR;
+  const DH = C_KMS / H0 * 3.2616e6, TH = 977.8 / H0 * 1e9;   // en al et en années
+  const N = 6000, xMax = Math.log(1 + 1e5), dx = xMax / N;
+  const D = [0], T = [0];
+  const E = (zr) => Math.sqrt(OR * (1 + zr) ** 4 + OM * (1 + zr) ** 3 + OL);
+  for (let i = 1; i <= N; i++) {
+    const zr = Math.exp((i - 0.5) * dx) - 1;
+    D.push(D[i - 1] + DH * (1 + zr) / E(zr) * dx);
+    T.push(T[i - 1] + TH / E(zr) * dx);
+  }
+  return { D, T };
+})();
+/** Temps de trajet de la lumière (années) depuis un objet à la distance actuelle d (al). */
+function tempsLumiere(dAl) {
+  if (dAl < 1e7) return dAl;
+  const { D, T } = LCDM;
+  if (dAl >= D[D.length - 1]) return T[T.length - 1];
+  let lo = 0, hi = D.length - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (D[m] < dAl) lo = m; else hi = m; }
+  return T[lo] + (T[hi] - T[lo]) * (dAl - D[lo]) / (D[hi] - D[lo]);
+}
+
+// ---------- Écriture des nombres ----------
+const fr = (x, d = 0) => x.toLocaleString("fr-FR", { minimumFractionDigits: d, maximumFractionDigits: d }).replace(/ /g, " ");
+function sig(x, n = 2) {
+  const v = Number(x.toPrecision(n));
+  const d = Math.max(0, n - 1 - Math.floor(Math.log10(Math.abs(v))));
+  return fr(v, Math.min(d, 6));
+}
+const rond = (x) => (x < 10 ? sig(x, 2) : fr(Number(x.toPrecision(2))));
+const EXPOSANTS = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+const sup = (n) => String(n).split("").map((c) => (c === "-" ? "⁻" : EXPOSANTS[+c])).join("");
+function fmtLongueurKm(km) {
+  if (km < 1e7) return `${rond(km)} km`;
+  if (km < 1e9) return `${sig(km / 1e6)} millions de km`;
+  const ua = km / UA;
+  if (ua < 3e4) return `${rond(ua)} UA`;
+  const al = km / AL;
+  if (al < 1e6) return `${rond(al)} al`;
+  if (al < 1e9) return `${sig(al / 1e6)} millions d'al`;
+  return `${sig(al / 1e9)} milliards d'al`;
+}
+function fmtDuree(sec) {
+  if (sec < 60) return `${sig(sec, sec < 1 ? 1 : 2)} s`;
+  if (sec < 3600) return `${sig(sec / 60)} min`;
+  if (sec < 172800) return `${sig(sec / 3600)} h`;
+  const ans = sec / 31557600;
+  if (ans < 1) return `${fr(Math.round(sec / 86400))} jours`;
+  return fmtAnnees(ans);
+}
+function fmtAnnees(ans) {
+  if (ans < 2) return `${sig(ans)} an`;
+  if (ans < 1e6) return `${rond(ans)} ans`;
+  if (ans < 1e9) return `${sig(ans / 1e6)} millions d'années`;
+  return `${sig(ans / 1e9, 3)} milliards d'années`;
+}
+function fmtMetres(m) {
+  if (m < 1e-6) return `${sig(m * 1e9)} nm`;
+  if (m < 1e-3) return `${sig(m * 1e6)} µm`;
+  if (m < 0.01) return `${sig(m * 1e3)} mm`;
+  if (m < 1) return `${sig(m * 100)} cm`;
+  if (m < 1000) return `${rond(m)} m`;
+  return `${rond(m / 1000)} km`;
+}
+// maquettes à taille humaine : Soleil = ballon de 20 cm, puis Voie lactée = assiette de 25 cm
+const MAQ_SOLEIL = 0.2 / (2 * R_SOLEIL), MAQ_GALAXIE = 0.25 / (1e5 * AL);   // mètres de maquette par km
+const Z_MAQ = 15.4;
+
+// ---------- Outils ----------
+const lisse = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+/** Fenêtre de visibilité [a, b] en zoom, avec un fondu de w décade(s) de part et d'autre. */
+function fenetre(z, [a, b], w = 0.45) {
+  return (a === -Infinity ? 1 : lisse(a - w, a, z)) * (b === Infinity ? 1 : 1 - lisse(b, b + w, z));
+}
+const dans = (z, fens) => (Array.isArray(fens[0]) ? fens : [fens]).some(([a, b]) => z >= a && z <= b);
+const PX = Math.min(devicePixelRatio, 2);
+
+/** Matériau de points lumineux : chaque point a sa couleur (teinte) et sa taille en pixels écran. */
+function matPoints(opacite = 1) {
+  return new THREE.ShaderMaterial({
+    uniforms: { carte: { value: textureHalo() }, opacite: { value: opacite }, px: { value: PX } },
+    vertexShader: `attribute float taille; attribute vec3 teinte; varying vec3 vT; uniform float px;
+      void main() { vT = teinte; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mv; gl_PointSize = taille * px; }`,
+    fragmentShader: `uniform sampler2D carte; uniform float opacite; varying vec3 vT;
+      void main() { float a = texture2D(carte, gl_PointCoord).a * opacite; if (a < 0.004) discard; gl_FragColor = vec4(vT, a);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  });
+}
+/** Nuage de points : pts = [[x,y,z], …], teintes = [couleur hex ou THREE.Color], tailles = [px]. */
+function nuage(pos, teintes, tailles, opacite = 1) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute("teinte", new THREE.Float32BufferAttribute(teintes, 3));
+  g.setAttribute("taille", new THREE.Float32BufferAttribute(tailles, 1));
+  const p = new THREE.Points(g, matPoints(opacite));
+  p.frustumCulled = false;
+  return p;
+}
+/** Constructeur de nuage : on y ajoute les points un à un. */
+function collecteur() {
+  const pos = [], tei = [], tai = [], c = new THREE.Color();
+  return {
+    pos, ajoute(x, y, z, couleur, taille, eclat = 1) { pos.push(x, y, z); c.set(couleur).multiplyScalar(eclat); tei.push(c.r, c.g, c.b); tai.push(taille); },
+    points(opacite = 1) { return nuage(pos, tei, tai, opacite); },
+  };
+}
+const marqueur = (couleur, taille) => { const k = collecteur(); k.ajoute(0, 0, 0, couleur, taille); return k.points(); };
+const cercle = (n = 256) => new THREE.BufferGeometry().setFromPoints(Array.from({ length: n }, (_, i) => new THREE.Vector3(Math.cos(2 * Math.PI * i / n), 0, -Math.sin(2 * Math.PI * i / n))));
+/** Enveloppe d'une sphère de rayon R (héliopause, bord de Laniakea) : trois grands cercles fins. */
+function enveloppe(R, couleur, opacite) {
+  const g = new THREE.Group(), mat = ligneMat(couleur, opacite);
+  for (const [x, zr] of [[0, 0], [Math.PI / 2, 0], [Math.PI / 2, Math.PI / 2]]) {
+    const c = new THREE.LineLoop(cercle(), mat); c.rotation.set(x, 0, zr); c.scale.setScalar(R); g.add(c);
+  }
+  return g;
+}
+const ligneMat = (couleur, opacite) => new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: opacite, depthWrite: false });
+/** Volume invisible qui rend cliquable un objet fait de points (BackSide : il ne masque pas ce qu'il contient). */
+const volumeClic = (geo, dedans = false) => new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, side: dedans ? THREE.BackSide : THREE.FrontSide }));
+
+// ---------- Paliers ----------
+const PALIERS = [
+  { id: "terre", bouton: "Terre", z: 4.15, nom: "La Terre", mesure: "Diamètre de la Terre", dist: "12 742 km", lum: "0,04 s",
+    vu: "La lumière fait le tour de la Terre en 0,13 s : sept fois et demie en une seconde.",
+    maq: "Si le Soleil était un ballon de 20 cm, la Terre serait une tête d'épingle de 1,8 mm." },
+  { id: "lune", bouton: "Lune", z: 5.75, nom: "La Lune", mesure: "De la Terre à la Lune", dist: "384 400 km", lum: "1,3 s",
+    vu: "On voit la Lune telle qu'elle était il y a 1,3 seconde.",
+    maq: "La Lune : un grain de 0,5 mm, à 5,5 cm de la tête d'épingle." },
+  { id: "soleil", bouton: "Soleil", z: 8.3, nom: "Le Soleil", mesure: "De la Terre au Soleil (1 UA)", dist: "149,6 millions de km", lum: "8 min 20 s",
+    vu: "On voit le Soleil tel qu'il était il y a 8 minutes et 20 secondes.",
+    maq: "Le Soleil : le ballon de 20 cm, à 21,5 m de la tête d'épingle." },
+  { id: "neptune", bouton: "Neptune", z: 9.82, nom: "Les planètes", mesure: "Du Soleil à Neptune", dist: "30 UA, 4,5 milliards de km", lum: "4 h 10 min",
+    vu: "On voit Neptune telle qu'elle était il y a environ 4 heures.",
+    maq: "Jupiter : une bille de 2 cm à 112 m du ballon. Neptune : un grain de poivre de 7 mm à 650 m." },
+  { id: "voyager", bouton: "Voyager 1", z: 10.62, nom: "Voyager 1", mesure: "Du Soleil à Voyager 1", dist: "≈ 173 UA, 26 milliards de km", lum: "≈ 1 jour",
+    vu: "Ses signaux radio, qui vont à la vitesse de la lumière, mettent près de 24 h à nous parvenir.",
+    maq: "Voyager 1 : à 3,7 km du ballon, après 49 ans de voyage." },
+  { id: "oort", bouton: "Nuage de Oort", z: 13.05, nom: "Le nuage de Oort", mesure: "Jusqu'au bord du nuage", dist: "≈ 100 000 UA, 1,6 al", lum: "≈ 1,6 an",
+    vu: "Une comète qui en arrive met des millions d'années à tomber vers le Soleil.",
+    maq: "Le bord du nuage de Oort : à ≈ 2 000 km du ballon." },
+  { id: "proxima", bouton: "Proxima", z: 13.72, nom: "Proxima du Centaure", mesure: "Du Soleil à Proxima", dist: "4,24 al, 40 000 milliards de km", lum: "4,24 ans",
+    vu: "On voit Proxima telle qu'elle était il y a 4 ans et 3 mois.",
+    maq: "Proxima : à 5 800 km du ballon, la distance Paris–New York." },
+  { id: "voisinage", bouton: "Voisinage", z: 14.75, nom: "Le voisinage du Soleil", mesure: "Du Soleil à Arcturus", dist: "37 al", lum: "37 ans",
+    vu: "On voit Sirius telle qu'elle était il y a 8,6 ans, Arcturus il y a 37 ans.",
+    maq: "Sirius : à 12 000 km du ballon. Arcturus : à 50 000 km, plus que le tour de la Terre." },
+  { id: "galaxie", bouton: "Voie lactée", z: 17.75, nom: "La Voie lactée", mesure: "Diamètre de notre galaxie", dist: "≈ 100 000 al", lum: "100 000 ans pour la traverser",
+    vu: "La lumière du centre de la Galaxie, à 26 000 al, est partie en pleine dernière glaciation.",
+    maq: "Nouvelle maquette : la Voie lactée devient une assiette de 25 cm. Tout le Système solaire y tiendrait dans un virus, et Proxima serait à 0,01 mm du Soleil." },
+  { id: "andromede", bouton: "Andromède", z: 19.45, nom: "Le Groupe local", mesure: "De la Voie lactée à Andromède", dist: "2,5 millions d'al", lum: "2,5 millions d'années",
+    vu: "On voit Andromède telle qu'elle était il y a 2,5 millions d'années, quand apparaissaient les premiers humains.",
+    maq: "Andromède : une assiette de 55 cm, à 6,3 m de la nôtre." },
+  { id: "laniakea", bouton: "Laniakea", z: 21.55, nom: "Laniakea", mesure: "Diamètre du superamas", dist: "≈ 520 millions d'al", lum: "",
+    vu: "On voit l'amas de la Vierge, à 54 millions d'al, tel qu'il était peu après la disparition des dinosaures.",
+    maq: "Laniakea : ≈ 1,3 km de diamètre, l'amas de la Vierge à 135 m de notre assiette." },
+  { id: "toile", bouton: "Toile cosmique", z: 22.45, nom: "La toile cosmique", mesure: "D'ici à une galaxie lointaine", dist: "5 milliards d'al (aujourd'hui)", lum: "",
+    vu: "", maq: "Les grands vides de la toile : de 250 à 750 m de large." },
+  { id: "univers", bouton: "Univers", z: 23.85, nom: "L'Univers observable", mesure: "Rayon de l'Univers observable", dist: "≈ 46,5 milliards d'al", lum: "13,8 milliards d'années",
+    vu: "Tout au bord, le fond diffus : une lumière émise 380 000 ans après le Big Bang.",
+    maq: "L'Univers observable : une boule de ≈ 230 km de diamètre, à peu près Paris–Lille." },
+];
+{
+  // temps de lumière calculés avec le modèle ΛCDM (au-delà de quelques centaines de millions d'al)
+  const lani = PALIERS.find((p) => p.id === "laniakea"), toile = PALIERS.find((p) => p.id === "toile");
+  lani.lum = `≈ ${fmtAnnees(tempsLumiere(260e6))} depuis le bord`;
+  const t5 = tempsLumiere(5e9);
+  toile.lum = fmtAnnees(t5);
+  toile.vu = `Sa lumière est partie il y a ${fmtAnnees(t5)} et non 5 : l'espace s'est dilaté pendant le trajet. À ces distances, distance et temps de lumière ne coïncident plus.`;
+}
+const palierDe = (id) => PALIERS.find((p) => p.id === id);
+
+// ---------- Zoom ----------
+let z = PALIERS[0].z, zCible = z;
+let voyage = null;          // voyage automatique de palier en palier
+let dernierLie = null;      // élément dont la fiche a déjà déclenché le zoom
+const etroit = () => innerWidth < 760;
+
+function allerA(zc) { arreterVoyage(); zCible = Math.min(Z_MAX, Math.max(Z_MIN, zc)); }
+function arreterVoyage() { if (voyage) { voyage = null; document.querySelector("#r-voyage")?.setAttribute("aria-pressed", "false"); } }
+function basculerVoyage() {
+  if (voyage) { arreterVoyage(); return; }
+  if (z > Z_MAX - 0.3) { z = zCible = Z_MIN + 0.12; }
+  voyage = { pause: 1.2, dernier: PALIERS.filter((p) => p.z <= z + 0.05).length };
+  zCible = z;
+  document.querySelector("#r-voyage").setAttribute("aria-pressed", "true");
+}
+
+// ---------- Fiche de vue d'ensemble ----------
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+
+const S = createSchema({
+  surtitre: "Support de formation · Univers",
+  titre: "Les échelles de l'Univers",
+  sousTitre: "De 10⁴ à 10²⁴ km · 20 puissances de 10",
+  fov: 38,
+  apercu: { titre: "Compteur" },
+  commandes: [
+    { type: "curseur", id: "zoom", label: "Zoom", min: Z_MIN, max: Z_MAX, pas: 0.01, valeur: z,
+      format: (v) => fmtLongueurKm(2 * 10 ** v),
+      onInput: (v) => { arreterVoyage(); z = zCible = v; } },
+    { type: "raccourcis", id: "paliers", label: "Aller à", boutons: [
+      ...PALIERS.map((p) => ({ id: "p-" + p.id, label: p.bouton, onClick: () => allerA(p.z) })),
+      { id: "voyage", label: "Voyage ▶", onClick: basculerVoyage },
+    ] },
+    { type: "bascule", id: "maquette", label: "Maquette à taille humaine", actif: false, onChange: () => { S.refreshInfo(); encartSale = true; } },
+    { type: "bascule", id: "lumiere", label: "Lumière en temps réel", actif: true },
+    { type: "bascule", id: "compteur", label: "Compteur", actif: !etroit(), onChange: (v) => { S.apercu.el.hidden = !v; encartSale = true; } },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [17, 11, 23], cible: [0, 0, 0] },
+    { id: "dessus", label: "Dessus", pos: [0.01, 31, 0.6], cible: [0, 0, 0] },
+    { id: "tranche", label: "Tranche", pos: [31, 1.2, 0.5], cible: [0, 0, 0] },
+  ],
+  aide: "Molette, pincer ou curseur « Zoom » : changer d'échelle · Glisser : tourner · Cliquer un astre ou son nom : l'expliquer",
+  intro: () => {
+    dernierLie = null;
+    return `
+    <div class="eyebrow">Vingt puissances de 10</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La Terre et la Lune : la lumière franchit la distance en 1,3 seconde." },
+      { couleur: SEG[1], texte: "Le Système solaire : 8 minutes-lumière jusqu'au Soleil, 4 heures jusqu'à Neptune." },
+      { couleur: SEG[2], texte: "Les étoiles : des années-lumière. Proxima est à 4,24 al, la Voie lactée en mesure 100 000." },
+      { couleur: SEG[3], texte: "Les galaxies et l'Univers : des millions, puis des milliards d'années-lumière." },
+    ])}
+    <p>Une année-lumière (al) est la distance que parcourt la lumière en un an, à 300 000 km/s : près de 10 000 milliards de km. Une unité astronomique (UA) est la distance Terre–Soleil.</p>
+    <p class="spec">Regarder loin, c'est regarder dans le passé : on voit la Lune d'il y a 1,3 s, Andromède d'il y a 2,5 millions d'années.</p>`;
+  },
+});
+const scene = S.scene;
+
+// éclairage : le Soleil est la seule source (lumière ponctuelle), l'environnement est coupé
+scene.environment = null;
+S.lumieres.principale.intensity = 0;
+S.lumieres.contre.intensity = 0;
+S.lumieres.ambiance.intensity = 0.07;
+const lumSoleil = new THREE.PointLight(0xfff4e0, 3.2, 0, 0);
+scene.add(lumSoleil);
+
+// le zoom remplace la molette d'OrbitControls (molette = changement d'échelle)
+S.controls.enableZoom = false;
+S.controls.enablePan = false;
+
+// ---------- Objets placés à l'échelle ----------
+// Chaque objet a une position réelle P (km), une unité locale (km par unité de sa géométrie),
+// une orientation q0 (repère local → galactique) et une fenêtre de zoom où il est visible.
+const objets = [];
+function objet(o, { P = P_SOLEIL, unite = 1, fen = [-Infinity, Infinity], q0 = null, part = null, rayon = 0, marq = null, marqFen = null }) {
+  if (part) S.add(part, o); else scene.add(o);
+  const ob = { o, P, unite, fen, q0: q0 || new THREE.Quaternion(), rayon, marq, marqFen, mats: [], alpha: 0 };
+  o.traverse((x) => {
+    for (const m of x.material ? [].concat(x.material) : []) {
+      if (m === marq?.material || ob.mats.some(([mm]) => mm === m)) continue;
+      ob.mats.push([m, m.uniforms?.opacite ? m.uniforms.opacite.value : m.opacity]);
+    }
+  });
+  objets.push(ob);
+  return ob;
+}
+
+// --- état d'affichage courant (recalculé à chaque image) ---
+const etat = { s: U / 10 ** z, c: P_TERRE.clone(), q: new THREE.Quaternion() };
+const TRANSITIONS = [[6.8, 8.2, P_SOLEIL], [16.3, 17.5, P_CG], [18.6, 19.5, P_LG], [20.4, 21.4, P_LANI], [22.2, 23.2, P_TERRE]];
+function centre(zz, c) {
+  c.copy(P_TERRE);
+  for (const [a, b, P] of TRANSITIONS) c.lerp(P, lisse(a, b, zz));
+  return c;
+}
+// rotation d'affichage : le plan de référence (écliptique, puis galaxie, puis supergalactique) reste horizontal.
+// À l'échelle du Système solaire, on tourne aussi autour de la verticale pour que le Soleil éclaire la Terre
+// de trois quarts dans la vue de départ.
+const Q_E = (() => {
+  const inv = Q_ECL.clone().invert();
+  const versSoleil = P_TERRE.clone().negate().applyQuaternion(inv);
+  const voulu = new THREE.Vector3(17, 0, 23).applyAxisAngle(new THREE.Vector3(0, 1, 0), -55 * DEG);
+  const ang = (v) => Math.atan2(-v.z, v.x);
+  return new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), ang(voulu) - ang(versSoleil)).multiply(inv);
+})();
+const Q_S = Q_SG.clone().invert(), Q_I = new THREE.Quaternion();
+function rotation(zz, q) {
+  q.copy(Q_E).slerp(Q_I, lisse(14.8, 15.8, zz));
+  if (zz > 19) q.slerp(Q_S, lisse(19, 20, zz));
+  return q;
+}
+const tmp = new THREE.Vector3();
+/** Position dans la scène d'un point réel P (km). */
+const aff = (P, out = new THREE.Vector3()) => out.copy(P).sub(etat.c).applyQuaternion(etat.q).multiplyScalar(etat.s);
+
+// ================= Système Terre–Lune =================
+const partTerre = S.part("terre", "La Terre", { etiquette: false,
+  texte: "Notre planète, point de départ du voyage. Son diamètre de 12 742 km est la première règle : on va multiplier cette taille par 10, puis encore par 10, une vingtaine de fois.",
+  chiffres: "Diamètre 12 742 km · tour de la Terre 40 075 km · la lumière en fait le tour en 0,13 s" });
+const terreSpin = new THREE.Mesh(new THREE.SphereGeometry(1, 96, 64), M.astre(textures.terre()));
+const terre = new THREE.Group();
+{
+  const incl = new THREE.Group();
+  incl.rotation.x = -23.44 * DEG;           // axe des pôles incliné de 23,4° sur l'écliptique
+  incl.add(terreSpin);
+  terre.add(incl);
+}
+const obTerre = objet(terre, { P: P_TERRE, unite: R_TERRE, q0: Q_ECL, part: partTerre, fen: [-Infinity, 13.2], rayon: R_TERRE,
+  marq: marqueur(COULEURS.froid, 7), marqFen: [-Infinity, 12.8] });
+terre.add(obTerre.marq);
+
+const partLune = S.part("lune", "La Lune", { etiquette: false,
+  texte: "Notre satellite tourne autour de la Terre à 384 400 km en moyenne : on pourrait aligner 30 Terres entre les deux. La lumière du Soleil qu'elle renvoie met 1,3 seconde à nous parvenir. C'est l'astre le plus lointain où des humains sont allés.",
+  chiffres: "Distance 384 400 km · 1,3 seconde-lumière · diamètre 3 474 km" });
+const lune = new THREE.Group();
+{
+  const m = new THREE.Mesh(new THREE.SphereGeometry(1, 64, 48), M.astre(textures.lune()));
+  m.rotation.y = (L_LUNE + 180) * DEG;      // face visible tournée vers la Terre
+  lune.add(m);
+}
+const obLune = objet(lune, { P: P_LUNE, unite: R_LUNE, q0: Q_ECL, part: partLune, fen: [-Infinity, 9.2], rayon: R_LUNE,
+  marq: marqueur(0xd9d6cf, 5), marqFen: [-Infinity, 8.6] });
+lune.add(obLune.marq);
+objet(new THREE.LineLoop(cercle(), ligneMat(0x8a9ab5, 0.3)), { P: P_TERRE, unite: D_LUNE, q0: Q_ECL, fen: [-Infinity, 7.7] });
+
+// ================= Soleil et planètes =================
+const partSoleil = S.part("soleil", "Le Soleil", { etiquette: false,
+  texte: "Notre étoile, à 150 millions de km : c'est l'unité astronomique (UA), la règle du Système solaire. Sa lumière met 8 min 20 s à nous arriver : s'il s'éteignait, on ne s'en apercevrait qu'au bout de 8 minutes. Son diamètre vaut 109 fois celui de la Terre.",
+  chiffres: "1 UA = 149,6 millions de km · 8 min 20 s-lumière · diamètre 1,39 million de km" });
+const soleil = new THREE.Group();
+soleil.add(new THREE.Mesh(new THREE.SphereGeometry(1, 64, 48), M.lumineux(0xfff1cc)));
+{
+  const h = new THREE.Sprite(new THREE.SpriteMaterial({ map: textureHalo(), color: COULEURS.ambre, transparent: true, opacity: 0.55, depthWrite: false, blending: THREE.AdditiveBlending }));
+  h.scale.setScalar(4.5);
+  soleil.add(h);
+}
+const obSoleil = objet(soleil, { P: P_SOLEIL, unite: R_SOLEIL, part: partSoleil, fen: [-Infinity, 16.2], rayon: R_SOLEIL * 1.6,
+  marq: marqueur(COULEURS.etoile, 11), marqFen: [-Infinity, 16.2] });
+soleil.add(obSoleil.marq);
+
+const PLANETES = [
+  { nom: "Mercure", a: 0.387, L0: 252.25, n: 4.09233, R: 2440, tex: "mercure", c: 0xb8b0a8, et: [7.8, 9.3] },
+  { nom: "Vénus", a: 0.723, L0: 181.98, n: 1.60213, R: 6052, tex: "venus", c: 0xf0dca8, et: [7.8, 9.3] },
+  { nom: "Mars", a: 1.524, L0: 355.43, n: 0.524033, R: 3390, tex: "mars", c: 0xe08a5a, et: [7.9, 9.5] },
+  { nom: "Jupiter", a: 5.203, L0: 34.40, n: 0.083086, R: 69911, c: 0xd8c3a0, et: [8.7, 10.5] },
+  { nom: "Saturne", a: 9.537, L0: 49.94, n: 0.033459, R: 58232, c: 0xe3d3a4, et: [9.0, 10.7], anneaux: true },
+  { nom: "Uranus", a: 19.19, L0: 313.23, n: 0.011732, R: 25362, c: 0xa9d8dc, et: [9.3, 11.0] },
+  { nom: "Neptune", a: 30.07, L0: 304.88, n: 0.005981, R: 24622, c: 0x8fa8e0, et: [9.3, 11.2] },
+];
+const partNeptune = S.part("neptune", "Neptune", { etiquette: false,
+  texte: "La planète la plus lointaine, à 30 UA du Soleil (4,5 milliards de km) : sa lumière met environ 4 heures à nous parvenir. Juste au-delà s'étend la ceinture de Kuiper, peuplée de petits corps glacés comme Pluton. Les planètes sont placées à leur position du jour, sur des orbites simplifiées en cercles.",
+  chiffres: "30 UA · ≈ 4 h-lumière · une orbite en 165 ans · Jupiter à 5,2 UA, Saturne à 9,5 UA" });
+const obPlanetes = PLANETES.map((pl) => {
+  const g = new THREE.Group();
+  const mat = M.astre(pl.tex ? textures[pl.tex]() : null);
+  if (!pl.tex) mat.color.set(pl.c);
+  g.add(new THREE.Mesh(new THREE.SphereGeometry(1, 48, 32), mat));
+  if (pl.anneaux) {
+    const r = new THREE.Mesh(new THREE.RingGeometry(1.24, 2.27, 96).rotateX(-Math.PI / 2),
+      new THREE.MeshStandardMaterial({ color: 0xd9c9a0, roughness: 1, transparent: true, opacity: 0.75, side: THREE.DoubleSide, envMapIntensity: 0 }));
+    r.rotation.x = 26.7 * DEG;
+    g.add(r);
+  }
+  const interne = pl.a < 2;
+  const ob = objet(g, { P: ecl(longitude(pl.L0, pl.n), 0, pl.a * UA), unite: pl.R, q0: Q_ECL, part: pl.nom === "Neptune" ? partNeptune : null,
+    fen: [-Infinity, interne ? 11 : 12.4], rayon: pl.R, marq: marqueur(pl.c, interne ? 5 : 6), marqFen: [-Infinity, interne ? 10.6 : 12] });
+  g.add(ob.marq);
+  objet(new THREE.LineLoop(cercle(), ligneMat(0x8a9ab5, 0.28)), { P: P_SOLEIL, unite: pl.a * UA, q0: Q_ECL, fen: [7.4, interne ? 10.6 : 12.2] });
+  ob.pl = pl;
+  return ob;
+});
+objet(new THREE.LineLoop(cercle(), ligneMat(0x8a9ab5, 0.32)), { P: P_SOLEIL, unite: UA, q0: Q_ECL, fen: [7.0, 10.8] });
+
+// ceinture de Kuiper (30 à 50 UA)
+{
+  const r = alea(11), k = collecteur();
+  for (let i = 0; i < 2600; i++) {
+    const R = 30 + 20 * Math.sqrt(r()), a = r() * 2 * Math.PI;
+    k.ajoute(R * Math.cos(a), (r() - 0.5) * 0.25 * R * r(), -R * Math.sin(a), i % 5 ? 0xb8c4d6 : COULEURS.etoile, 1.3 + r(), 0.5 + 0.5 * r());
+  }
+  objet(k.points(0.7), { unite: UA, q0: Q_ECL, fen: [9.3, 12.0] });
+}
+
+// ================= Voyager 1 et héliopause =================
+const partVoyager = S.part("voyager", "Voyager 1", { etiquette: false,
+  texte: "Lancée en 1977, c'est l'objet le plus lointain jamais envoyé par l'humanité. En 2012, elle a franchi l'héliopause, la frontière où le vent du Soleil cède la place au gaz entre les étoiles. Elle s'éloigne à 17 km/s et atteint fin 2026 un jour-lumière : ses signaux radio mettent 24 h à nous parvenir.",
+  chiffres: "≈ 173 UA · ≈ 1 jour-lumière · héliopause franchie à 121 UA · 17 km/s" });
+{
+  const g = new THREE.Group();
+  const loc = P_VOYAGER.clone().applyQuaternion(Q_ECL.clone().invert()).divideScalar(UA);
+  const ligne = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), loc]), new THREE.LineDashedMaterial({ color: COULEURS.ambre, transparent: true, opacity: 0.45, dashSize: 4, gapSize: 3, depthWrite: false }));
+  ligne.computeLineDistances();
+  g.add(ligne);
+  const m = marqueur(0xe6ebf2, 7); m.position.copy(loc);
+  g.add(m);
+  objet(g, { unite: UA, q0: Q_ECL, part: partVoyager, fen: [9.7, 12.6] });
+}
+objet(enveloppe(121, COULEURS.ambre, 0.3), { unite: UA, fen: [9.9, 12.2] });
+
+// ================= Nuage de Oort =================
+const partOort = S.part("oort", "Le nuage de Oort", { etiquette: false,
+  texte: "Un immense réservoir de noyaux de comètes glacés, qui entourerait le Système solaire entre ≈ 2 000 et ≈ 100 000 UA. Personne ne l'a jamais vu : on le déduit des comètes à très longue période qui en viennent. Son bord extérieur, à plus d'une année-lumière, est déjà au tiers du chemin vers les étoiles voisines.",
+  chiffres: "≈ 2 000 à 100 000 UA · jusqu'à ≈ 1,6 année-lumière · des milliards de comètes" });
+{
+  const r = alea(21), k = collecteur(), v = new THREE.Vector3();
+  for (let i = 0; i < 7000; i++) {
+    const R = 2000 * 50 ** (r() ** 0.45);
+    v.randomDirection().multiplyScalar(R);
+    if (R < 20000) v.y *= 0.4;              // partie interne aplatie (nuage de Hills)
+    k.ajoute(v.x, v.y, v.z, i % 4 ? 0xc9d6e8 : COULEURS.etoile, 1.2 + r() * 1.2, 0.45 + 0.4 * r());
+  }
+  const g = new THREE.Group();
+  g.add(k.points(0.85));
+  g.add(volumeClic(new THREE.SphereGeometry(100000, 32, 20), true));
+  objet(g, { unite: UA, q0: Q_ECL, part: partOort, fen: [11.8, 14.3] });
+}
+
+// ================= Étoiles voisines =================
+const ETOILES = [
+  { nom: "Proxima du Centaure", l: 313.94, b: -1.93, d: 4.24, c: COULEURS.corail, t: 5 },
+  { nom: "Alpha du Centaure", l: 315.73, b: -0.68, d: 4.37, c: COULEURS.etoile, t: 9 },
+  { nom: "Barnard", l: 31.01, b: 14.06, d: 5.96, c: COULEURS.corail, t: 4 },
+  { nom: "Wolf 359", l: 244.05, b: 56.12, d: 7.86, c: COULEURS.corail, t: 3.5 },
+  { nom: "Sirius", l: 227.23, b: -8.89, d: 8.6, c: 0xeef3ff, t: 11, et: true },
+  { nom: "Epsilon Eridani", l: 195.84, b: -48.05, d: 10.5, c: COULEURS.orange, t: 4.5 },
+  { nom: "Procyon", l: 213.7, b: 13.02, d: 11.46, c: 0xfaf6e8, t: 8, et: true },
+  { nom: "61 Cygni", l: 82.32, b: -5.82, d: 11.4, c: COULEURS.orange, t: 4.5 },
+  { nom: "Tau Ceti", l: 173.1, b: -73.44, d: 11.9, c: COULEURS.ambre, t: 4.5 },
+  { nom: "Altaïr", l: 47.74, b: -8.91, d: 16.7, c: 0xf4f6ff, t: 8, et: true },
+  { nom: "Véga", l: 67.45, b: 19.24, d: 25.0, c: 0xeef3ff, t: 9, et: true },
+  { nom: "Fomalhaut", l: 20.49, b: -64.91, d: 25.1, c: 0xf4f6ff, t: 8, et: true },
+  { nom: "Pollux", l: 192.23, b: 23.41, d: 33.8, c: COULEURS.orange, t: 8 },
+  { nom: "Arcturus", l: 15.12, b: 69.11, d: 36.7, c: COULEURS.orange, t: 9, et: true },
+  { nom: "Capella", l: 162.59, b: 4.57, d: 42.9, c: COULEURS.ambre, t: 9, et: true },
+  { nom: "Aldébaran", l: 180.97, b: -20.25, d: 65.3, c: COULEURS.orange, t: 9, et: true },
+];
+for (const e of ETOILES) e.P = gal(e.l, e.b, e.d * AL);
+{
+  const k = collecteur();
+  for (const e of ETOILES) { const v = gal(e.l, e.b, e.d); k.ajoute(v.x, v.y, v.z, e.c, e.t); }
+  objet(k.points(), { unite: AL, fen: [12.6, 16.4] });
+  // étoiles pâles : la densité réelle du voisinage (≈ 1 500 étoiles à moins de 50 al), positions tirées au hasard
+  const r = alea(31), f = collecteur(), v = new THREE.Vector3();
+  const teintes = [COULEURS.corail, COULEURS.corail, COULEURS.corail, COULEURS.orange, COULEURS.ambre, COULEURS.etoile];
+  for (let i = 0; i < 1500; i++) {
+    v.randomDirection().multiplyScalar(50 * Math.cbrt(r()));
+    if (v.length() < 3.5) continue;
+    f.ajoute(v.x, v.y, v.z, teintes[Math.floor(r() * teintes.length)], 1.6 + r() * 1.4, 0.4 + 0.4 * r());
+  }
+  objet(f.points(0.9), { unite: AL, fen: [13.6, 16.3] });
+}
+const partProxima = S.part("proxima", "Proxima du Centaure", { etiquette: false,
+  texte: "L'étoile la plus proche du Soleil : une petite naine rouge, trop faible pour être vue à l'œil nu. Sa lumière voyage 4,24 ans pour nous parvenir : l'année-lumière devient l'unité. Elle tourne autour du couple Alpha du Centaure A et B (4,37 al), visible depuis l'hémisphère Sud. À la vitesse de Voyager 1, il faudrait 75 000 ans pour l'atteindre.",
+  chiffres: "4,24 al = 40 000 milliards de km = 268 000 UA" });
+const partVoisinage = S.part("voisinage", "Le voisinage du Soleil", { etiquette: false,
+  texte: "Dans un rayon de 50 années-lumière, on compte environ 1 500 étoiles, surtout des naines rouges invisibles à l'œil nu. Beaucoup des étoiles brillantes de notre ciel sont proches : Sirius, Véga, Arcturus. On les voit telles qu'elles étaient il y a 8, 25 ou 37 ans. Les étoiles pâles sont placées au hasard pour montrer la densité réelle.",
+  chiffres: "Sirius 8,6 al · Altaïr 16,7 al · Véga 25 al · Arcturus 37 al · Aldébaran 65 al" });
+
+// ================= Voie lactée =================
+const gauss = (r) => (r() + r() + r() + r() - 2) * 1.732;
+/** Galaxie spirale schématique (unité : 1 000 al). Bras traînants pour une rotation horaire vue du nord. */
+function galaxieSpirale(o) {
+  const r = alea(o.graine), k = collecteur(), tanP = Math.tan(o.pas * DEG);
+  const poidsBras = o.bras.reduce((s, b) => s + b.poids, 0);
+  for (let i = 0; i < o.n; i++) {
+    const t = r();
+    let x, y, h, c, s, e = 0.55 + 0.45 * r();
+    if (t < o.bulbe) {
+      x = gauss(r) * o.rb; y = gauss(r) * o.rb; h = gauss(r) * o.rb * 0.6; c = 0xffd9a0; s = 1.4 + r() * 1.2;
+    } else if (t < o.bulbe + o.barre) {
+      const a = (r() * 2 - 1) * o.lb, ca = Math.cos(o.angleBarre * DEG), sa = Math.sin(o.angleBarre * DEG);
+      x = a * ca + gauss(r) * o.lb * 0.12; y = a * sa + gauss(r) * o.lb * 0.12; h = gauss(r) * o.lb * 0.07; c = 0xffd39a; s = 1.3 + r();
+    } else {
+      const R = Math.min(o.rayon, -o.rd * Math.log(1 - r() * (1 - Math.exp(-o.rayon / o.rd))));
+      let th;
+      if (r() < o.fracBras && R > o.r0 * 0.7) {
+        let q = r() * poidsBras, b = o.bras[0];
+        for (const bb of o.bras) { q -= bb.poids; if (q <= 0) { b = bb; break; } }
+        th = b.th0 * DEG + Math.log(R / o.r0) / tanP + gauss(r) * (0.09 + 1.2 / Math.max(R, 1));
+        c = r() < 0.05 ? COULEURS.corail : 0xe3ebff; s = 1.2 + r() * 1.5;
+      } else {
+        th = r() * 2 * Math.PI; c = 0xc9cfdd; s = 1 + r() * 1.2; e *= 0.7;
+      }
+      x = R * Math.cos(th); y = R * Math.sin(th); h = gauss(r) * o.ep;
+    }
+    k.ajoute(x, h, -y, c, s, e);
+  }
+  return k.points(o.opacite ?? 0.85);
+}
+const partGalaxie = S.part("voielactee", "La Voie lactée", { etiquette: false,
+  texte: "Notre galaxie : un disque de 100 000 années-lumière, avec une barre centrale et des bras spiraux, qui contient 100 à 400 milliards d'étoiles. Le Soleil est en banlieue, à 26 000 al du centre, et en fait le tour en ≈ 230 millions d'années. La bande laiteuse du ciel d'été, c'est ce disque vu de l'intérieur, par la tranche. Le dessin des bras est schématique.",
+  chiffres: "Diamètre ≈ 100 000 al · épaisseur du disque ≈ 1 000 al · Soleil à 26 000 al du centre · 230 km/s" });
+{
+  const g = new THREE.Group();
+  g.add(galaxieSpirale({ graine: 41, n: 42000, rayon: 52, rd: 11, r0: 13, pas: 13, ep: 0.35, bulbe: 0.13, rb: 2.4, barre: 0.08, lb: 13, angleBarre: 153, fracBras: 0.62,
+    bras: [{ th0: 153, poids: 1 }, { th0: -27, poids: 1 }, { th0: 63, poids: 0.45 }, { th0: -117, poids: 0.45 }] }));
+  g.add(volumeClic(new THREE.CylinderGeometry(50, 50, 2, 48)));
+  objet(g, { P: P_CG, unite: 1000 * AL, part: partGalaxie, fen: [15.7, 20.6] });
+}
+
+// ================= Nuages de Magellan, Groupe local =================
+/** Galaxie irrégulière : une barre et un nuage diffus (unité : 1 000 al). */
+function galaxieIrreguliere(graine, n, rayon) {
+  const r = alea(graine), k = collecteur();
+  for (let i = 0; i < n; i++) {
+    const barre = r() < 0.35;
+    const x = barre ? gauss(r) * rayon * 0.45 : gauss(r) * rayon * 0.5, y = barre ? gauss(r) * rayon * 0.1 : gauss(r) * rayon * 0.5, h = gauss(r) * rayon * 0.15;
+    k.ajoute(x, h, y, r() < 0.07 ? COULEURS.corail : 0xdfe6f2, 1.2 + r() * 1.3, 0.5 + 0.5 * r());
+  }
+  return k.points(0.8);
+}
+const partMagellan = S.part("magellan", "Nuages de Magellan", { etiquette: false,
+  texte: "Deux petites galaxies satellites de la Voie lactée, bien visibles à l'œil nu depuis l'hémisphère Sud. Le Grand Nuage est à 160 000 al, le Petit à 200 000 al. Leur lumière est partie quand Homo sapiens peuplait déjà l'Afrique.",
+  chiffres: "Grand Nuage 160 000 al · Petit Nuage 200 000 al · diamètres ≈ 30 000 et 19 000 al" });
+for (const [P, graine, n, ray] of [[P_LMC, 51, 3500, 15], [P_SMC, 52, 2000, 9]]) {
+  const g = new THREE.Group();
+  g.add(galaxieIrreguliere(graine, n, ray));
+  g.add(volumeClic(new THREE.SphereGeometry(ray * 0.8, 16, 12)));
+  objet(g, { P, unite: 1000 * AL, part: partMagellan, fen: [17.0, 20.4] });
+}
+/** Orientation d'un disque incliné de i degrés sur la ligne de visée (angle de position pa). */
+function orientationDisque(P, i, pa) {
+  const L = P.clone().normalize();
+  const w = new THREE.Vector3(0, 1, 0).addScaledVector(L, -L.y).normalize();
+  w.applyAxisAngle(L, pa * DEG);
+  const n = L.clone().multiplyScalar(-Math.cos(i * DEG)).addScaledVector(w, Math.sin(i * DEG)).normalize();
+  return new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), n);
+}
+const partAndromede = S.part("andromede", "Andromède (M31)", { etiquette: false,
+  texte: "La grande galaxie spirale la plus proche, un peu plus grande que la nôtre. À 2,5 millions d'al, c'est l'objet le plus lointain visible à l'œil nu : une petite tache floue dans le ciel d'automne. Sa lumière est partie quand apparaissaient les premiers humains, en Afrique. Elle se rapproche de nous et pourrait entrer en collision avec la Voie lactée dans quelques milliards d'années.",
+  chiffres: "2,5 millions d'al · diamètre ≈ 220 000 al · ≈ 1 000 milliards d'étoiles" });
+{
+  const g = new THREE.Group();
+  g.add(galaxieSpirale({ graine: 61, n: 26000, rayon: 110, rd: 22, r0: 12, pas: 11, ep: 0.6, bulbe: 0.2, rb: 6, barre: 0.02, lb: 10, angleBarre: 0, fracBras: 0.55,
+    bras: [{ th0: 0, poids: 1 }, { th0: 180, poids: 1 }] }));
+  g.add(volumeClic(new THREE.CylinderGeometry(75, 75, 6, 32)));
+  objet(g, { P: P_M31, unite: 1000 * AL, q0: orientationDisque(P_M31, 77, 38), part: partAndromede, fen: [18.0, 21.6] });
+  objet(galaxieSpirale({ graine: 71, n: 6000, rayon: 30, rd: 7, r0: 2, pas: 16, ep: 0.3, bulbe: 0.06, rb: 1.2, barre: 0, lb: 1, angleBarre: 0, fracBras: 0.6,
+    bras: [{ th0: 0, poids: 1 }, { th0: 180, poids: 1 }], opacite: 0.75 }), { P: P_M33, unite: 1000 * AL, q0: orientationDisque(P_M33, 54, 23), fen: [18.0, 21.6] });
+  // galaxies naines du Groupe local (positions schématiques, autour des deux grandes spirales)
+  const r = alea(81), k = collecteur(), v = new THREE.Vector3();
+  for (let i = 0; i < 80; i++) {
+    const base = i < 35 ? P_CG : i < 70 ? P_M31 : P_LG;
+    v.randomDirection().multiplyScalar((i < 70 ? 1.2 : 4) * Math.cbrt(r()) * MAL).add(base).sub(P_LG).divideScalar(MAL);
+    k.ajoute(v.x, v.y, v.z, 0xd8dcea, 2 + r() * 1.8, 0.45 + 0.4 * r());
+  }
+  objet(k.points(), { P: P_LG, unite: MAL, fen: [18.2, 21.6] });
+}
+const partGroupe = S.part("groupelocal", "Le Groupe local", { etiquette: false,
+  texte: "La Voie lactée, Andromède et la galaxie du Triangle (M33) dominent un petit groupe d'une centaine de galaxies, surtout des naines, liées par la gravitation. L'ensemble mesure environ 10 millions d'années-lumière. Les petites galaxies sont placées de façon schématique.",
+  chiffres: "≈ 10 millions d'al · plus de 80 galaxies connues · M33 à 2,7 millions d'al" });
+
+// ================= Laniakea =================
+const partVierge = S.part("vierge", "L'amas de la Vierge", { etiquette: false,
+  texte: "Le gros amas de galaxies le plus proche : plus de 1 300 galaxies, dont la géante elliptique M87 et son trou noir photographié en 2019. Sa lumière est partie il y a 54 millions d'années, peu après la disparition des dinosaures. Les petits télescopes du club y montrent des dizaines de galaxies au printemps.",
+  chiffres: "≈ 54 millions d'al · plus de 1 300 galaxies · M87 : 6,5 milliards de masses solaires au centre" });
+const partLani = S.part("laniakea", "Laniakea", { etiquette: false,
+  texte: "Le superamas qui nous contient, défini en 2014 par le mouvement des galaxies : environ 100 000 galaxies qui « s'écoulent » vers une même région, le Grand Attracteur. Son nom signifie « horizon immense » en hawaïen. Il mesure ≈ 520 millions d'al et la Voie lactée se trouve près de son bord. Les galaxies et les courants sont dessinés de façon schématique.",
+  chiffres: "Diamètre ≈ 520 millions d'al · ≈ 100 000 galaxies · Grand Attracteur à ≈ 250 millions d'al" });
+const lani = { courbes: [], flux: null };
+{
+  const r = alea(91), k = collecteur(), v = new THREE.Vector3();
+  const loc = (P) => P.clone().sub(P_LANI).divideScalar(MAL);
+  const amas = [[P_VIERGE, 1300, 4], [gal(302.4, 21.6, 170 * MAL), 900, 5], [gal(325.3, -7.3, 220 * MAL), 1000, 5],
+    [gal(269.6, 26.5, 160 * MAL), 700, 5], [gal(332, -24, 200 * MAL), 600, 6], [gal(236.7, -53.6, 62 * MAL), 300, 3], [P_LANI, 900, 9]];
+  for (const [P, n, sg] of amas) {
+    const c = loc(P);
+    for (let i = 0; i < n; i++) k.ajoute(c.x + gauss(r) * sg, c.y + gauss(r) * sg, c.z + gauss(r) * sg, r() < 0.5 ? 0xffe3b0 : 0xe3e9f5, 1.4 + r() * 1.2, 0.45 + 0.4 * r());
+  }
+  // courants : des filaments de galaxies qui convergent vers le Grand Attracteur
+  const debuts = [loc(P_SOLEIL), loc(P_VIERGE)];
+  for (let i = 0; i < 34; i++) debuts.push(v.randomDirection().multiplyScalar(150 + 110 * r()).clone().setY(v.y * 0.55));
+  for (const [j, A] of debuts.entries()) {
+    const via = j === 1 ? loc(gal(302.4, 21.6, 170 * MAL)) : A.clone().multiplyScalar(0.5).add(new THREE.Vector3(gauss(r), gauss(r) * 0.5, gauss(r)).multiplyScalar(30));
+    const courbe = new THREE.QuadraticBezierCurve3(A.clone(), via, new THREE.Vector3(gauss(r) * 4, gauss(r) * 4, gauss(r) * 4));
+    lani.courbes.push(courbe);
+    const n = 380;
+    for (let q = 0; q < n; q++) {
+      const p = courbe.getPoint(r());
+      k.ajoute(p.x + gauss(r) * 6, p.y + gauss(r) * 4, p.z + gauss(r) * 6, r() < 0.4 ? 0xffe3b0 : 0xe3e9f5, 1.2 + r() * 1.2, 0.35 + 0.4 * r());
+    }
+  }
+  const g = new THREE.Group();
+  g.add(k.points(0.8));
+  const traits = [];
+  for (const cb of lani.courbes) { const pts = cb.getPoints(40); for (let i = 0; i < 40; i++) traits.push(pts[i], pts[i + 1]); }
+  g.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(traits), ligneMat(COULEURS.ambre, 0.16)));
+  const f = collecteur();
+  for (let i = 0; i < lani.courbes.length * 3; i++) f.ajoute(0, 0, 0, COULEURS.ambre, 4.5);
+  lani.flux = f.points(0.9);
+  g.add(lani.flux);
+  g.add(enveloppe(260, COULEURS.ambre, 0.25));
+  g.add(volumeClic(new THREE.SphereGeometry(260, 32, 20), true));
+  lani.ob = objet(g, { P: P_LANI, unite: MAL, part: partLani, fen: [19.9, 22.9] });
+  const gv = new THREE.Group();
+  gv.add(volumeClic(new THREE.SphereGeometry(10, 16, 12)));
+  objet(gv, { P: P_VIERGE, unite: MAL, part: partVierge, fen: [19.9, 22.0] });
+}
+
+// ================= Toile cosmique =================
+const partToile = S.part("toile", "La toile cosmique", { etiquette: false,
+  texte: "À très grande échelle, les galaxies et les amas s'alignent sur des filaments qui entourent d'immenses vides. Cette « toile » emplit tout l'Univers, sans centre ni bord. À ces distances, l'expansion de l'Univers complique tout : la distance d'aujourd'hui et le temps de trajet de la lumière ne sont plus égaux (voir <a class=\"voir\" href=\"../expansion-univers/\">L'expansion de l'Univers</a>). Le dessin est schématique.",
+  chiffres: "Vides de 100 à 300 millions d'al · filaments longs de centaines de millions d'al · des centaines de milliards de galaxies" });
+{
+  const r = alea(101), k = collecteur(), RT = 2.4, N = 760;
+  const noeuds = [], v = new THREE.Vector3();
+  for (let i = 0; i < N; i++) noeuds.push(v.randomDirection().multiplyScalar(RT * Math.cbrt(r())).clone());
+  const eclat = (p) => 1 - lisse(RT * 0.65, RT, p.length());
+  const aretes = new Set();
+  noeuds.forEach((a, i) => {
+    const d = noeuds.map((b, j) => [a.distanceToSquared(b), j]).sort((x, y) => x[0] - y[0]);
+    for (let q = 1; q <= 3; q++) aretes.add(i < d[q][1] ? `${i}-${d[q][1]}` : `${d[q][1]}-${i}`);
+  });
+  for (const ar of aretes) {
+    const [i, j] = ar.split("-").map(Number), a = noeuds[i], b = noeuds[j], L = a.distanceTo(b), n = Math.round(L * 90);
+    for (let q = 0; q < n; q++) {
+      const p = a.clone().lerp(b, r()).add(new THREE.Vector3(gauss(r), gauss(r), gauss(r)).multiplyScalar(0.01));
+      k.ajoute(p.x, p.y, p.z, r() < 0.5 ? 0xffe3b0 : 0xe3e9f5, 1.2 + r(), (0.35 + 0.35 * r()) * eclat(p));
+    }
+  }
+  for (const a of noeuds) for (let q = 0; q < 22; q++) {
+    const p = a.clone().add(new THREE.Vector3(gauss(r), gauss(r), gauss(r)).multiplyScalar(0.012));
+    k.ajoute(p.x, p.y, p.z, COULEURS.etoile, 1.5 + r() * 1.2, (0.5 + 0.4 * r()) * eclat(p));
+  }
+  const g = new THREE.Group();
+  g.add(k.points(0.85));
+  g.add(volumeClic(new THREE.SphereGeometry(RT, 32, 20), true));
+  objet(g, { unite: GAL, part: partToile, fen: [21.5, 23.2] });
+}
+
+// ================= Univers observable =================
+const R_OBS = 46.5;   // milliards d'al
+const partUnivers = S.part("univers", "L'Univers observable", { etiquette: false,
+  texte: `La sphère d'où la lumière a eu le temps de nous parvenir depuis le Big Bang, il y a 13,8 milliards d'années. Son rayon n'est pas de 13,8 mais de ≈ 46,5 milliards d'al : pendant le voyage de la lumière, l'espace s'est dilaté. Tout au bord, on voit le fond diffus cosmologique, la lumière émise 380 000 ans après le Big Bang (voir <a class="voir" href="../histoire-univers/">L'histoire de l'Univers</a>). Chaque observateur est au centre de son propre Univers observable : nous ne sommes pas au centre de l'Univers.`,
+  chiffres: "Diamètre ≈ 93 milliards d'al · âge 13,8 milliards d'années · fond diffus émis 380 000 ans après le Big Bang" });
+{
+  const r = alea(111), k = collecteur(), v = new THREE.Vector3(), centres = [];
+  for (let i = 0; i < 1600; i++) centres.push(v.randomDirection().multiplyScalar(R_OBS * 0.98 * Math.cbrt(r())).clone());
+  for (let i = 0; i < 26000; i++) {
+    const c = centres[Math.floor(r() * centres.length)];
+    const p = c.clone().add(new THREE.Vector3(gauss(r), gauss(r), gauss(r)).multiplyScalar(0.9));
+    if (p.length() > R_OBS) continue;
+    k.ajoute(p.x, p.y, p.z, r() < 0.5 ? 0xffe3b0 : 0xe3e9f5, 1.1 + r() * 0.9, 0.3 + 0.35 * r());
+  }
+  // fond diffus : taches de température dessinées au hasard
+  const cv = document.createElement("canvas"); cv.width = 1024; cv.height = 512;
+  const ctx = cv.getContext("2d");
+  ctx.fillStyle = css(COULEURS.orange); ctx.fillRect(0, 0, 1024, 512);
+  const tons = [COULEURS.corail, COULEURS.ambre, COULEURS.etoile, COULEURS.orange, 0x9a3c2c];
+  for (let i = 0; i < 2600; i++) {
+    const x = r() * 1024, y = r() * 512, rr = 4 + r() ** 2 * 26;
+    const gr = ctx.createRadialGradient(x, y, 0, x, y, rr);
+    const t = css(tons[Math.floor(r() * tons.length)]);
+    gr.addColorStop(0, t + "aa"); gr.addColorStop(1, t + "00");
+    ctx.fillStyle = gr; ctx.fillRect(x - rr, y - rr, 2 * rr, 2 * rr);
+  }
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const g = new THREE.Group();
+  g.add(k.points(0.9));
+  g.add(new THREE.Mesh(new THREE.SphereGeometry(R_OBS, 96, 64), new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.22, depthWrite: false, side: THREE.DoubleSide, toneMapped: false })));
+  g.add(volumeClic(new THREE.SphereGeometry(R_OBS, 32, 20), true));
+  objet(g, { unite: GAL, part: partUnivers, fen: [23.0, Infinity] });
+}
+
+// repère « Vous êtes ici » (Soleil) aux grandes échelles
+const obIci = objet(marqueur(COULEURS.etoile, 8), { fen: [15.4, Infinity] });
+
+// ================= Lumière en temps réel (Lune → Terre, Soleil → Terre) =================
+const photons = (() => {
+  const k = collecteur();
+  for (let i = 0; i < 12; i++) k.ajoute(0, 0, 0, i < 2 ? COULEURS.etoile : COULEURS.ambre, 7);
+  const p = k.points();
+  const ligne = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3()]), ligneMat(COULEURS.ambre, 0.35));
+  ligne.frustumCulled = false;
+  scene.add(p, ligne);
+  return { p, ligne, ageSoleil: 0 };
+})();
+const T_LUNE = D_LUNE / C_KMS;                       // 1,28 s
+const T_SOLEIL = P_TERRE.length() / C_KMS;           // ≈ 499 s
+const ECART_SOLEIL = 60;                             // un photon toutes les minutes
+function majPhotons(time) {
+  const aLune = fenetre(z, [-Infinity, 7.0], 0.35), aSoleil = fenetre(z, [7.65, 9.1], 0.35);
+  const on = S.state.lumiere && (aLune > 0 || aSoleil > 0);
+  photons.p.visible = photons.ligne.visible = on;
+  if (!on) return;
+  const lune = aLune > 0;
+  const A = aff(lune ? P_LUNE : P_SOLEIL), B = aff(P_TERRE);
+  if (!lune) A.add(B.clone().sub(A).setLength(R_SOLEIL * etat.s)); // départ à la surface du Soleil
+  const pos = photons.p.geometry.attributes.position;
+  for (let i = 0; i < 12; i++) {
+    let f = -1;
+    if (lune && i === 0) { const age = time % 2; f = age < T_LUNE ? age / T_LUNE : -1; }
+    if (!lune && i < 9) { const age = (time + i * ECART_SOLEIL) % (9 * ECART_SOLEIL); f = age < T_SOLEIL ? age / T_SOLEIL : -1; if (i === 0) photons.ageSoleil = age; }
+    if (f < 0) { pos.setXYZ(i, 0, 1e6, 0); continue; }
+    pos.setXYZ(i, A.x + (B.x - A.x) * f, A.y + (B.y - A.y) * f, A.z + (B.z - A.z) * f);
+  }
+  pos.needsUpdate = true;
+  photons.p.material.uniforms.opacite.value = lune ? aLune : aSoleil;
+  photons.ligne.material.opacity = 0.35 * (lune ? aLune : aSoleil);
+  photons.ligne.geometry.attributes.position.setXYZ(0, A.x, A.y, A.z);
+  photons.ligne.geometry.attributes.position.setXYZ(1, B.x, B.y, B.z);
+  photons.ligne.geometry.attributes.position.needsUpdate = true;
+  photons.A = A; photons.B = B; photons.lune = lune;
+}
+const posPhoton = (i) => new THREE.Vector3().fromBufferAttribute(photons.p.geometry.attributes.position, i);
+S.label("Lumière : 1,3 s", () => photons.A.clone().lerp(photons.B, 0.5), { lumiere: true,
+  visible: () => photons.p.visible && photons.lune && z < 6.7 });
+const etiqPhoton = S.label("", () => posPhoton(0), { lumiere: true,
+  visible: () => photons.p.visible && !photons.lune && photons.ageSoleil < T_SOLEIL && z > 7.9 && z < 8.9 }).el;
+
+// ================= Étiquettes =================
+/** Étiquette d'un objet (cliquable si partId), visible dans la ou les fenêtres de zoom fens. */
+function etiquette(texte, pos, fens, opts = {}) {
+  return S.label(texte, () => {
+    const p = typeof pos === "function" ? pos() : pos.o.position.clone();
+    if (pos.o && pos.rayon) p.y += pos.rayon * etat.s * 1.05;
+    return p;
+  }, { ...opts, visible: () => (opts.condition ? opts.condition() : true) && (!pos.o || pos.o.visible) && dans(z, fens) });
+}
+etiquette("La Terre", obTerre, [-Infinity, 9.3], { partId: "terre" });
+etiquette("La Lune", obLune, [-Infinity, 7.0], { partId: "lune" });
+etiquette("Le Soleil", obSoleil, [-Infinity, 14.6], { partId: "soleil" });
+for (const ob of obPlanetes) {
+  if (ob.pl.nom === "Neptune") etiquette("Neptune", ob, ob.pl.et, { partId: "neptune" });
+  else etiquette(ob.pl.nom, ob, ob.pl.et);
+}
+etiquette("Ceinture de Kuiper", () => aff(ecl(L_TERRE + 140, 0, 46 * UA)), [9.4, 10.6]);
+etiquette("Voyager 1", () => aff(P_VOYAGER), [10.0, 11.6], { partId: "voyager" });
+etiquette("Héliopause", () => aff(ecl(L_TERRE + 200, 0, 121 * UA)), [10.2, 11.8]);
+etiquette("Nuage de Oort", () => aff(ecl(L_TERRE + 60, 25, 60000 * UA)), [12.3, 13.9], { partId: "oort" });
+for (const e of ETOILES) {
+  if (e.nom === "Proxima du Centaure") etiquette("Proxima du Centaure", () => aff(e.P), [12.9, 14.3], { partId: "proxima" });
+  else if (e.nom === "Sirius") etiquette("Sirius", () => aff(e.P), [14.1, 15.8], { partId: "voisinage" });
+  else if (e.et) etiquette(e.nom, () => aff(e.P), [14.2, 15.7]);
+}
+etiquette("La Voie lactée", () => aff(gal(150, 0, 47000 * AL).add(P_CG)), [16.6, 18.9], { partId: "voielactee" });
+etiquette("La Voie lactée", () => aff(P_CG), [18.9, 21.2], { partId: "voielactee" });
+etiquette("Vous êtes ici", () => aff(P_SOLEIL), [[15.6, 18.9], [22.25, 24.4]]);
+etiquette("Nuages de Magellan", () => aff(P_LMC), [17.4, 19.1], { partId: "magellan" });
+etiquette("Andromède (M31)", () => aff(P_M31), [18.6, 20.6], { partId: "andromede" });
+etiquette("Galaxie du Triangle", () => aff(P_M33), [18.9, 20.1]);
+etiquette("Groupe local", () => aff(P_LG).add(new THREE.Vector3(0, 1.5 * MAL * etat.s, 0)), [19.25, 20.9], { partId: "groupelocal" });
+etiquette("Amas de la Vierge", () => aff(P_VIERGE), [20.0, 21.5], { partId: "vierge" });
+etiquette("Grand Attracteur", () => aff(P_LANI), [20.8, 22.0]);
+etiquette("Laniakea", () => aff(P_LANI).add(new THREE.Vector3(0, 260 * MAL * etat.s, 0)), [20.6, 22.2], { partId: "laniakea" });
+etiquette("Toile cosmique", () => aff(new THREE.Vector3(1.3, 0.6, 0.4).multiplyScalar(GAL)), [21.8, 23.0], { partId: "toile" });
+etiquette("Univers observable", () => new THREE.Vector3(0, R_OBS * GAL * etat.s, 0).add(aff(P_SOLEIL)), [23.1, 24.4], { partId: "univers" });
+etiquette("Fond diffus cosmologique", () => new THREE.Vector3(R_OBS * GAL * etat.s * 0.74, -R_OBS * GAL * etat.s * 0.67, 0).add(aff(P_SOLEIL)), [23.2, 24.4]);
+
+// ================= Fiches : zoom automatique et maquette =================
+const ZOOM_PART = { terre: 4.15, lune: 5.75, soleil: 8.3, neptune: 9.82, voyager: 10.62, oort: 13.05, proxima: 13.72, voisinage: 14.75,
+  voielactee: 17.75, magellan: 18.55, andromede: 19.45, groupelocal: 19.6, vierge: 20.9, laniakea: 21.55, toile: 22.45, univers: 23.85 };
+const MAQ_PART = { terre: "terre", lune: "lune", soleil: "soleil", neptune: "neptune", voyager: "voyager", oort: "oort", proxima: "proxima", voisinage: "voisinage",
+  voielactee: "galaxie", andromede: "andromede", groupelocal: "andromede", laniakea: "laniakea", toile: "toile", univers: "univers" };
+for (const p of S.parts) {
+  p.extra = () => {
+    const maq = MAQ_PART[p.id] && S.state.maquette ? palierDe(MAQ_PART[p.id]).maq : null;
+    return maq ? `<p class="spec">Maquette : ${maq}</p>` : "";
+  };
+  p.bind = () => {
+    if (dernierLie === p.id) return;
+    dernierLie = p.id;
+    if (Math.abs(z - ZOOM_PART[p.id]) > 0.3) allerA(ZOOM_PART[p.id]);
+  };
+}
+
+// ================= Molette et pincement : changement d'échelle =================
+const toile3D = S.renderer.domElement;
+toile3D.addEventListener("wheel", (e) => {
+  e.preventDefault();
+  arreterVoyage();
+  const d = e.deltaMode === 1 ? e.deltaY * 33 : e.deltaY;
+  zCible = Math.min(Z_MAX, Math.max(Z_MIN, zCible + d * 0.0022));
+}, { passive: false });
+const doigts = new Map();
+let ecartPrec = 0;
+const ecartDoigts = () => { const [a, b] = [...doigts.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+toile3D.addEventListener("pointerdown", (e) => {
+  if (e.pointerType !== "touch") return;
+  doigts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (doigts.size === 2) ecartPrec = ecartDoigts();
+});
+toile3D.addEventListener("pointermove", (e) => {
+  if (!doigts.has(e.pointerId)) return;
+  doigts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (doigts.size === 2) {
+    const d = ecartDoigts();
+    if (ecartPrec > 0 && d > 0) { arreterVoyage(); zCible = Math.min(Z_MAX, Math.max(Z_MIN, zCible - 2.5 * Math.log10(d / ecartPrec))); }
+    ecartPrec = d;
+  }
+});
+for (const t of ["pointerup", "pointercancel"]) toile3D.addEventListener(t, (e) => { doigts.delete(e.pointerId); ecartPrec = 0; });
+
+// ================= Compteur (encart) =================
+const TXT = "rgba(196,208,224,0.85)", DIM = "rgba(196,208,224,0.5)", LIGNE = "rgba(255,255,255,0.14)";
+const hex = (h, al = 1) => { const c = new THREE.Color(h); return `rgba(${Math.round(c.r * 255)},${Math.round(c.g * 255)},${Math.round(c.b * 255)},${al})`; };
+function texte(c, t, x, y, align = "center", couleur = TXT, taille = 10) {
+  c.font = `${taille}px Arial`; c.fillStyle = couleur; c.textAlign = align; c.textBaseline = "middle"; c.fillText(t, x, y);
+}
+let encartSale = true, legendeEncart = "", zEncart = null;
+const palierProche = () => PALIERS.reduce((a, p) => (Math.abs(p.z - z) < Math.abs(a.z - z) ? p : a));
+function majEncart() {
+  const ap = S.apercu;
+  if (ap.el.hidden) return;
+  if (!encartSale && zEncart !== null && Math.abs(z - zEncart) < 0.003) return;
+  encartSale = false; zEncart = z;
+  const p = palierProche(), maq = S.state.maquette;
+  const html = `<h2>${p.nom}</h2>
+    <p>${p.mesure} : <strong style="color:${css(COULEURS.ambre)}">${p.dist}</strong></p>
+    ${p.lum ? `<p>Temps de lumière : ${p.lum}</p>` : ""}
+    ${p.vu ? `<p>${p.vu}</p>` : ""}
+    ${maq ? `<p style="color:${css(COULEURS.etoile)}">${p.maq}</p>` : ""}`;
+  if (html !== legendeEncart) { ap.legende.innerHTML = html; legendeEncart = html; }
+  // canvas : largeur de l'image et règle des puissances de 10
+  const cv = ap.canvas, W = cv.clientWidth;
+  if (!W) return;
+  const H = Math.round(W * 0.42);
+  if (cv.width !== Math.round(W * PX) || cv.height !== Math.round(H * PX)) { cv.width = Math.round(W * PX); cv.height = Math.round(H * PX); cv.style.height = H + "px"; }
+  const c = cv.getContext("2d");
+  c.setTransform(PX, 0, 0, PX, 0, 0);
+  c.clearRect(0, 0, W, H);
+  const petit = W < 200, f = petit ? 8.5 : 10;
+  const largeur = 2 * 10 ** z, al = largeur / AL;
+  texte(c, `Largeur de l'image ≈ ${fmtLongueurKm(largeur)}`, 2, 8, "left", "rgba(246,249,253,0.92)", petit ? 9 : 11);
+  const ligne2 = maq ? `Maquette (${z < Z_MAQ ? "Soleil = ballon de 20 cm" : "Voie lactée = assiette de 25 cm"}) : ${fmtMetres(largeur * (z < Z_MAQ ? MAQ_SOLEIL : MAQ_GALAXIE))}`
+    : al < 1e9 ? `La lumière la traverse en ${fmtDuree(largeur / C_KMS)}` : "Temps de lumière : voir l'expansion de l'Univers";
+  texte(c, ligne2, 2, 8 + (petit ? 13 : 16), "left", maq ? hex(COULEURS.etoile, 0.9) : DIM, f);
+  const m = 8, y = H * 0.68, L0 = 4, L1 = 24;
+  const X = (L) => m + (L - L0) / (L1 - L0) * (W - 2 * m);
+  c.strokeStyle = LIGNE; c.lineWidth = 1;
+  c.beginPath(); c.moveTo(X(L0), y); c.lineTo(X(L1), y); c.stroke();
+  for (let L = L0; L <= L1; L++) { c.beginPath(); c.moveTo(X(L), y - (L % 4 ? 2 : 4)); c.lineTo(X(L), y); c.stroke(); }
+  for (let L = L0; L <= L1; L += 4) texte(c, `10${sup(L)}`, X(L), y - 10, "center", DIM, f);
+  texte(c, "km", X(L1) + 2, y - 10, "right", DIM, f);
+  for (const [L, t] of [[5.477, "1 s"], [9.033, "1 h"], [12.976, "1 al"], [15.976, "10³ al"], [18.976, "10⁶ al"], [21.976, "10⁹ al"]]) {
+    c.strokeStyle = hex(COULEURS.ambre, 0.5); c.beginPath(); c.moveTo(X(L), y); c.lineTo(X(L), y + 3); c.stroke();
+    texte(c, t, X(L), y + 11, "center", hex(COULEURS.ambre, 0.75), f);
+  }
+  for (const q of PALIERS) {
+    const L = q.z + Math.log10(2);
+    c.fillStyle = q === p ? hex(COULEURS.ambre) : "rgba(196,208,224,0.45)";
+    c.beginPath(); c.arc(X(L), y, q === p ? 3 : 2, 0, 2 * Math.PI); c.fill();
+  }
+  const Lc = Math.log10(largeur);
+  c.strokeStyle = "rgba(246,249,253,0.9)"; c.lineWidth = 1.5;
+  c.beginPath(); c.moveTo(X(Lc), y - 7); c.lineTo(X(Lc), y + 5); c.stroke();
+}
+
+// ================= Image par image =================
+const curseurZoom = document.querySelector("#c-zoom"), sortieZoom = document.querySelector("#o-zoom");
+const boutonsPaliers = PALIERS.map((p) => document.querySelector("#r-p-" + p.id));
+let pressePrec = null;
+S.onFrame(({ dt, time }) => {
+  // voyage automatique : on avance d'une décade toutes les 2,5 s, avec une pause à chaque palier
+  if (voyage) {
+    if (voyage.pause > 0) voyage.pause -= dt;
+    else {
+      zCible = Math.min(Z_MAX, zCible + dt * 0.4);
+      const suivant = PALIERS[voyage.dernier];
+      if (suivant && zCible >= suivant.z) { zCible = suivant.z; voyage.dernier++; voyage.pause = 2.6; }
+      if (zCible >= PALIERS[PALIERS.length - 1].z && voyage.pause <= 0) arreterVoyage();
+    }
+  }
+  // zoom amorti, vitesse limitée (≈ 6 décades par seconde au plus)
+  const ecart = zCible - z;
+  if (S.reduced) z = zCible;
+  else if (Math.abs(ecart) > 1e-4) z += Math.sign(ecart) * Math.min(Math.abs(ecart) * (1 - Math.exp(-dt * 5)), 6 * dt);
+  else z = zCible;
+  if (Math.abs(+curseurZoom.value - z) > 0.004) { curseurZoom.value = z; sortieZoom.textContent = fmtLongueurKm(2 * 10 ** z); }
+
+  etat.s = U / 10 ** z;
+  centre(z, etat.c);
+  rotation(z, etat.q);
+
+  // pixels écran par unité de scène à la distance de la cible (pour les repères des astres trop petits)
+  const pxParUnite = (innerHeight / 2) / (S.camera.position.length() * Math.tan(S.camera.fov * DEG / 2));
+  for (const ob of objets) {
+    const a = fenetre(z, ob.fen);
+    ob.alpha = a;
+    if (a <= 0.001) { ob.o.visible = false; continue; }
+    aff(ob.P, tmp);
+    const taille = ob.unite * etat.s;
+    if (tmp.length() > 1e5 && taille < 1e4) { ob.o.visible = false; continue; }
+    ob.o.visible = true;
+    ob.o.position.copy(tmp);
+    ob.o.scale.setScalar(taille);
+    ob.o.quaternion.copy(etat.q).multiply(ob.q0);
+    for (const [m, base] of ob.mats) { if (m.uniforms?.opacite) m.uniforms.opacite.value = base * a; else m.opacity = base * a; }
+    if (ob.marq) {
+      const rpx = ob.rayon * etat.s * pxParUnite;
+      ob.marq.material.uniforms.opacite.value = fenetre(z, ob.marqFen) * (1 - lisse(1.5, 4, rpx));
+    }
+  }
+  terreSpin.rotation.y = time * 0.12;
+
+  // courants de Laniakea : des galaxies qui « s'écoulent » vers le Grand Attracteur
+  if (lani.ob.o.visible) {
+    const pos = lani.flux.geometry.attributes.position, v = new THREE.Vector3();
+    lani.courbes.forEach((cb, i) => {
+      for (let j = 0; j < 3; j++) { cb.getPoint(((time * 0.05 + j / 3 + i * 0.137) % 1), v); pos.setXYZ(i * 3 + j, v.x, v.y, v.z); }
+    });
+    pos.needsUpdate = true;
+  }
+
+  // lumière du Soleil sur la Terre, la Lune et les planètes
+  aff(P_SOLEIL, lumSoleil.position);
+  // ciel étoilé de fond : il s'efface quand on quitte la Galaxie
+  const ciel = 1 - lisse(15.8, 16.8, z);
+  S.ciel.material.opacity = 0.7 * ciel;
+  S.ciel.visible = ciel > 0.01;
+
+  majPhotons(time);
+  if (etiqPhoton && photons.p.visible && !photons.lune) {
+    const s = Math.floor(photons.ageSoleil), t = `Partie il y a ${Math.floor(s / 60)} min ${String(s % 60).padStart(2, "0")} s`;
+    if (etiqPhoton.textContent !== t) etiqPhoton.textContent = t;
+  }
+
+  // boutons des paliers : celui où l'on se trouve est enfoncé
+  const p = palierProche(), presse = Math.abs(p.z - z) < 0.3 ? p : null;
+  if (presse !== pressePrec) {
+    PALIERS.forEach((q, i) => boutonsPaliers[i].setAttribute("aria-pressed", String(q === presse)));
+    pressePrec = presse;
+  }
+  majEncart();
+});
+
+S.apercu.el.hidden = !S.state.compteur;
+S.start();
+</script>
+</body>
+</html>
