@@ -1,0 +1,821 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>La courbure de l'espace-temps</title>
+<meta name="description" content="Schéma 3D interactif de la gravitation selon Einstein : la masse creuse l'espace-temps (Terre, Soleil, naine blanche, étoile à neutrons, trous noirs), les billes suivent ses lignes les plus droites, et trois preuves : l'orbite de Mercure, l'éclipse de 1919 et le GPS.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, halo, faisceau, textures, legende, css } from "../commun/schema.js";
+
+// ---------- Échelle ----------
+// Schéma non proportionnel. La grille fait 10 unités de rayon ; l'astre central y est dessiné
+// avec un rayon de 0,8 à 2 unités. La profondeur du creux est exagérée (des milliards de fois
+// pour la Terre) et suit l'échelle logarithmique de la compacité de l'astre (rs / R).
+// Les billes suivent les vraies orbites de la relativité générale (géodésiques de Schwarzschild,
+// ou de Kerr dans le plan de l'équateur), calculées en unités où G = c = M = 1.
+const C2 = 8.98755e16;               // c² (m²/s²)
+const C = 299792458;                 // vitesse de la lumière (m/s)
+const MSOL = 1.32712e20;             // GM du Soleil (m³/s²)
+const RG = 10;                       // rayon de la grille
+const PROFIL_TROU = 4.3;             // profondeur du creux d'un trou noir à son horizon (sans rotation)
+const ECH_TROU = 0.45;               // trous noirs : 1 M (GM/c²) = 0,45 unité
+
+const fmt = (v, d = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: d, maximumFractionDigits: d });
+function fmtDuree(s) {
+  if (s < 1e-3) return fmt(s * 1e6, s < 1e-5 ? 1 : 0) + " µs";
+  if (s < 1) return fmt(s * 1e3, s < 1e-2 ? 1 : 0) + " ms";
+  if (s < 120) return fmt(s, s < 10 ? 2 : 0) + " s";
+  if (s < 7200) return fmt(s / 60, 0) + " min";
+  if (s < 172800) return fmt(s / 3600, 1) + " h";
+  return fmt(s / 86400, 0) + " jours";
+}
+
+// ---------- Les masses ----------
+// GM (m³/s²), R : rayon (m), rb : rayon dessiné, a : rotation (trou de Kerr, en unités de M)
+const MASSES = {
+  terre: { nom: "Terre", GM: 3.986e14, R: 6.371e6, rb: 1.4,
+    texte: "Son creux est minuscule : il faudrait comprimer la Terre en une bille de 9 mm de rayon pour en faire un trou noir. Ici, il est exagéré des milliards de fois. Près de la Terre, c'est surtout le temps qui est déformé : il s'écoule un peu moins vite en bas qu'en haut, et c'est cette différence qui fait tomber les objets.",
+    chiffres: "Masse 5,97 × 10²⁴ kg · rayon 6 371 km · rayon de Schwarzschild 8,9 mm · retard à la surface 60 µs par jour" },
+  soleil: { nom: "Soleil", GM: MSOL, R: 6.957e8, rb: 1.6,
+    texte: "Il contient 99,9 % de la masse du Système solaire. Son creux reste peu profond : il faudrait le comprimer en une boule de 3 km de rayon pour en faire un trou noir. Ses effets relativistes sont faibles, mais on les mesure : l'orbite de Mercure et la déviation de la lumière des étoiles (boutons « Les preuves »).",
+    chiffres: "Masse 333 000 Terres · rayon 696 000 km · rayon de Schwarzschild 2,95 km · retard à la surface 0,18 s par jour" },
+  naine: { nom: "Naine blanche", GM: 1.02 * MSOL, R: 5.85e6, rb: 1.0,
+    texte: "Le cœur d'une étoile comme le Soleil en fin de vie : la masse du Soleil dans une boule de la taille de la Terre. Une cuillère à café de sa matière pèserait environ 5 tonnes. La lumière qui en sort perd de l'énergie en remontant du creux : ses raies sont décalées vers le rouge, un effet mesuré sur Sirius B.",
+    chiffres: "Exemple : Sirius B · 1,02 masse solaire · rayon ≈ 5 900 km · retard à la surface 22 s par jour" },
+  neutrons: { nom: "Étoile à neutrons", GM: 1.4 * MSOL, R: 1.2e4, rb: 0.8,
+    texte: "Le reste de l'explosion d'une étoile massive : 1,4 fois la masse du Soleil dans une sphère de 24 km de diamètre, faite presque uniquement de neutrons. À sa surface, le temps passe 19 % moins vite que loin d'elle. Les orbites proches tournent nettement sur elles-mêmes à chaque tour : c'est l'effet observé sur Mercure, en beaucoup plus fort.",
+    chiffres: "1,4 masse solaire · rayon ≈ 12 km · rayon de Schwarzschild 4,1 km · retard à la surface 4,6 h par jour" },
+  stellaire: { nom: "Trou noir stellaire", GM: 10 * MSOL, a: 0, trou: true,
+    texte: "Une étoile massive effondrée sur elle-même. Toute sa masse est cachée sous l'horizon, la frontière d'où même la lumière ne ressort pas. Aucune orbite stable n'existe à moins de 3 fois le rayon de l'horizon : une bille qui descend plus bas plonge. Vu de loin, une horloge qui approche de l'horizon semble s'arrêter. L'horizon, le disque et l'ombre sont détaillés dans le support <a href='../trou-noir/'>Anatomie d'un trou noir</a>.",
+    chiffres: "10 masses solaires · horizon de 30 km de rayon · dernière orbite stable à 89 km, parcourue en 4,6 ms" },
+  sgra: { nom: "Sagittarius A*", GM: 4.3e6 * MSOL, a: 0, trou: true,
+    texte: "Le trou noir géant du centre de la Voie lactée, photographié par l'Event Horizon Telescope en 2022. Son creux a exactement la même forme que celui du petit : mesurées en rayons d'horizon, les orbites sont identiques. Mais tout est 430 000 fois plus grand et plus lent, et au bord de l'horizon les forces de marée sont très douces. L'horizon, le disque et l'ombre sont détaillés dans le support <a href='../trou-noir/'>Anatomie d'un trou noir</a>.",
+    chiffres: "4,3 millions de masses solaires · horizon de 12,7 millions de km de rayon (18 rayons solaires) · dernière orbite stable parcourue en 33 min" },
+  kerr: { nom: "Trou noir en rotation", GM: 10 * MSOL, a: 0.998, trou: true,
+    texte: "Un trou noir de 10 masses solaires qui tourne presque à la vitesse maximale possible (trou noir de Kerr). Il entraîne l'espace-temps avec lui, comme une cuillère qui tourne dans du miel. Les billes qui tournent dans son sens peuvent descendre jusqu'à 18 km ; celles qui tournent à contre-sens plongent dès 133 km. L'horizon, le disque et l'ombre sont détaillés dans le support <a href='../trou-noir/'>Anatomie d'un trou noir</a>.",
+    chiffres: "10 masses solaires · rotation 99,8 % du maximum · horizon ≈ 16 km · orbites stables jusqu'à 18 km (même sens) ou 133 km (contre-sens)" },
+};
+const ORDRE_MASSES = ["terre", "soleil", "naine", "neutrons", "stellaire", "sgra", "kerr"];
+
+// ---------- Géométrie de Kerr (M = 1) ----------
+const horizon = (a) => 1 + Math.sqrt(1 - a * a);
+/** Rayon de la dernière orbite circulaire stable (Bardeen), s = +1 même sens, −1 contre-sens. */
+function isco(a, s = 1) {
+  const z1 = 1 + Math.cbrt(1 - a * a) * (Math.cbrt(1 + a) + Math.cbrt(1 - a));
+  const z2 = Math.sqrt(3 * a * a + z1 * z1);
+  return 3 + z2 - s * Math.sqrt((3 - z1) * (3 + z1 + 2 * z2));
+}
+/** Moment cinétique d'une orbite circulaire de rayon r (Bardeen), s = sens. */
+function Lcirc(r, a, s) {
+  const sr = Math.sqrt(r);
+  return s * (r * r - 2 * s * a * sr + a * a) / (Math.pow(r, 0.75) * Math.sqrt(r * sr - 3 * sr + 2 * s * a));
+}
+/** Énergie E d'une bille lâchée sans vitesse radiale en r0 avec un moment cinétique L. */
+function energie(r0, a, L) {
+  const A = r0 * r0 + a * a, D = r0 * r0 - 2 * r0 + a * a;
+  const qa = A * A - D * a * a, qb = -2 * A * a * L + 2 * D * a * L, qc = a * a * L * L - D * r0 * r0 - D * L * L;
+  return (-qb + Math.sqrt(Math.max(0, qb * qb - 4 * qa * qc))) / (2 * qa);
+}
+
+// ---------- État ----------
+const sim = { masse: "soleil", mode: "toile", vitesse: 0.9 };
+const masse = () => MASSES[sim.masse];
+
+// ---------- Profil du creux ----------
+// { rb : rayon dessiné de l'astre, D : profondeur à sa surface, rh : horizon dessiné (trou noir), k : échelle 1/ρ }
+let prof = null;
+function profilMasse(id) {
+  const m = MASSES[id];
+  if (m.trou) {
+    const rh = horizon(m.a) * ECH_TROU;
+    return { trou: true, rh, k: PROFIL_TROU * 2 * ECH_TROU, rb: rh, kerr: m.a > 0 };
+  }
+  const comp = 2 * m.GM / C2 / m.R; // rs / R
+  const D = 0.5 + 0.42 * (Math.log10(comp) + 9);
+  return { rb: m.rb, D, k: D * m.rb };
+}
+/** Hauteur de la toile à la distance ρ du centre (négative : creux). */
+function hauteur(rho) {
+  const p = prof;
+  if (p.trou) return -p.k / Math.sqrt(Math.max(rho, p.rh) ** 2 + 0.06); // adouci : le trou en rotation, plus petit, ne s'enfonce pas à l'infini
+  if (rho >= p.rb) return -p.k / rho;
+  return -p.D * (1.5 - 0.5 * (rho / p.rb) ** 2);
+}
+const hBord = () => hauteur(RG);
+/** Hauteur du centre de l'astre, posé au fond de son creux. */
+const yAstre = () => -1.5 * prof.D + prof.rb * 0.55;
+/** Point de la toile (ρ, angle φ compté dans le sens direct vu de dessus), soulevé de dy. */
+const surToile = (rho, phi, dy = 0, out = new THREE.Vector3()) =>
+  out.set(rho * Math.cos(phi), hauteur(Math.min(rho, RG)) + dy, -rho * Math.sin(phi));
+
+// ---------- Schéma ----------
+const TITRES_ENCART = { toile: "Le temps ralenti", mercure: "Avance du périhélie de Mercure", eclipse: "Déviation de la lumière", gps: "Horloges des satellites GPS" };
+
+const S = createSchema({
+  surtitre: "Support de formation · Gravitation",
+  titre: "La courbure de l'espace-temps",
+  sousTitre: "Exemple : le Soleil et l'orbite de Mercure",
+  distanceMin: 3,
+  distanceMax: 60,
+  apercu: { titre: TITRES_ENCART.toile },
+  commandes: [
+    { type: "raccourcis", id: "masse", label: "Masse centrale", boutons: ORDRE_MASSES.map((id) => (
+      { id: "m-" + id, label: MASSES[id].nom, onClick: () => choisirMasse(id) })) },
+    { type: "raccourcis", id: "preuve", label: "Les preuves", boutons: [
+      { id: "p-mercure", label: "Orbite de Mercure", onClick: () => choisirMode("mercure") },
+      { id: "p-eclipse", label: "Éclipse de 1919", onClick: () => choisirMode("eclipse") },
+      { id: "p-gps", label: "GPS", onClick: () => choisirMode("gps") },
+    ] },
+    { type: "curseur", id: "vitesse", label: "Vitesse des billes", min: 50, max: 150, pas: 1, valeur: 90,
+      format: (v) => v + " %", retour: "Orbite ronde : 100 %",
+      onInput: (v) => { sim.vitesse = v / 100; lancerBilles(); } },
+    { type: "bascule", id: "grille", label: "Grille", actif: true, onChange: (v) => { grille.group.visible = v; } },
+    { type: "bascule", id: "traj", label: "Trajectoires", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => sim.mode === "eclipse" ? [5.5, 15, 25] : [9.5, 8.5, 13.5],
+      cible: () => sim.mode === "eclipse" ? [5, -1.2, 1.5] : [0, masse().trou && sim.mode === "toile" ? -2.8 : -2, 0] },
+    { id: "ras", label: "Au ras de la grille", pos: () => sim.mode === "eclipse" ? [3, 0.2, 17] : [1.5, 0.2, 15.5],
+      cible: () => sim.mode === "eclipse" ? [3, -1.3, 0] : [0, -1.6, 0] },
+    { id: "dessus", label: "Dessus", pos: () => sim.mode === "eclipse" ? [5, 27, 0.6] : [0, 23, 0.6],
+      cible: () => sim.mode === "eclipse" ? [5, -1, 0] : [0, -1, 0] },
+  ],
+  intro: () => INTROS[sim.mode](),
+});
+
+// ---------- Fiches de vue d'ensemble ----------
+const INTROS = {
+  toile: () => `
+    <div class="eyebrow">La gravitation selon Einstein</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Pour Einstein (1915), la gravitation n'est pas une force : une masse courbe l'espace et le temps autour d'elle." },
+      { couleur: COULEURS.ambre, texte: "Un astre en mouvement suit la ligne « la plus droite » possible dans cet espace-temps courbé. Vue de loin, cette ligne est une orbite." },
+      { couleur: COULEURS.orange, texte: "Plus l'astre est compact, plus le creux est profond. Près d'une étoile à neutrons ou d'un trou noir, les orbites tournent sur elles-mêmes, et une bille trop lente plonge." },
+    ])}
+    <p><strong>Les limites de l'image.</strong> La toile ne montre que 2 des 3 dimensions de l'espace, et pas le temps. La bille y roule parce que la pesanteur la tire vers le bas : c'est expliquer la gravité… par la gravité. Près de la Terre, l'espace n'est presque pas courbé : c'est surtout le temps qui s'écoule moins vite en bas, et cela suffit à faire tomber les objets.</p>
+    <p class="spec">Choisir une masse, puis régler la vitesse des billes : 100 % donne une orbite ronde, au-delà de 141 % la bille s'échappe. Les boutons « Les preuves » montrent les trois mesures qui ont donné raison à Einstein.</p>`,
+  mercure: () => `
+    <div class="eyebrow">Preuve n° 1 · l'orbite de Mercure</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Mercure, la planète la plus proche du Soleil, suit une ellipse allongée. Son point le plus proche du Soleil s'appelle le périhélie." },
+      { couleur: COULEURS.ambre, texte: "L'ellipse tourne lentement : le périhélie avance de 574″ (secondes d'arc) par siècle. L'attraction des autres planètes, calculée avec Newton, en explique 531″." },
+      { couleur: COULEURS.orange, texte: "Il manquait 43″ par siècle, un mystère depuis 1859. En 1915, Einstein trouve exactement 43″ avec sa théorie : le creux du Soleil fait tourner l'orbite." },
+    ])}
+    <p class="spec">Rotation exagérée environ 400 000 fois : à chaque tour, l'orbite tourne ici de 12°. En réalité, la part due à Einstein n'est que de 0,1″ par tour (Mercure fait 415 tours par siècle). Soleil dessiné beaucoup trop gros.</p>`,
+  eclipse: () => `
+    <div class="eyebrow">Preuve n° 2 · l'éclipse de 1919</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "La lumière d'une étoile lointaine passe tout près du Soleil. Elle suit le creux de l'espace-temps et sa trajectoire se courbe." },
+      { couleur: COULEURS.ambre, texte: "Depuis la Terre, on voit l'étoile dans la direction d'arrivée de sa lumière : un peu plus loin du Soleil que sa vraie position." },
+      { couleur: COULEURS.orange, texte: "Einstein prévoit un décalage de 1,75″ au bord du Soleil, le double de ce que donne Newton (0,87″). Pour voir ces étoiles en plein jour, il faut une éclipse totale." },
+    ])}
+    <p class="spec">Le 29 mai 1919, les équipes d'Eddington photographient les étoiles autour du Soleil éclipsé, à Sobral (Brésil) et à Príncipe (golfe de Guinée). Résultat : 1,98″ et 1,61″, plus proches d'Einstein que de Newton. Aujourd'hui, la radioastronomie confirme la valeur d'Einstein à 0,01 % près. Angles exagérés environ 100 000 fois.</p>`,
+  gps: () => `
+    <div class="eyebrow">Preuve n° 3 · le GPS</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Les satellites GPS tournent à 20 200 km d'altitude. Chacun porte une horloge atomique et envoie l'heure exacte de chaque signal." },
+      { couleur: COULEURS.ambre, texte: "Le récepteur calcule sa distance à chaque satellite d'après le temps de trajet du signal, à la vitesse de la lumière : 1 µs d'erreur donne 300 m d'erreur." },
+      { couleur: COULEURS.orange, texte: "Plus haut dans le creux de la Terre, le temps passe plus vite : les horloges des satellites avancent de 38 µs par jour. Sans correction, la position dériverait d'environ 10 km par jour." },
+    ])}
+    <p class="spec">Les ingénieurs règlent les horloges avant le lancement : elles battent à 10,229 999 995 43 MHz au lieu de 10,23 MHz, pour battre juste une fois en orbite. La relativité générale sert donc tous les jours, dans chaque téléphone.</p>`,
+};
+
+// ---------- Éclairage ----------
+S.lumieres.principale.position.set(-6, 12, 8);
+
+// ---------- Groupes des quatre scènes ----------
+const scenes = {};
+for (const id of ["toile", "mercure", "eclipse", "gps"]) { scenes[id] = new THREE.Group(); S.scene.add(scenes[id]); }
+const matLigne = (couleur, op) => new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: op, depthWrite: false });
+const matTirets = (couleur, op, t = 0.18) => new THREE.LineDashedMaterial({ color: couleur, transparent: true, opacity: op, dashSize: t, gapSize: t * 0.8, depthWrite: false });
+const ligne = (pts, mat) => { const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat); if (mat.isLineDashedMaterial) l.computeLineDistances(); return l; };
+function poserLigne(l, pts) {
+  l.geometry.dispose(); l.geometry = new THREE.BufferGeometry().setFromPoints(pts);
+  if (l.material.isLineDashedMaterial) l.computeLineDistances();
+}
+/** Cercle posé sur la toile, de rayon ρ. */
+const cercleToile = (rho, dy = 0.02, n = 160) => Array.from({ length: n + 1 }, (_, i) => surToile(rho, i / n * 2 * Math.PI, dy));
+
+// ---------- Grille de l'espace-temps ----------
+const grille = S.part("grille", "Espace-temps (2 dimensions)", {
+  ancre: [-6.4, 0, 6.4],
+  texte: "La toile représente l'espace autour de l'astre, réduit à 2 dimensions. Loin de la masse, les lignes sont droites et régulières ; près d'elle, l'espace est creusé. En réalité, l'espace a 3 dimensions et le temps est déformé lui aussi : plus on descend dans le creux, plus les horloges ralentissent.",
+  chiffres: "Creux exagéré : des milliards de fois pour la Terre, des millions de fois pour le Soleil · grille de 10 unités de rayon",
+});
+const grilleLignes = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.75, depthWrite: false }));
+grille.group.add(grilleLignes);
+let grilleNappe = null;
+const COUL_GRILLE = new THREE.Color(0x9fb0cc);
+/** Torsion de la grille par la rotation d'un trou noir (entraînement de l'espace). */
+const torsion = (rho) => prof.kerr ? 2.2 * (prof.rh / Math.max(rho, prof.rh)) ** 2 : 0;
+function construireGrille() {
+  const pos = [], col = [], PAS = 0.5, N = 220;
+  const pousser = (x, z) => {
+    const rho = Math.hypot(x, z), t = torsion(rho), c = Math.cos(t), s = Math.sin(t);
+    pos.push(x * c + z * s, hauteur(rho), -x * s + z * c);
+    const f = 0.25 + 0.75 * Math.min(1, Math.max(0, (RG - rho) / 2.5)); // fondu vers le bord
+    col.push(COUL_GRILLE.r * f, COUL_GRILLE.g * f, COUL_GRILLE.b * f);
+  };
+  for (let dir = 0; dir < 2; dir++) {
+    for (let u = -RG; u <= RG + 1e-6; u += PAS) {
+      for (let i = 0; i < N; i++) {
+        const v0 = -RG + (2 * RG * i) / N, v1 = -RG + (2 * RG * (i + 1)) / N;
+        const [x0, z0, x1, z1] = dir ? [u, v0, u, v1] : [v0, u, v1, u];
+        const r0 = Math.hypot(x0, z0), r1 = Math.hypot(x1, z1);
+        if (r0 > RG || r1 > RG) continue;
+        if (prof.trou && (r0 < prof.rh || r1 < prof.rh)) continue;
+        pousser(x0, z0); pousser(x1, z1);
+      }
+    }
+  }
+  // cercle du bord
+  for (let i = 0; i < 200; i++) {
+    const a0 = i / 200 * 2 * Math.PI, a1 = (i + 1) / 200 * 2 * Math.PI;
+    pousser(RG * Math.cos(a0), RG * Math.sin(a0)); pousser(RG * Math.cos(a1), RG * Math.sin(a1));
+  }
+  grilleLignes.geometry.dispose();
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+  grilleLignes.geometry = g;
+  // nappe sombre sous les lignes (rend la toile cliquable)
+  if (grilleNappe) { grille.group.remove(grilleNappe); grilleNappe.geometry.dispose(); grilleNappe.material.dispose(); }
+  const profil = [];
+  const r0 = prof.trou ? prof.rh : 0.001;
+  for (let i = 0; i <= 120; i++) { const r = r0 + (RG - r0) * (i / 120) ** 1.6; profil.push(new THREE.Vector2(r, hauteur(r) - 0.01)); }
+  grilleNappe = S.add(grille, new THREE.Mesh(new THREE.LatheGeometry(profil, 96), M.lumineux(0x0e1830, 0.55)));
+  grille.ancre.copy(surToile(8.6, 2.45, 0.15));
+}
+
+// ---------- Astre central (reconstruit à chaque changement) ----------
+const astre = S.part("astre", "Soleil", { ancre: [0, 1.2, 0], etiquette: false });
+const lblAstre = S.label("Soleil", () => astre.ancre, { partId: "astre" });
+const halos = new THREE.Group(); S.scene.add(halos);
+let astreMesh = null, astreRotation = 0;
+// trou noir : gorge noire sous l'horizon, cercle de l'horizon, orbites stables les plus proches
+const horizonLigne = ligne([], matLigne(COULEURS.corail, 0.9)); S.scene.add(horizonLigne);
+const iscoLignes = [ligne([], matTirets(COULEURS.ambre, 0.8)), ligne([], matTirets(COULEURS.froid, 0.8))];
+for (const l of iscoLignes) scenes.toile.add(l);
+const iscoPos = [new THREE.Vector3(), new THREE.Vector3()];
+const lblIsco = [
+  S.label("", () => iscoPos[0], { lumiere: true, visible: () => sim.mode === "toile" && masse().trou }),
+  S.label("Orbite stable la plus proche, à contre-sens", () => iscoPos[1], { lumiere: true, visible: () => sim.mode === "toile" && sim.masse === "kerr" }),
+];
+const horizonPos = new THREE.Vector3();
+S.label("Horizon", () => horizonPos, { lumiere: true, visible: () => sim.mode === "toile" && masse().trou });
+
+/** Construit l'astre central d'après l'identifiant de rendu (masse, ou soleil / terre des preuves). */
+function construireAstre(id) {
+  S.viderElement(astre);
+  halos.clear();
+  horizonLigne.visible = false;
+  const m = MASSES[id];
+  astre.nom = m.nom; astre.texte = m.texte; astre.chiffres = m.chiffres;
+  lblAstre.el.textContent = m.nom;
+  if (m.trou) {
+    // gorge : l'espace-temps plonge sous l'horizon
+    const h0 = hauteur(prof.rh), pts = [];
+    for (let i = 0; i <= 24; i++) pts.push(new THREE.Vector2(prof.rh * (1 - 0.35 * (i / 24) ** 2), h0 - 2.2 * i / 24));
+    pts.reverse();
+    astreMesh = S.add(astre, new THREE.Mesh(new THREE.LatheGeometry(pts, 64), M.lumineux(0x000000)));
+    astre.ancre.copy(surToile(prof.rh, 2.4, 0.3));
+    poserLigne(horizonLigne, cercleToile(prof.rh, 0.01, 96));
+    horizonLigne.visible = true;
+    horizonPos.copy(surToile(prof.rh, -0.6, 0.05));
+    const a = m.a, ech = ECH_TROU;
+    poserLigne(iscoLignes[0], cercleToile(isco(a, 1) * ech));
+    iscoPos[0].copy(surToile(isco(a, 1) * ech, -2.0, 0.05));
+    lblIsco[0].el.textContent = a > 0 ? "Orbite stable la plus proche, dans le sens de rotation" : "Dernière orbite stable (3 rayons d'horizon)";
+    iscoLignes[0].visible = true;
+    iscoLignes[1].visible = a > 0;
+    if (a > 0) { poserLigne(iscoLignes[1], cercleToile(isco(a, -1) * ech)); iscoPos[1].copy(surToile(isco(a, -1) * ech, -2.6, 0.05)); }
+  } else {
+    iscoLignes[0].visible = iscoLignes[1].visible = false;
+    const rb = prof.rb, y = yAstre();
+    let mat;
+    if (id === "terre") mat = M.astre(textures.terre());
+    else if (id === "soleil") mat = M.lumineux(0xffd98a);
+    else if (id === "naine") mat = M.lumineux(0xeef3ff);
+    else mat = M.lumineux(0xcfe0ff);
+    astreMesh = S.add(astre, mesh(new THREE.SphereGeometry(rb, 64, 32), mat, 0, y, 0));
+    astre.ancre.set(0, y + rb + 0.15, 0);
+    if (id !== "terre") {
+      const coul = id === "soleil" ? COULEURS.ambre : 0xdfe8ff;
+      const h = halo(coul, rb * (id === "soleil" ? 3.2 : 4)); h.position.set(0, y, 0); halos.add(h);
+    }
+  }
+  if (S.state.selected === "astre") S.refreshInfo();
+}
+
+// ---------- Billes (orbites de la relativité générale) ----------
+const COUL_BILLES = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange];
+const RHO_LANCER = [3.2, 5.4, 7.8], PHI_LANCER = [0.3, 2.4, 4.4];
+const NTRACE = 900;
+const billesPart = S.part("billes", "Billes", {
+  parent: scenes.toile,
+  ancre: [0, 0.4, 0],
+  etiquette: false,
+  texte: "Chaque bille représente un petit astre lancé autour de la masse. Sa trajectoire est calculée avec la relativité générale. À 100 % de la vitesse « ronde », l'orbite est un cercle ; plus lente, la bille descend et décrit une ellipse ; au-delà de 141 %, elle s'échappe. Près d'un astre très compact, l'ellipse tourne sur elle-même à chaque tour.",
+  chiffres: "Loin d'un trou noir, on retrouve Newton et les lois de Kepler · près de l'horizon, les orbites tournent et plongent",
+});
+const billes = COUL_BILLES.map((coul, i) => {
+  const m = S.add(billesPart, mesh(new THREE.SphereGeometry(0.16, 24, 12), M.lumineux(coul)));
+  const h = halo(coul, 0.7); m.add(h);
+  const trace = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.85, depthWrite: false }));
+  trace.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(NTRACE * 3), 3));
+  trace.geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(NTRACE * 3), 3));
+  trace.frustumCulled = false;
+  scenes.toile.add(trace);
+  return { i, mesh: m, halo: h, trace, coul: new THREE.Color(coul), hist: [], r: 0, pr: 0, phi: 0, L: 0, E: 1, sens: 1, etat: "vit", mort: 0 };
+});
+const lblBille = S.label("Bille", () => billes[1].mesh.position.clone().add(new THREE.Vector3(0, 0.25, 0)), { partId: "billes", visible: () => sim.mode === "toile" && sim.masse !== "kerr" && billes[1].etat === "vit" });
+S.label("Bille à contre-sens", () => billes[1].mesh.position.clone().add(new THREE.Vector3(0, 0.25, 0)), { partId: "billes", visible: () => sim.mode === "toile" && sim.masse === "kerr" && billes[1].etat === "vit" });
+
+let echelle = 1, tauParSeconde = 1, rMort = 1; // échelle : unités de dessin par M
+function constantesBilles() {
+  const m = masse();
+  if (m.trou) { echelle = ECH_TROU; rMort = horizon(m.a) * 1.03 + 0.02; }
+  else { const RM = m.R / (m.GM / C2); echelle = m.rb / RM; rMort = RM; }
+  const rMil = RHO_LANCER[1] / echelle;
+  tauParSeconde = 2 * Math.PI * Math.pow(rMil, 1.5) / 7; // un tour de la bille du milieu ≈ 7 s
+}
+function lancerBille(b) {
+  const m = masse(), a = m.a || 0;
+  b.sens = sim.masse === "kerr" && b.i === 1 ? -1 : 1;
+  b.r = RHO_LANCER[b.i] / echelle; b.pr = 0; b.phi = PHI_LANCER[b.i];
+  b.L = sim.vitesse * Lcirc(b.r, a, b.sens);
+  b.E = a ? energie(b.r, a, b.L) : 1;
+  b.etat = "vit"; b.mort = 0; b.hist.length = 0;
+  b.mesh.scale.setScalar(1);
+  b.mesh.material.color.set(b.sens < 0 ? COULEURS.corail : COUL_BILLES[b.i]);
+  b.halo.material.color.copy(b.mesh.material.color);
+  b.coul.copy(b.mesh.material.color);
+}
+function lancerBilles() { if (prof) for (const b of billes) lancerBille(b); }
+/** Accélération radiale d²r/dτ² (géodésique équatoriale de Kerr, M = 1). */
+function accel(r, a, L, E) {
+  const x = L - a * E;
+  return -1 / (r * r) + (L * L - a * a * (E * E - 1)) / (r * r * r) - 3 * x * x / (r * r * r * r);
+}
+function dphi(r, a, L, E) {
+  if (!a) return L / (r * r);
+  const D = r * r - 2 * r + a * a, P = E * (r * r + a * a) - a * L;
+  return (-(a * E - L) + a * P / D) / (r * r);
+}
+function avancer(b, dtau) {
+  const a = masse().a || 0;
+  let reste = dtau, garde = 0;
+  while (reste > 0 && garde++ < 4000) {
+    const D = b.r * b.r - 2 * b.r + a * a;
+    const h = Math.min(reste, 0.0025 * 2 * Math.PI * Math.pow(b.r, 1.5) * Math.min(1, 4 * D / (b.r * b.r)));
+    // Runge-Kutta 4 sur (r, pr, φ)
+    const f = (r, pr) => [pr, accel(r, a, b.L, b.E), dphi(r, a, b.L, b.E)];
+    const k1 = f(b.r, b.pr);
+    const k2 = f(b.r + h / 2 * k1[0], b.pr + h / 2 * k1[1]);
+    const k3 = f(b.r + h / 2 * k2[0], b.pr + h / 2 * k2[1]);
+    const k4 = f(b.r + h * k3[0], b.pr + h * k3[1]);
+    b.r += h / 6 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]);
+    b.pr += h / 6 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]);
+    b.phi += h / 6 * (k1[2] + 2 * k2[2] + 2 * k3[2] + k4[2]);
+    reste -= h;
+    if (b.r < rMort || b.r * echelle > RG + 0.3) return false;
+  }
+  return true;
+}
+const _v = new THREE.Vector3();
+function majTrace(b) {
+  const pos = b.trace.geometry.attributes.position, col = b.trace.geometry.attributes.color, n = b.hist.length;
+  for (let k = 0; k < n; k++) {
+    const p = b.hist[k], f = (k / n) ** 1.3;
+    pos.setXYZ(k, p.x, p.y, p.z);
+    col.setXYZ(k, b.coul.r * f, b.coul.g * f, b.coul.b * f);
+  }
+  pos.needsUpdate = col.needsUpdate = true;
+  b.trace.geometry.setDrawRange(0, n);
+}
+function animerBilles(dt) {
+  for (const b of billes) {
+    if (b.etat === "vit") {
+      if (dt > 0 && !avancer(b, dt * tauParSeconde)) { b.etat = "mort"; b.mort = 0; }
+    } else {
+      b.mort += dt;
+      b.mesh.scale.setScalar(Math.max(0.001, 1 - b.mort / 0.5));
+      if (b.mort > 1.6) lancerBille(b);
+    }
+    // la bille garde l'angle de torsion de la grille (entraînement par un trou noir en rotation)
+    const rho = Math.min(b.r * echelle, RG + 0.3), phi = b.phi - torsion(rho);
+    surToile(rho, phi, 0.16, _v);
+    if (b.etat === "vit" || b.mort < 0.5) b.mesh.position.copy(_v);
+    if (b.etat === "vit" && dt > 0) {
+      const der = b.hist[b.hist.length - 1];
+      if (!der || der.distanceToSquared(_v) > 0.0025) { b.hist.push(_v.clone().setY(_v.y - 0.1)); if (b.hist.length > NTRACE) b.hist.shift(); }
+    }
+    b.trace.visible = S.state.traj;
+    majTrace(b);
+  }
+}
+
+// ---------- Entraînement de l'espace (trou noir en rotation) ----------
+const entrainement = S.part("entrainement", "Entraînement de l'espace", {
+  parent: scenes.toile,
+  ancre: [1.6, -2, 0],
+  texte: "Un trou noir qui tourne entraîne l'espace-temps avec lui, d'autant plus fort qu'on est près de l'horizon : c'est l'effet Lense-Thirring. Les repères lumineux tournent tout seuls, sans moteur. Tout près, rien ne peut rester immobile, même en luttant à la vitesse de la lumière.",
+  chiffres: "Mesuré autour de la Terre par le satellite Gravity Probe B (2011) : 0,039″ par an",
+});
+const reperes = [];
+for (const [rho, n] of [[0.9, 6], [1.5, 8], [2.4, 10], [3.6, 12]]) {
+  for (let i = 0; i < n; i++) {
+    const m = S.add(entrainement, mesh(new THREE.SphereGeometry(0.06, 10, 6), M.lumineux(COULEURS.froid)));
+    reperes.push({ m, rho, phi: i / n * 2 * Math.PI });
+  }
+}
+
+// ---------- Scène « Mercure » ----------
+const MERC = { a: 6.0, e: 0.2056, tour: 6, avance: 12 * Math.PI / 180 };
+const mercure = S.part("mercure", "Mercure", {
+  parent: scenes.mercure,
+  ancre: [0, 0.45, 0],
+  texte: "La planète la plus proche du Soleil, et celle dont l'orbite est la plus allongée. Elle descend donc le plus profond dans le creux du Soleil : c'est sur elle que l'écart avec Newton est le plus grand, et assez fort pour être mesuré.",
+  chiffres: "Un tour en 88 jours · distance au Soleil 46 à 70 millions de km · excentricité 0,206",
+});
+const mercureMesh = S.add(mercure, mesh(new THREE.SphereGeometry(0.3, 32, 16), M.astre(textures.mercure())));
+const perihelie = S.part("perihelie", "Périhélie", {
+  parent: scenes.mercure,
+  ancre: [0, 0.35, 0],
+  texte: "Le point de l'orbite le plus proche du Soleil. Avec la seule gravitation de Newton et un Soleil seul, il resterait toujours au même endroit. Il avance de 574″ par siècle : 531″ viennent de l'attraction des autres planètes, et les 43″ restantes de la courbure de l'espace-temps.",
+  chiffres: "Avance totale 574″ par siècle · Newton (autres planètes) 531″ · Einstein 43″ · 1° tous les 625 siècles pour la part d'Einstein",
+});
+const periMesh = S.add(perihelie, mesh(new THREE.TorusGeometry(0.32, 0.04, 8, 32).rotateX(Math.PI / 2), M.lumineux(COULEURS.orange)));
+const periLigne = ligne([], matLigne(COULEURS.orange, 0.7)); scenes.mercure.add(periLigne);
+const merTrace = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.85, depthWrite: false }));
+merTrace.geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(1400 * 3), 3));
+merTrace.geometry.setAttribute("color", new THREE.BufferAttribute(new Float32Array(1400 * 3), 3));
+merTrace.frustumCulled = false; scenes.mercure.add(merTrace);
+const anciensPeri = Array.from({ length: 8 }, () => { const h = halo(COULEURS.orange, 0.35); scenes.mercure.add(h); h.visible = false; return h; });
+const merHist = [];
+let merTemps = 0, merTour = -1;
+function kepler(Mm, e) { let E = Mm; for (let k = 0; k < 8; k++) E -= (E - e * Math.sin(E) - Mm) / (1 - e * Math.cos(E)); return E; }
+const periPoint = (k) => surToile(MERC.a * (1 - MERC.e), k * MERC.avance + 0.4, 0.12);
+function animerMercure(dt) {
+  merTemps += dt;
+  const n = Math.floor(merTemps / MERC.tour), frac = merTemps / MERC.tour - n;
+  const varpi = (merTemps / MERC.tour) * MERC.avance + 0.4; // l'orbite tourne en continu
+  const E = kepler(2 * Math.PI * frac, MERC.e);
+  const nu = 2 * Math.atan2(Math.sqrt(1 + MERC.e) * Math.sin(E / 2), Math.sqrt(1 - MERC.e) * Math.cos(E / 2));
+  const r = MERC.a * (1 - MERC.e * Math.cos(E));
+  surToile(r, varpi - MERC.avance * frac + nu, 0.32, mercureMesh.position);
+  mercureMesh.rotation.y += dt * 0.4;
+  mercure.ancre.copy(mercureMesh.position).add(new THREE.Vector3(0, 0.4, 0));
+  if (n !== merTour) {
+    merTour = n;
+    anciensPeri.forEach((h, k) => { h.visible = n - k - 1 >= 0; h.position.copy(periPoint(n - k - 1)); h.material.opacity = 0.9 * (1 - k / anciensPeri.length); });
+  }
+  const P = periPoint(n + frac);
+  periMesh.position.copy(P);
+  perihelie.ancre.copy(P).add(new THREE.Vector3(0, 0.35, 0));
+  poserLigne(periLigne, [surToile(0.01, 0, 0.12), ...Array.from({ length: 30 }, (_, k) => surToile(Math.max(0.01, (k + 1) / 30 * MERC.a * (1 - MERC.e)), (n + frac) * MERC.avance + 0.4, 0.12))]);
+  const der = merHist[merHist.length - 1], cur = mercureMesh.position.clone().setY(mercureMesh.position.y - 0.2);
+  if (!der || der.distanceToSquared(cur) > 0.004) { merHist.push(cur); if (merHist.length > 1400) merHist.shift(); }
+  const pos = merTrace.geometry.attributes.position, col = merTrace.geometry.attributes.color, c = new THREE.Color(COULEURS.etoile);
+  for (let k = 0; k < merHist.length; k++) { const f = (k / merHist.length) ** 1.2; pos.setXYZ(k, merHist[k].x, merHist[k].y, merHist[k].z); col.setXYZ(k, c.r * f, c.g * f, c.b * f); }
+  pos.needsUpdate = col.needsUpdate = true; merTrace.geometry.setDrawRange(0, merHist.length);
+  merTrace.visible = S.state.traj;
+}
+
+// ---------- Scène « Éclipse de 1919 » ----------
+// Trajet de la lumière : z(x) = z0 + m·x − (α/2)(√(x² + b²) − x), dans le plan de la toile.
+// Il arrive de x > 0 et tourne de α vers le Soleil. Angles très exagérés.
+const ECL = { alpha: 0.12, b: 2.35, xT: -9, zT: 0, xE: 15 };
+{
+  // pente d'arrivée m choisie pour que la lumière atteigne la Terre en (xT, zT)
+  const { alpha, b, xT } = ECL;
+  ECL.z0 = b;
+  ECL.m = (ECL.zT - b + (alpha / 2) * (Math.sqrt(xT * xT + b * b) - xT)) / xT;
+}
+const zRayon = (x) => ECL.z0 + ECL.m * x - (ECL.alpha / 2) * (Math.sqrt(x * x + ECL.b * ECL.b) - x);
+const surPlan = (x, z, dy) => { const rho = Math.hypot(x, z); return new THREE.Vector3(x, hauteur(Math.min(rho, RG)) + dy, z); };
+const terreEcl = S.part("terreEcl", "La Terre", {
+  parent: scenes.eclipse,
+  ancre: [ECL.xT, 0.2, ECL.zT],
+  texte: "Les observateurs de 1919 sont sur Terre. Ils voient chaque étoile dans la direction d'où arrive sa lumière. Ils comparent leurs photos de l'éclipse à des photos du même coin de ciel prises de nuit, quelques mois plus tôt, quand le Soleil n'y était pas.",
+  chiffres: "Sobral (Brésil) : 1,98″ ± 0,16″ · Príncipe : 1,61″ ± 0,40″ · prévision d'Einstein 1,75″, de Newton 0,87″",
+});
+const lune = S.part("lune", "La Lune", {
+  parent: scenes.eclipse,
+  texte: "Pendant une éclipse totale, la Lune cache exactement le disque du Soleil. Le ciel s'assombrit et les étoiles proches du Soleil deviennent visibles en plein jour : on peut alors les photographier et mesurer leur position.",
+  chiffres: "Éclipse totale du 29 mai 1919 · 6 min 51 s de totalité, l'une des plus longues du siècle",
+});
+const rayon = S.part("rayon", "Lumière de l'étoile", {
+  parent: scenes.eclipse,
+  texte: "La lumière suit, elle aussi, la ligne la plus droite de l'espace-temps courbé. En frôlant le Soleil, elle est déviée de 1,75″ : un angle minuscule, celui d'une pièce de 1 euro vue à 2,7 km. La déviation diminue avec la distance au Soleil : 0,87″ à deux rayons solaires.",
+  chiffres: "Déviation au bord du Soleil : 1,75″ (Einstein) · 0,87″ (Newton, en traitant la lumière comme des grains de matière)",
+});
+const etoiles = S.part("etoiles", "Position réelle et position vue", {
+  parent: scenes.eclipse,
+  texte: "L'étoile réelle n'a pas bougé : c'est sa lumière qui arrive de biais. On la voit donc un peu plus loin du Soleil que sa vraie place. Newton prévoit un décalage deux fois plus petit qu'Einstein : c'est ce facteur 2 que l'éclipse de 1919 devait trancher.",
+  chiffres: "Décalage mesuré sur une douzaine d'étoiles de l'amas des Hyades",
+});
+const faisEcl = faisceau(0.7, 0.42, 40); scenes.eclipse.add(faisEcl.group);
+const dirLignes = { vraie: ligne([], matTirets(0x9fb0cc, 0.6)), newton: ligne([], matTirets(COULEURS.froid, 0.75)), einstein: ligne([], matTirets(COULEURS.orange, 0.85)) };
+for (const l of Object.values(dirLignes)) scenes.eclipse.add(l);
+const posEtoiles = {};
+function construireEclipse() {
+  // trajet de la lumière, de l'étoile à la Terre
+  const pts = [];
+  for (let i = 0; i <= 140; i++) { const x = ECL.xE + (ECL.xT - ECL.xE) * i / 140; pts.push(surPlan(x, zRayon(x), 0.2)); }
+  const segs = [COULEURS.etoile, COULEURS.etoile, COULEURS.ambre, COULEURS.orange];
+  faisEcl.poser([{ pts, cols: pts.slice(1).map((_, k) => segs[Math.min(3, Math.floor(k / pts.length * 4))]) }]);
+  // directions vues depuis la Terre : la vraie (vers l'étoile), celle de Newton et celle d'Einstein
+  const T = surPlan(ECL.xT, ECL.zT, 0.2), Ev = surPlan(ECL.xE, zRayon(ECL.xE), 0.2);
+  const dist = Math.hypot(Ev.x - T.x, Ev.z - T.z);
+  const angVrai = Math.atan2(Ev.z - T.z, Ev.x - T.x);
+  const h = 0.0005, pente = (zRayon(ECL.xT + h) - zRayon(ECL.xT - h)) / (2 * h);
+  const angEin = Math.atan(pente), angNew = (angVrai + angEin) / 2;
+  const fin = (ang) => new THREE.Vector3(T.x + dist * Math.cos(ang), Ev.y, T.z + dist * Math.sin(ang));
+  posEtoiles.vraie = Ev; posEtoiles.newton = fin(angNew); posEtoiles.einstein = fin(angEin);
+  for (const k of Object.keys(dirLignes)) poserLigne(dirLignes[k], [T, posEtoiles[k]]);
+  // étoiles
+  S.viderElement(etoiles);
+  const et = (p, coul, taille, op) => { const s = halo(coul, taille); s.material.opacity = op; s.position.copy(p); etoiles.group.add(s); };
+  S.add(etoiles, mesh(new THREE.SphereGeometry(0.16, 16, 8), M.lumineux(COULEURS.etoile, 0.55), Ev.x, Ev.y, Ev.z));
+  et(Ev, COULEURS.etoile, 0.9, 0.5);
+  S.add(etoiles, mesh(new THREE.SphereGeometry(0.2, 16, 8), M.lumineux(COULEURS.orange), posEtoiles.einstein.x, posEtoiles.einstein.y, posEtoiles.einstein.z));
+  et(posEtoiles.einstein, COULEURS.orange, 1.6, 1);
+  S.add(etoiles, mesh(new THREE.SphereGeometry(0.13, 16, 8), M.lumineux(COULEURS.froid, 0.8), posEtoiles.newton.x, posEtoiles.newton.y, posEtoiles.newton.z));
+  etoiles.ancre.copy(posEtoiles.einstein).add(new THREE.Vector3(0, 1.0, 0));
+  // Terre et Lune (la Lune cache le disque du Soleil vu de la Terre)
+  S.viderElement(terreEcl); S.viderElement(lune);
+  const terreM = S.add(terreEcl, mesh(new THREE.SphereGeometry(0.42, 32, 16), M.astre(textures.terre()), T.x, T.y + 0.25, T.z));
+  terreEcl.ancre.set(T.x, T.y + 0.85, T.z);
+  const Sc = new THREE.Vector3(0, yAstre(), 0), dL = 1.5;
+  const L = T.clone().setY(T.y + 0.25).lerp(Sc, dL / T.clone().setY(T.y + 0.25).distanceTo(Sc));
+  const rL = prof.rb / T.clone().setY(T.y + 0.25).distanceTo(Sc) * dL * 1.04;
+  S.add(lune, mesh(new THREE.SphereGeometry(rL, 32, 16), M.astre(textures.lune()), L.x, L.y, L.z)).rotation.y = Math.PI;
+  lune.ancre.set(L.x, L.y + rL + 0.15, L.z);
+  terreM.rotation.y = 2.5;
+  rayon.ancre.copy(surPlan(4, zRayon(4), 0.6));
+}
+const lblEcl = [
+  S.label("Position réelle", () => posEtoiles.vraie?.clone().add(new THREE.Vector3(0, 0.35, 0)) ?? new THREE.Vector3(), { lumiere: true, visible: () => sim.mode === "eclipse" }),
+  S.label("Newton", () => posEtoiles.newton?.clone().add(new THREE.Vector3(0, 0.35, 0)) ?? new THREE.Vector3(), { lumiere: true, visible: () => sim.mode === "eclipse" }),
+  S.label("Position vue (Einstein)", () => posEtoiles.einstein?.clone().add(new THREE.Vector3(0, 0.45, 0)) ?? new THREE.Vector3(), { lumiere: true, visible: () => sim.mode === "eclipse" }),
+];
+
+// ---------- Scène « GPS » ----------
+const GPS = { rho: 1.4 * 26561 / 6371, nb: 6, tour: 3, jour: 6 };
+const satellites = S.part("satellites", "Satellites GPS", {
+  parent: scenes.gps,
+  texte: "Une trentaine de satellites tournent à 20 200 km d'altitude, en 11 h 58 min. Chacun porte des horloges atomiques. Plus haut dans le creux de la Terre, leur temps passe plus vite (+45,7 µs par jour) ; leur vitesse le ralentit un peu (−7,2 µs par jour, relativité restreinte). Bilan : +38,5 µs par jour.",
+  chiffres: "Altitude 20 200 km · vitesse 3,9 km/s · 31 satellites en service · ici, tous dessinés dans le plan de la toile",
+});
+const recepteur = S.part("recepteur", "Récepteur GPS", {
+  parent: scenes.gps,
+  texte: "Il reçoit les signaux d'au moins 4 satellites et calcule sa distance à chacun d'après l'heure d'envoi. La lumière parcourt 300 m en une microseconde : 38 µs d'avance non corrigée feraient 11 km d'erreur par jour, et l'erreur s'accumulerait de jour en jour.",
+  chiffres: "Précision d'un téléphone : quelques mètres · erreur sans relativité : ≈ 11 km par jour",
+});
+const sats = [];
+for (let i = 0; i < GPS.nb; i++) {
+  const g = new THREE.Group();
+  g.add(mesh(new THREE.BoxGeometry(0.22, 0.22, 0.22), M.alu()));
+  g.add(mesh(new THREE.BoxGeometry(0.9, 0.02, 0.22), M.lumineux(0x2b4a7a), 0, 0, 0));
+  S.add(satellites, g);
+  sats.push({ g, phi: i / GPS.nb * 2 * Math.PI });
+}
+const terreGps = new THREE.Group(); scenes.gps.add(terreGps);
+const recMesh = S.add(recepteur, mesh(new THREE.ConeGeometry(0.07, 0.22, 12), M.lumineux(COULEURS.orange)));
+const faisGps = faisceau(0.55, 0.32, 30); scenes.gps.add(faisGps.group);
+const lblHorloge = S.label("Horloge : +38 µs par jour", () => sats[0].g.position.clone().add(new THREE.Vector3(0, 0.45, 0)), { lumiere: true, visible: () => sim.mode === "gps" });
+S.label("Horloge au sol", () => recMesh.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 0.3, 0)), { lumiere: true, visible: () => sim.mode === "gps" });
+const anneauGps = ligne([], matTirets(0x9fb0cc, 0.4)); scenes.gps.add(anneauGps);
+let gpsTemps = 0;
+function animerGps(dt) {
+  gpsTemps += dt;
+  for (const s of sats) {
+    const phi = s.phi + gpsTemps / GPS.tour * 2 * Math.PI;
+    surToile(GPS.rho, phi, 0.35, s.g.position);
+    s.g.rotation.y = phi;
+  }
+  satellites.ancre.copy(sats[2].g.position).add(new THREE.Vector3(0, 0.45, 0));
+  astreRotation = gpsTemps / GPS.jour * 2 * Math.PI;
+  // récepteur en France (47° N), entraîné par la rotation de la Terre
+  const rb = prof.rb, yC = yAstre(), lat = 47 * Math.PI / 180, lon = astreRotation + 1.2;
+  const P = new THREE.Vector3(rb * Math.cos(lat) * Math.cos(lon), yC + rb * Math.sin(lat), -rb * Math.cos(lat) * Math.sin(lon));
+  recMesh.position.copy(P);
+  recMesh.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), P.clone().sub(new THREE.Vector3(0, yC, 0)).normalize());
+  recepteur.ancre.copy(P).add(new THREE.Vector3(0, 0.2, 0));
+  // signaux des 4 satellites les plus proches
+  const proches = [...sats].sort((a, b) => a.g.position.distanceToSquared(P) - b.g.position.distanceToSquared(P)).slice(0, 4);
+  faisGps.poser(proches.map((s) => ({ pts: [s.g.position.clone(), P.clone()], cols: [COULEURS.ambre] })));
+}
+
+// ---------- Choix de la masse et des preuves ----------
+function marquerBoutons() {
+  for (const id of ORDRE_MASSES) document.getElementById("r-m-" + id)?.setAttribute("aria-pressed", String(sim.mode === "toile" && id === sim.masse));
+  for (const id of ["mercure", "eclipse", "gps"]) document.getElementById("r-p-" + id)?.setAttribute("aria-pressed", String(sim.mode === id));
+  // la vitesse des billes ne concerne que la toile
+  const c = document.getElementById("c-vitesse"), z = document.getElementById("z-vitesse");
+  if (c) c.disabled = sim.mode !== "toile";
+  if (z) z.disabled = sim.mode !== "toile";
+}
+function construire() {
+  const rendu = sim.mode === "toile" ? sim.masse : sim.mode === "gps" ? "terre" : "soleil";
+  prof = profilMasse(rendu);
+  if (sim.mode === "gps") { prof.D = 1.6; prof.k = prof.D * prof.rb; } // creux de la Terre plus marqué pour la scène GPS
+  for (const [id, g] of Object.entries(scenes)) g.visible = id === sim.mode;
+  entrainement.group.visible = sim.mode === "toile" && sim.masse === "kerr";
+  if (entrainement.group.visible) entrainement.ancre.copy(surToile(2.4, 3.6, 0.3));
+  construireGrille();
+  construireAstre(rendu);
+  if (sim.mode === "toile") { constantesBilles(); lancerBilles(); }
+  if (sim.mode === "mercure") { merTemps = 0; merTour = -1; merHist.length = 0; }
+  if (sim.mode === "eclipse") construireEclipse();
+  if (sim.mode === "gps") { gpsTemps = 0; poserLigne(anneauGps, cercleToile(GPS.rho, 0.03)); }
+  S.apercu.el.querySelector(".eyebrow").textContent = TITRES_ENCART[sim.mode];
+  marquerBoutons();
+  if (!S.state.selected) S.refreshInfo();
+}
+function choisirMasse(id) {
+  const changeMode = sim.mode !== "toile";
+  sim.masse = id; sim.mode = "toile";
+  construire();
+  if (changeMode) S.vue("iso");
+}
+function choisirMode(id) {
+  if (sim.mode === id) return;
+  sim.mode = id;
+  S.select(null);
+  construire();
+  S.vue("iso");
+}
+
+// ---------- Encart ----------
+const ap = S.apercu;
+let legendePrec = "";
+function preparerCanvas(ratio) {
+  const cv = ap.canvas, dpr = Math.min(devicePixelRatio, 2), W = cv.clientWidth;
+  if (!W) return null;
+  const H = Math.round(W * ratio);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "#04070e"); grad.addColorStop(1, "#0c1528");
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+  return { ctx, W, H };
+}
+const TXT = "rgba(196,208,224,0.85)", FILET = "rgba(255,255,255,0.08)";
+function cadre(c) { c.ctx.strokeStyle = "rgba(255,255,255,0.12)"; c.ctx.strokeRect(0.5, 0.5, c.W - 1, c.H - 1); }
+function legendeEncart(html) { if (html !== legendePrec) { ap.legende.innerHTML = html; legendePrec = html; } }
+
+/** Retard d'une horloge immobile en r (m) près d'une masse GM, par jour (s). */
+const retardJour = (GM, r) => 86400 * (1 - Math.sqrt(1 - 2 * GM / C2 / r));
+const LIGNES_TEMPS = [
+  { ids: ["terre"], nom: "Terre", v: retardJour(MASSES.terre.GM, MASSES.terre.R) },
+  { ids: ["soleil"], nom: "Soleil", v: retardJour(MASSES.soleil.GM, MASSES.soleil.R) },
+  { ids: ["naine"], nom: "Naine blanche", v: retardJour(MASSES.naine.GM, MASSES.naine.R) },
+  { ids: ["neutrons"], nom: "Étoile à neutrons", v: retardJour(MASSES.neutrons.GM, MASSES.neutrons.R) },
+  { ids: ["stellaire", "sgra", "kerr"], nom: "Trou noir (à 3 rs)", v: 86400 * (1 - Math.sqrt(1 - 1 / 3)) },
+];
+function dessinerTemps() {
+  const c = preparerCanvas(0.62); if (!c) return;
+  const { ctx, W, H } = c, G = 98, D = 12, HA = 8, B = 22;
+  const l0 = -5.3, l1 = 5;
+  const X = (s) => G + (Math.log10(s) - l0) / (l1 - l0) * (W - G - D);
+  ctx.font = "9px Arial"; ctx.lineWidth = 1;
+  for (const [s, t] of [[1e-5, "10 µs"], [1e-3, "1 ms"], [0.1, "0,1 s"], [10, "10 s"], [3600, "1 h"], [86400, "1 jour"]]) {
+    ctx.strokeStyle = FILET; ctx.beginPath(); ctx.moveTo(X(s), HA); ctx.lineTo(X(s), H - B); ctx.stroke();
+    ctx.fillStyle = TXT; ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillText(t, X(s), H - B + 3);
+  }
+  const hl = (H - B - HA) / LIGNES_TEMPS.length;
+  LIGNES_TEMPS.forEach((L, k) => {
+    const y = HA + hl * k + hl / 2, sel = L.ids.includes(sim.masse);
+    ctx.fillStyle = sel ? css(COULEURS.orange) : "rgba(246,231,176,0.45)";
+    ctx.fillRect(G, y - hl * 0.28, X(L.v) - G, hl * 0.56);
+    ctx.fillStyle = sel ? css(COULEURS.orange) : TXT; ctx.font = (sel ? "bold " : "") + "9.5px Arial";
+    ctx.textAlign = "right"; ctx.textBaseline = "middle"; ctx.fillText(L.nom, G - 6, y);
+  });
+  cadre(c);
+  const m = masse();
+  let html;
+  if (m.trou) {
+    const rMil = RHO_LANCER[1] / ECH_TROU, T = 2 * Math.PI * Math.pow(rMil, 1.5) * m.GM / (C2 * C);
+    html = `<h2>${m.nom} : retard d'une horloge par jour</h2><p class="spec">À l'horizon : le temps semble s'arrêter, vu de loin · à 3 rayons d'horizon : 4,4 h par jour</p>`
+      + `<p>Ici, la bille du milieu fait un tour en ${fmtDuree(T)}.${sim.masse === "sgra" ? " Même forme d'orbite que pour le trou noir stellaire, mais 430 000 fois plus lente." : sim.masse === "stellaire" ? " Autour de Sagittarius A*, la même orbite prendrait 430 000 fois plus de temps." : " Les billes dans le sens de rotation s'approchent bien plus près que celle à contre-sens."}</p>`;
+  } else {
+    const L = LIGNES_TEMPS.find((x) => x.ids.includes(sim.masse));
+    html = `<h2>${m.nom} : ${fmtDuree(L.v)} de retard par jour</h2><p>Une horloge posée à la surface prend ce retard, chaque jour, sur une horloge très loin de toute masse. Plus le creux est profond, plus le temps ralentit.</p>`;
+  }
+  legendeEncart(html);
+}
+function dessinerMercure() {
+  const c = preparerCanvas(0.36); if (!c) return;
+  const { ctx, W, H } = c, G = 12, D = 16, Y0 = 34, HB = 26;
+  const X = (s) => G + s / 600 * (W - G - D);
+  ctx.font = "9px Arial";
+  for (let s = 0; s <= 600; s += 100) {
+    ctx.strokeStyle = FILET; ctx.beginPath(); ctx.moveTo(X(s), 14); ctx.lineTo(X(s), Y0 + HB + 6); ctx.stroke();
+    ctx.fillStyle = TXT; ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillText(s + "″", X(s), Y0 + HB + 9);
+  }
+  const parts = [["Vénus", 278, 0xf6e7b0], ["Jupiter", 154, 0xe3d39a], ["Terre", 90, 0xcdbf8a], ["autres", 10, 0xb5a979], ["Einstein", 43, COULEURS.orange]];
+  let s0 = 0;
+  for (const [nom, v, coul] of parts) {
+    ctx.fillStyle = css(coul); ctx.globalAlpha = nom === "Einstein" ? 1 : 0.6;
+    ctx.fillRect(X(s0), Y0, X(s0 + v) - X(s0) - 1, HB);
+    ctx.globalAlpha = 1;
+    if (v > 40 && nom !== "Einstein") { ctx.fillStyle = "#0b1220"; ctx.font = "bold 9px Arial"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(nom, (X(s0) + X(s0 + v)) / 2, Y0 + HB / 2); }
+    s0 += v;
+  }
+  ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(X(574), Y0 - 8); ctx.lineTo(X(574), Y0 + HB + 4); ctx.stroke();
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 9px Arial"; ctx.textAlign = "right"; ctx.textBaseline = "bottom"; ctx.fillText("observé : 574″", X(574), Y0 - 9);
+  ctx.fillStyle = css(COULEURS.accent); ctx.textAlign = "left"; ctx.fillText("NEWTON : 531″", X(0), Y0 - 9);
+  ctx.fillStyle = css(COULEURS.orange); ctx.textAlign = "right"; ctx.textBaseline = "top"; ctx.fillText("EINSTEIN : 43″", X(574), Y0 + HB + 22);
+  cadre(c);
+  legendeEncart(`<h2>Avance du périhélie par siècle</h2><p class="spec">Newton (attraction de Vénus, Jupiter, la Terre…) : 531″ · Einstein : 43″ · total 574″, comme observé</p><p>Les 43″ manquantes ont résisté 56 ans aux astronomes. On a même cherché une planète cachée près du Soleil, baptisée Vulcain : elle n'existe pas.</p>`);
+}
+function dessinerEclipse() {
+  const c = preparerCanvas(0.62); if (!c) return;
+  const { ctx, W, H } = c, G = 30, D = 10, HA = 12, B = 24;
+  const X = (b) => G + (b - 1) / 4 * (W - G - D), Y = (a) => H - B - a / 2.4 * (H - B - HA);
+  ctx.font = "9px Arial";
+  for (let b = 1; b <= 5; b++) { ctx.strokeStyle = FILET; ctx.beginPath(); ctx.moveTo(X(b), HA); ctx.lineTo(X(b), H - B); ctx.stroke(); ctx.fillStyle = TXT; ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillText(b === 1 ? "bord" : b + " R☉", X(b), H - B + 3); }
+  for (const a of [0, 0.5, 1, 1.5, 2]) { ctx.strokeStyle = FILET; ctx.beginPath(); ctx.moveTo(G, Y(a)); ctx.lineTo(W - D, Y(a)); ctx.stroke(); ctx.fillStyle = TXT; ctx.textAlign = "right"; ctx.textBaseline = "middle"; ctx.fillText(fmt(a, a % 1 ? 1 : 0) + "″", G - 4, Y(a)); }
+  const courbe = (k, coul, tir) => { ctx.strokeStyle = coul; ctx.lineWidth = 1.8; ctx.setLineDash(tir ? [4, 3] : []); ctx.beginPath(); for (let i = 0; i <= 60; i++) { const b = 1 + 4 * i / 60; ctx[i ? "lineTo" : "moveTo"](X(b), Y(k / b)); } ctx.stroke(); ctx.setLineDash([]); };
+  courbe(1.75, css(COULEURS.orange), false); courbe(0.875, css(COULEURS.froid), true);
+  // mesures de 1919 ramenées au bord du Soleil (barres d'erreur)
+  for (const [nom, v, e, dx] of [["Sobral", 1.98, 0.16, 0.12], ["Príncipe", 1.61, 0.40, 0.3]]) {
+    const x = X(1 + dx);
+    ctx.strokeStyle = "#ffffff"; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, Y(v - e)); ctx.lineTo(x, Y(v + e)); ctx.stroke();
+    ctx.fillStyle = "#ffffff"; ctx.beginPath(); ctx.arc(x, Y(v), 3, 0, 2 * Math.PI); ctx.fill();
+    ctx.font = "9px Arial"; ctx.textAlign = "left"; ctx.textBaseline = "middle"; ctx.fillText(nom, x + 5, Y(v) + (nom === "Sobral" ? -4 : 6));
+  }
+  ctx.font = "bold 9px Arial"; ctx.textAlign = "right"; ctx.textBaseline = "bottom";
+  ctx.textAlign = "left";
+  ctx.fillStyle = css(COULEURS.orange); ctx.fillText("EINSTEIN : 1,75″ / b", X(2.1), Y(1.75 / 2.1) - 4);
+  ctx.fillStyle = css(COULEURS.froid); ctx.textBaseline = "top"; ctx.fillText("NEWTON : 0,87″ / b", X(2.2), Y(0.875 / 2.2) + 9);
+  cadre(c);
+  legendeEncart(`<h2>Déviation selon la distance au Soleil</h2><p class="spec">Au bord du Soleil : Einstein 1,75″ · Newton 0,87″ · mesures de 1919 : 1,98″ et 1,61″</p><p>Les résultats font la une du Times le 7 novembre 1919 et rendent Einstein célèbre dans le monde entier.</p>`);
+}
+function dessinerGps() {
+  const c = preparerCanvas(0.55); if (!c) return;
+  const { ctx, W, H } = c, G = 112, D = 40, HA = 10;
+  const X0 = G + (W - G - D) * 0.2, X = (v) => X0 + v / 50 * (W - G - D) * 0.8;
+  const barres = [["Plus haut (gravité)", 45.7, COULEURS.ambre], ["Plus vite (vitesse)", -7.2, COULEURS.froid], ["Bilan par jour", 38.5, COULEURS.orange]];
+  ctx.strokeStyle = FILET; ctx.beginPath(); ctx.moveTo(X0, HA); ctx.lineTo(X0, HA + 3 * 22); ctx.stroke();
+  barres.forEach(([nom, v, coul], k) => {
+    const y = HA + 11 + 22 * k;
+    ctx.fillStyle = css(coul); ctx.fillRect(Math.min(X0, X(v)), y - 7, Math.abs(X(v) - X0), 14);
+    ctx.fillStyle = TXT; ctx.font = (k === 2 ? "bold " : "") + "9.5px Arial"; ctx.textAlign = "right"; ctx.textBaseline = "middle"; ctx.fillText(nom, G - 6, y);
+    ctx.textAlign = "left"; ctx.fillText((v > 0 ? "+" : "−") + fmt(Math.abs(v), 1) + " µs", Math.max(X0, X(v)) + 4, y);
+  });
+  const jours = gpsTemps / GPS.jour, us = 38.5 * jours, km = us * 1e-6 * C / 1000;
+  const y = HA + 3 * 22 + 12;
+  ctx.fillStyle = "#ffffff"; ctx.font = "bold 11px Arial"; ctx.textAlign = "left"; ctx.textBaseline = "top";
+  ctx.fillText(`Après ${fmt(jours, 1)} jour${jours >= 2 ? "s" : ""} :`, 10, y);
+  ctx.fillStyle = css(COULEURS.orange); ctx.font = "bold 13px Arial";
+  ctx.fillText(`avance ${fmt(us, 0)} µs → erreur ≈ ${fmt(km, km < 100 ? 1 : 0)} km`, 10, y + 16);
+  cadre(c);
+  legendeEncart(`<h2>Avance des horloges en orbite</h2><p class="spec">+45,7 µs (gravité plus faible en altitude) − 7,2 µs (vitesse) = +38,5 µs par jour · × 300 m par µs ≈ 11 km par jour</p><p>Un jour de simulation dure ${GPS.jour} s. Sans correction, l'erreur grandirait sans cesse.</p>`);
+}
+const DESSINS = { toile: dessinerTemps, mercure: dessinerMercure, eclipse: dessinerEclipse, gps: dessinerGps };
+
+// ---------- Animation ----------
+let tPrec = 0;
+function image(dt, time) {
+  if (sim.mode === "toile") {
+    animerBilles(dt);
+    if (sim.masse === "kerr") {
+      for (const r of reperes) {
+        r.phi += dt * 1.1 * (prof.rh / r.rho) ** 3 * 4;
+        surToile(r.rho, r.phi - torsion(r.rho), 0.06, r.m.position);
+      }
+    }
+    if (sim.masse === "terre") astreRotation += dt * 0.3;
+  }
+  if (sim.mode === "mercure") animerMercure(dt);
+  if (sim.mode === "eclipse") faisEcl.animer(time, 3);
+  if (sim.mode === "gps") { animerGps(dt); faisGps.animer(time, 2); }
+  if (astreMesh && !masse().trou) astreMesh.rotation.y = astreRotation;
+  if (sim.mode !== "toile" && astreMesh) astreMesh.rotation.y = astreRotation;
+  DESSINS[sim.mode]();
+}
+S.onFrame(({ time }) => { const dt = Math.min(0.05, time - tPrec); tPrec = time; image(dt, time); });
+
+construire();
+S.start();
+</script>
+</body>
+</html>
