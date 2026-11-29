@@ -566,6 +566,7 @@ function majTextes() {
     ? "Vue « Depuis la Terre » : regarder la lentille comme le ferait un télescope · croix d'Einstein : 4 images dans 1,6″ · Abell 1689 : anneau de ≈ 1,5′ de diamètre"
     : "Un événement dure de quelques jours à quelques mois ; le pic d'une planète, de quelques heures à quelques jours";
   const st = document.querySelector("#panel header p");
+  if (st) st.style.minHeight = "2lh"; // hauteur fixe sur 2 lignes : le panneau ne saute pas pendant qu'on fait glisser la masse
   if (st) st.textContent = mode === "micro" ? "Exemple : une naine rouge passe devant une étoile du bulbe"
     : e ? e.sousTitre : `Lentille de ${fmtMasse(masse())}, aux distances ${ex.de}`;
   for (const id of Object.keys(EXEMPLES)) document.querySelector(`#r-${id}`)?.setAttribute("aria-pressed", String(mode === "forte" && e === EXEMPLES[id]));
