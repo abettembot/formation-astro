@@ -18,14 +18,18 @@
 <body>
 <script type="module">
 import { createSchema, THREE, COULEURS, materiaux as M, textures, axeX, mesh, halo, legende } from "../commun/schema.js";
+import { Line2 } from "three/addons/lines/Line2.js";
+import { LineGeometry } from "three/addons/lines/LineGeometry.js";
+import { LineMaterial } from "three/addons/lines/LineMaterial.js";
 
 // ---------- Échelle : 1 unité = 2 124 km (rayon de la Terre = 3 unités) ----------
 // Le calcul se fait en rayons terrestres et en km/s : un tir horizontal depuis le haut de la montagne,
 // sans air, avec les vitesses d'un tir au ras du sol (7,91 km/s pour l'orbite circulaire).
-// La montagne est très exagérée (4 % du rayon) : le sol dessiné est donc un peu sous le point de tir.
+// La montagne est énormément exagérée (15 % du rayon, pour bien voir les trajectoires) :
+// le sol dessiné est donc nettement sous le point de tir.
 const KM = 6371;                       // rayon de la Terre (km)
 const RS = 3;                          // rayon de la Terre dans la scène
-const L = RS * 1.04;                   // rayon du point de tir (bouche du canon)
+const L = RS * 1.15;                   // rayon du point de tir (bouche du canon) : montagne de 0,15 rayon terrestre
 const SOL = RS / L;                    // rayon du sol, en rayons du point de tir
 const MU = 3.986004e5 / KM;            // GM de la Terre en (km/s)² × rayon terrestre
 const VC = Math.sqrt(MU);              // vitesse orbitale au ras du sol : 7,91 km/s
@@ -81,6 +85,7 @@ function bilan(s) {
   const v = fmt(s.v);
   if (s.regime === "retombe") return `${v} km/s : il retombe à ${km(s.fin * KM)} km du canon, après ${duree(s.T * KM)} de chute.`;
   if (s.regime === "cercle") return `${v} km/s : orbite circulaire au ras du sol, un tour en ${duree(s.T * KM)}.`;
+  if (s.regime === "ellipse" && s.q < 1) return `${v} km/s : presque une orbite. Le boulet frôle le sol de l'autre côté de la Terre et revient au canon après ${duree(s.T * KM)}.`;
   if (s.regime === "ellipse") return `${v} km/s : ellipse. Il monte jusqu'à ${km((s.q / (2 - s.q) - 1) * KM)} km d'altitude et revient au canon après ${duree(s.T * KM)}.`;
   return `${v} km/s : libéré. Il ne revient plus, et file encore à ${fmt(Math.sqrt(Math.max(0, s.v * s.v - VL * VL)))} km/s une fois loin de la Terre.`;
 }
@@ -119,9 +124,9 @@ const S = createSchema({
     { type: "bascule", id: "station", label: "Station spatiale", actif: false, onChange: (on) => { pStation.group.visible = on; } },
   ],
   vues: [
-    { id: "iso", label: "3/4", pos: [4.8, 3.4, 12.5], cible: [0.4, -0.3, 0] },
-    { id: "cote", label: "De côté", pos: [0.6, -1.2, 19.5], cible: [0, -1.2, 0] },
-    { id: "sommet", label: "Depuis le sommet", immersif: true, pos: [-0.95, L + 0.3, 0.42], cible: [2.6, L - 0.45, -0.2], fov: 60, fovMin: 25, fovMax: 100 },
+    { id: "iso", label: "3/4", pos: [3.6, 3.4, 14], cible: [0.3, 0.5, 0] },
+    { id: "cote", label: "De côté", pos: [0.3, -0.8, 19.5], cible: [0, -0.8, 0] },
+    { id: "sommet", label: "Depuis le sommet", immersif: true, pos: [-1.25, L + 0.42, 0.6], cible: [2.6, L - 0.6, -0.2], fov: 60, fovMin: 25, fovMax: 100 },
     { id: "large", label: "Vue large", pos: [7, -5, 50], cible: [0, -8, 0] },
   ],
   intro: () => `
@@ -165,23 +170,23 @@ S.add(pAir, mesh(new THREE.SphereGeometry(RS * (1 + 100 / KM), 96, 48), M.air(0x
 
 // ---------- Montagne ----------
 const pMont = S.part("montagne", "Montagne", {
-  ancre: [-0.3, L - 0.1, 0],
-  texte: "La montagne imaginée par Newton dans son Traité du système du monde (1728), pour tirer au-dessus de l'air. Elle est ici très exagérée : 250 km de haut à l'échelle du dessin. Les vitesses affichées sont celles d'un tir au ras du sol, sans air.",
+  ancre: [-0.5, L - 0.3, 0],
+  texte: "La montagne imaginée par Newton dans son Traité du système du monde (1728), pour tirer au-dessus de l'air. Elle est ici énormément exagérée, près de 1 000 km de haut, pour qu'on distingue bien les trajectoires. Les vitesses affichées sont celles d'un tir au ras du sol, sans air.",
   chiffres: "Everest : 8,8 km · depuis 100 km d'altitude : orbite à 7,85 km/s, libération à 11,1 km/s",
 });
 const hM = L - 0.02 - (RS - 0.03);
-S.add(pMont, mesh(new THREE.CylinderGeometry(0.03, 0.26, hM, 28), M.sol(), 0, RS - 0.03 + hM / 2, 0));
-S.add(pMont, mesh(new THREE.CylinderGeometry(0.031, 0.09, hM * 0.32, 28), M.neige(), 0, L - 0.02 - hM * 0.16, 0));
+S.add(pMont, mesh(new THREE.CylinderGeometry(0.05, 0.75, hM, 40), M.sol(), 0, RS - 0.03 + hM / 2, 0));
+S.add(pMont, mesh(new THREE.CylinderGeometry(0.052, 0.28, hM * 0.32, 40), M.neige(), 0, L - 0.02 - hM * 0.16, 0));
 
 // ---------- Canon (exagéré lui aussi) ----------
 const pCanon = S.part("canon", "Canon", {
-  ancre: [-0.08, L + 0.08, 0],
+  ancre: [-0.14, L + 0.1, 0],
   texte: "Il tire à l'horizontale, à la vitesse choisie. Aucun canon n'en est capable : un obus sort à environ 1 km/s. Ce rôle est tenu aujourd'hui par les fusées : elles montent au-dessus de l'air, puis basculent pour accélérer presque à l'horizontale jusqu'à 7,8 km/s.",
   chiffres: "Obus d'artillerie ≈ 1 km/s · balle de fusil ≈ 0,9 km/s · fusée vers l'orbite basse ≈ 7,8 km/s",
 });
-S.add(pCanon, mesh(axeX(new THREE.CylinderGeometry(0.016, 0.022, 0.15, 20)), M.noir(), -0.075, L, 0));
-S.add(pCanon, mesh(new THREE.BoxGeometry(0.07, 0.025, 0.05), M.bois(), -0.1, L - 0.03, 0));
-for (const z of [-0.03, 0.03]) S.add(pCanon, mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.008, 18).rotateX(Math.PI / 2), M.bois(), -0.1, L - 0.03, z));
+S.add(pCanon, mesh(axeX(new THREE.CylinderGeometry(0.026, 0.035, 0.24, 20)), M.noir(), -0.12, L, 0));
+S.add(pCanon, mesh(new THREE.BoxGeometry(0.11, 0.04, 0.08), M.bois(), -0.16, L - 0.048, 0));
+for (const z of [-0.048, 0.048]) S.add(pCanon, mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.012, 18).rotateX(Math.PI / 2), M.bois(), -0.16, L - 0.048, z));
 
 // ---------- Boulet ----------
 const pBoulet = S.part("boulet", "Boulet", {
@@ -236,7 +241,15 @@ const TEXTES_TRAJ = {
 const pTraj = S.part("trajectoire", "Trajectoire", { etiquette: false, texte: TEXTES_TRAJ.retombe });
 const lblTraj = { i: 0 };
 S.label("Trajectoire", () => tir ? tir.pts[lblTraj.i].clone().multiplyScalar(1.03) : new THREE.Vector3(), { partId: "trajectoire", lumiere: true, visible: () => !!tir && tir.vu > N * 0.25 });
-const matTrait = (couleur, op) => new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: op, depthWrite: false });
+// traits épais (en pixels) pour bien distinguer les trajectoires le long du sol
+const RESOLUTION = new THREE.Vector2(innerWidth, innerHeight);
+function trait(pts, couleur, op, largeur) {
+  const geo = new LineGeometry();
+  geo.setPositions(pts.flatMap((p) => [p.x, p.y, p.z]));
+  const mat = new LineMaterial({ color: couleur, linewidth: largeur, transparent: true, opacity: op, depthWrite: false });
+  mat.uniforms.resolution.value = RESOLUTION;
+  return new Line2(geo, mat);
+}
 const traces = [];
 let ligne = null, pointilles = null;
 function effacerTraces() { for (const x of traces) { S.scene.remove(x); x.geometry.dispose(); x.material.dispose(); } traces.length = 0; }
@@ -262,8 +275,9 @@ function tirer() {
   const v = S.state.vitesse;
   if (ligne) {
     // le tir précédent devient une trace
-    ligne.material.opacity = 0.5;
-    ligne.geometry.setDrawRange(0, Infinity);
+    ligne.material.opacity = 0.55;
+    ligne.material.linewidth = 2;
+    ligne.geometry.instanceCount = Infinity;
     ligne.visible = S.state.traces;
     traces.push(ligne);
     while (traces.length > 10) { const x = traces.shift(); S.scene.remove(x); x.geometry.dispose(); x.material.dispose(); }
@@ -272,8 +286,8 @@ function tirer() {
   tir = calculer(v);
   tir.debut = S.time; tir.vu = 0;
   const c = REGIMES[tir.regime].couleur;
-  ligne = new THREE.Line(new THREE.BufferGeometry().setFromPoints(tir.pts), matTrait(c, 0.9));
-  ligne.geometry.setDrawRange(0, 0);
+  ligne = trait(tir.pts, c, 0.95, 3);
+  ligne.geometry.instanceCount = 0;
   S.scene.add(ligne);
   if (tir.regime === "retombe") { pointilles = ellipseComplete(tir); S.scene.add(pointilles); }
   bouletHalo.material.color.set(c);
@@ -287,7 +301,7 @@ function tirer() {
 const RISS = RS * (KM + 400) / KM;
 const pStation = S.part("station", "Station spatiale", {
   etiquette: false,
-  texte: "Elle est en orbite exactement comme le boulet tiré à 7,9 km/s : elle tombe sans cesse autour de la Terre. Ses astronautes flottent non pas parce que la gravité a disparu (elle vaut encore 89 % de celle du sol), mais parce qu'ils tombent avec elle. Son orbite est dessinée à l'échelle : 400 km, c'est à peine au-dessus du sol.",
+  texte: "Elle est en orbite exactement comme le boulet tiré à 7,9 km/s : elle tombe sans cesse autour de la Terre. Ses astronautes flottent non pas parce que la gravité a disparu (elle vaut encore 89 % de celle du sol), mais parce qu'ils tombent avec elle. Son orbite est dessinée à l'échelle : 400 km, c'est à peine au-dessus du sol, bien plus bas que le sommet de la montagne du dessin.",
   chiffres: "Altitude ≈ 400 km · 7,66 km/s · un tour en 92 min · 15,5 tours par jour · orbite inclinée de 51,6° sur l'équateur",
 });
 const planISS = new THREE.Group(); planISS.rotation.y = 51.6 * Math.PI / 180;
@@ -305,6 +319,7 @@ const W_ISS = 2 * Math.PI / (8 * 92.4 / 84.3); // un tour en 8,8 s (92 min contr
 const _p = new THREE.Vector3(), _d = new THREE.Vector3();
 function chercher(t, tt) { let lo = 0, hi = t.length - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (t[m] <= tt) lo = m; else hi = m; } return lo; }
 S.onFrame(({ time }) => {
+  S.renderer.getSize(RESOLUTION);
   iss.position.set(RISS * Math.sin(time * W_ISS), RISS * Math.cos(time * W_ISS), 0);
   iss.rotation.z = -time * W_ISS;
 
@@ -318,7 +333,7 @@ S.onFrame(({ time }) => {
   const f = Math.min(1, (tt - tir.t[i]) / Math.max(1e-9, tir.t[i + 1] - tir.t[i]));
   _p.lerpVectors(tir.pts[i], tir.pts[i + 1], f);
   tir.vu = tour || S.reduced ? N + 1 : Math.max(tir.vu, i + 2);
-  ligne.geometry.setDrawRange(0, tir.vu);
+  ligne.geometry.instanceCount = Math.max(0, tir.vu - 1);
 
   // le boulet disparaît une fois sorti du cadre (trajectoire ouverte)
   const fini = tir.regime === "libre" && tt >= tir.T;
