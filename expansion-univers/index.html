@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>L'expansion de l'Univers</title>
+<meta name="description" content="Schéma 3D interactif de l'expansion de l'Univers : les galaxies s'éloignent les unes des autres, loi de Hubble-Lemaître, pas de centre, décalage vers le rouge et retour vers le Big Bang.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, legende, alea } from "../commun/schema.js";
+
+// ---------- Échelle et cosmologie (1 unité = 10 Mpc ≈ 33 millions d'années-lumière) ----------
+// Les positions des galaxies sont « comobiles » : celles d'aujourd'hui. À l'instant t, la distance
+// réelle vaut a(t) × distance comobile, a étant le facteur d'échelle (a = 1 aujourd'hui).
+// Galaxies dessinées ≈ 100 fois trop grandes ; écart Voie lactée-Andromède agrandi aussi.
+const H0 = 70;                    // km/s par Mpc
+const OM = 0.3, OL = 0.7;         // matière et énergie noire (Univers plat)
+const C_KMS = 299792.458;
+const UNITE = 10;                 // Mpc par unité du schéma
+const R_NET = 26, R_FIN = 34;     // galaxies nettes jusqu'à R_NET de l'observateur, effacées à R_FIN
+const R_NUAGE = 170;              // rayon comobile du nuage (le dessin reste plein jusqu'à a ≈ 0,2)
+const DENSITE = 0.0012;           // galaxies par unité³ (≈ 200 dans la boule dessinée aujourd'hui)
+const H = (a) => H0 * Math.sqrt(OM / a ** 3 + OL);
+const GYR_H0 = 977.8 / H0;        // 1/H0 en milliards d'années (≈ 14)
+// âge pour un Univers plat matière + énergie noire, recalé sur 13,8 milliards d'années (mesure de Planck)
+const tBrut = (a) => 2 / (3 * Math.sqrt(OL)) * GYR_H0 * Math.asinh(Math.sqrt(OL / OM) * a ** 1.5);
+const K_AGE = 13.8 / tBrut(1);
+const age = (a) => tBrut(a) * K_AGE;
+const aDeT = (t) => Math.pow(Math.sinh(t / K_AGE * 3 * Math.sqrt(OL) / (2 * GYR_H0)) / Math.sqrt(OL / OM), 2 / 3);
+const A_MIN = 0.03, A_MAX = 2;
+const T0 = 13.8, T_MIN = age(A_MIN), T_MAX = age(A_MAX);
+const A_ACCEL = Math.cbrt(OM / (2 * OL)); // l'expansion accélère au-delà (≈ 0,6, il y a ≈ 6 milliards d'années)
+
+const nb = (x, d = 1) => x.toLocaleString("fr-FR", { maximumFractionDigits: d, minimumFractionDigits: 0 });
+const kms = (v) => nb(Math.round(v / 100) * 100, 0);
+const lisse = (e0, e1, x) => { const t = Math.min(1, Math.max(0, (x - e0) / (e1 - e0))); return t * t * (3 - 2 * t); };
+const etroit = () => innerWidth < 760;
+
+// ---------- Textures de galaxies dessinées ----------
+function canvasGalaxie(dessin) {
+  const cv = document.createElement("canvas"); cv.width = cv.height = 128;
+  const c = cv.getContext("2d"); dessin(c);
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
+}
+const texSpirale = canvasGalaxie((c) => {
+  const r = alea(7);
+  c.translate(64, 64);
+  const g = c.createRadialGradient(0, 0, 0, 0, 0, 60);
+  g.addColorStop(0, "rgba(255,240,215,0.55)"); g.addColorStop(0.35, "rgba(200,210,240,0.26)"); g.addColorStop(1, "rgba(0,0,0,0)");
+  c.fillStyle = g; c.beginPath(); c.arc(0, 0, 60, 0, 2 * Math.PI); c.fill();
+  for (let bras = 0; bras < 2; bras++) for (let i = 0; i < 900; i++) {
+    const th = r() * 3.2 * Math.PI, rr = 6 * Math.exp(0.24 * th) + (r() - 0.5) * 7;
+    if (rr > 58) continue;
+    const ang = th + bras * Math.PI;
+    const x = rr * Math.cos(ang), y = rr * Math.sin(ang);
+    c.fillStyle = r() < 0.15 ? "rgba(255,225,235,0.55)" : `rgba(205,220,255,${0.3 + r() * 0.4})`;
+    c.fillRect(x, y, 2.2, 2.2);
+  }
+  const n = c.createRadialGradient(0, 0, 0, 0, 0, 17);
+  n.addColorStop(0, "rgba(255,248,230,1)"); n.addColorStop(1, "rgba(255,230,190,0)");
+  c.fillStyle = n; c.beginPath(); c.arc(0, 0, 17, 0, 2 * Math.PI); c.fill();
+});
+const texElliptique = canvasGalaxie((c) => {
+  c.translate(64, 64); c.scale(1, 0.72);
+  const g = c.createRadialGradient(0, 0, 0, 0, 0, 60);
+  g.addColorStop(0, "rgba(255,246,225,1)"); g.addColorStop(0.15, "rgba(255,226,180,0.6)");
+  g.addColorStop(0.5, "rgba(240,200,150,0.24)"); g.addColorStop(1, "rgba(0,0,0,0)");
+  c.fillStyle = g; c.beginPath(); c.arc(0, 0, 60, 0, 2 * Math.PI); c.fill();
+});
+
+// ---------- Les galaxies remarquables (positions comobiles, en unités) ----------
+const dir = (x, y, z) => new THREE.Vector3(x, y, z).normalize();
+const SPEC = {
+  mw: { nom: "Voie lactée", p: new THREE.Vector3(0, 0, 0), taille: 1.0 },
+  a: { nom: "Galaxie A", p: dir(1, 0.12, 0.3).multiplyScalar(10), taille: 0.9 },  // 100 Mpc
+  b: { nom: "Galaxie B", p: dir(-0.8, 0.28, 0.5).multiplyScalar(20), taille: 0.9 }, // 200 Mpc
+};
+const SEP_M31 = 1.7;                           // écart Voie lactée-Andromède dessiné (unités), réel 0,077
+const DIR_M31 = dir(0.55, 0.3, -0.78);
+
+// ---------- Nuage de galaxies ----------
+const rnd = alea(20261129);
+const gal = [];
+{
+  const n = Math.round(DENSITE * 4 / 3 * Math.PI * R_NUAGE ** 3);
+  while (gal.length < n) {
+    const p = new THREE.Vector3((rnd() * 2 - 1) * R_NUAGE, (rnd() * 2 - 1) * R_NUAGE, (rnd() * 2 - 1) * R_NUAGE);
+    if (p.length() > R_NUAGE) continue;
+    if (Object.values(SPEC).some((s) => s.p.distanceTo(p) < 2.2)) continue;
+    if (p.distanceTo(DIR_M31.clone().multiplyScalar(SEP_M31)) < 2.2) continue;
+    // vitesse propre (mouvement local de la galaxie), ≈ 350 km/s en moyenne
+    const vp = Math.sqrt(-2 * Math.log(rnd() + 1e-9)) * Math.cos(2 * Math.PI * rnd()) * 350;
+    gal.push({ p, vp, spirale: rnd() < 0.65 });
+  }
+}
+const N = gal.length;
+
+// ---------- Schéma ----------
+let tCos = T0, a = 1;
+const pO = new THREE.Vector3(), pOcible = new THREE.Vector3(); // position comobile de l'observateur
+let obs = "mw";
+
+const S = createSchema({
+  surtitre: "Support de formation · Cosmologie",
+  titre: "L'expansion de l'Univers",
+  sousTitre: "H₀ ≈ 70 km/s par mégaparsec",
+  distanceMin: 2, distanceMax: 110,
+  apercu: [{ titre: "Vitesse et distance" }, { titre: "Spectres" }],
+  commandes: [
+    { type: "curseur", id: "vitesse", label: "Vitesse du temps", min: -3, max: 3, pas: 0.5, valeur: 1,
+      format: (v) => (v === 0 ? "arrêt" : `×${nb(Math.abs(v))} · ${v > 0 ? "en avant" : "en arrière"}`) },
+    { type: "raccourcis", id: "epoque", label: "Époque", boutons: [
+      { id: "aujourdhui", label: "Aujourd'hui", onClick: () => { tCos = T0; } },
+      { id: "bigbang", label: "Vers le Big Bang", onClick: () => { S.regler("vitesse", -3); S.regler("anim", true); } },
+    ] },
+    { type: "raccourcis", id: "observateur", label: "Observateur", boutons: [
+      { id: "o-mw", label: "Voie lactée", onClick: () => choisirObservateur("mw") },
+      { id: "o-a", label: "Galaxie A", onClick: () => choisirObservateur("a") },
+      { id: "o-b", label: "Galaxie B", onClick: () => choisirObservateur("b") },
+      { id: "o-hasard", label: "Au hasard", onClick: () => choisirObservateur("hasard") },
+    ] },
+    { type: "bascule", id: "vitesses", label: "Vitesses", actif: true },
+    { type: "bascule", id: "grille", label: "Grille de l'espace", actif: true },
+    { type: "bascule", id: "graphique", label: "Graphique", actif: true, onChange: (v) => { S.apercus[0].el.hidden = !v; } },
+    { type: "bascule", id: "spectre", label: "Spectre", actif: !etroit(), onChange: (v) => { S.apercus[1].el.hidden = !v; } },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [38, 26, 52], cible: [0, 0, 0] },
+    { id: "obs", label: "Depuis l'observateur", pos: [0, 0.55, 1.5], immersif: true, fov: 70, fovMin: 30, fovMax: 110,
+      cible: () => mondeDe(obs === "a" ? SPEC.b.p : SPEC.a.p).setLength(10).add(new THREE.Vector3(0, 0.55, 1.5)) },
+    { id: "local", label: "Groupe local", exacte: true, suivre: true,
+      pos: () => mondeDe(SPEC.mw.p).add(new THREE.Vector3(5.2, 3.6, 8.2)),
+      cible: () => mondeDe(SPEC.mw.p).addScaledVector(DIR_M31, sepM31() / 2) },
+  ],
+  intro: () => `
+    <div class="eyebrow">Un Univers qui grandit</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "L'espace s'étire partout à la fois : toutes les distances entre les galaxies grandissent dans la même proportion." },
+      { couleur: COULEURS.ambre, texte: "Depuis n'importe quelle galaxie, toutes les autres s'éloignent, d'autant plus vite qu'elles sont loin : v = H₀ × d." },
+      { couleur: COULEURS.orange, texte: "En chemin, la lumière s'étire avec l'espace : les raies de son spectre glissent vers le rouge." },
+      { couleur: COULEURS.corail, texte: "En remontant le temps, tout se resserre partout à la fois, jusqu'à un état très dense et très chaud : le Big Bang, il y a 13,8 milliards d'années." },
+    ])}
+    <p>Le curseur « Vitesse du temps » fait avancer l'horloge, ou reculer avec une valeur négative. Les boutons « Observateur » placent une autre galaxie au centre : le spectacle reste le même. Il n'y a pas de centre, et ce n'est pas une explosion dans un espace vide.</p>
+    <p>Les galaxies elles-mêmes, et les groupes comme notre Groupe local, ne grossissent pas : la gravité les tient. Le décalage vers le rouge se lit sur les spectres, comme l'effet Doppler du stage 2e étoile.</p>
+    <p class="spec">Depuis ≈ 6 milliards d'années, l'expansion accélère (découverte de 1998, prix Nobel 2011) : on l'attribue à une « énergie noire » encore mystérieuse. 1 unité du schéma = 10 Mpc ≈ 33 millions d'al · galaxies ≈ 100 fois trop grosses.</p>`,
+});
+
+// ---------- Univers comobile : un groupe mis à l'échelle a, centré sur l'observateur ----------
+const univers = new THREE.Group(); S.scene.add(univers);
+const mondeDe = (p) => p.clone().sub(pO).multiplyScalar(a);
+const sepM31 = () => SEP_M31 * Math.min(1.5, Math.max(0.45, 1 - 0.05 * (tCos - T0))); // Andromède s'approche
+const formation = () => lisse(0.06, 0.15, a); // les premières galaxies apparaissent ≈ 300 millions d'années après le Big Bang
+
+// nuage de galaxies (points dessinés à la taille de vraies petites images)
+const nuage = (() => {
+  const pos = new Float32Array(N * 3), taille = new Float32Array(N), angle = new Float32Array(N),
+    type = new Float32Array(N), incl = new Float32Array(N), teinte = new Float32Array(N * 3);
+  const r = alea(42);
+  gal.forEach((g, i) => {
+    pos.set([g.p.x, g.p.y, g.p.z], i * 3);
+    taille[i] = g.spirale ? 0.75 + r() * 0.6 : 0.6 + r() * 0.55;
+    angle[i] = r() * Math.PI * 2;
+    type[i] = g.spirale ? 0 : 1;
+    incl[i] = g.spirale ? 0.25 + r() * 0.75 : 0.7 + r() * 0.3;
+    const e = 0.75 + r() * 0.35;
+    teinte.set(g.spirale ? [0.86 * e, 0.91 * e, e] : [e, 0.9 * e, 0.74 * e], i * 3);
+  });
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute("taille", new THREE.BufferAttribute(taille, 1));
+  geo.setAttribute("angle", new THREE.BufferAttribute(angle, 1));
+  geo.setAttribute("type", new THREE.BufferAttribute(type, 1));
+  geo.setAttribute("incl", new THREE.BufferAttribute(incl, 1));
+  geo.setAttribute("teinte", new THREE.BufferAttribute(teinte, 3));
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { tSpirale: { value: texSpirale }, tEllip: { value: texElliptique }, uEchelle: { value: 500 }, uFormation: { value: 1 } },
+    vertexShader: `
+      attribute float taille, angle, type, incl; attribute vec3 teinte;
+      uniform float uEchelle, uFormation;
+      varying float vAlpha, vAngle, vType, vIncl; varying vec3 vTeinte;
+      void main() {
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        vAlpha = (1.0 - smoothstep(${R_NET.toFixed(1)}, ${R_FIN.toFixed(1)}, length(w.xyz))) * uFormation;
+        vAngle = angle; vType = type; vIncl = incl; vTeinte = teinte;
+        vec4 mv = viewMatrix * w;
+        gl_Position = projectionMatrix * mv;
+        gl_PointSize = vAlpha < 0.003 ? 0.0 : min(220.0, taille * uEchelle / max(-mv.z, 0.05));
+      }`,
+    fragmentShader: `
+      uniform sampler2D tSpirale, tEllip;
+      varying float vAlpha, vAngle, vType, vIncl; varying vec3 vTeinte;
+      void main() {
+        vec2 p = gl_PointCoord - 0.5;
+        float c = cos(vAngle), s = sin(vAngle);
+        p = vec2(c * p.x - s * p.y, s * p.x + c * p.y);
+        p.y /= vIncl;
+        if (abs(p.x) > 0.5 || abs(p.y) > 0.5) discard;
+        vec4 t = vType < 0.5 ? texture2D(tSpirale, p + 0.5) : texture2D(tEllip, p + 0.5);
+        float al = t.a * vAlpha;
+        if (al < 0.004) discard;
+        gl_FragColor = vec4(t.rgb * vTeinte, al);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false,
+  });
+  const pts = new THREE.Points(geo, mat);
+  pts.frustumCulled = false;
+  univers.add(pts);
+  return pts;
+})();
+
+// grille accrochée à l'espace (mailles de 100 Mpc aujourd'hui)
+const grille = (() => {
+  const pas = 10, k = Math.floor(R_NUAGE / pas), L = k * pas, v = [];
+  for (let i = -k; i <= k; i++) for (let j = -k; j <= k; j++) {
+    const u = i * pas, w = j * pas;
+    if (u * u + w * w > L * L) continue;
+    v.push(-L, u, w, L, u, w, u, -L, w, u, L, w, u, w, -L, u, w, L);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.Float32BufferAttribute(v, 3));
+  const mat = new THREE.ShaderMaterial({
+    uniforms: { uOpacite: { value: 0.16 }, uCouleur: { value: new THREE.Color(0xc4d0e0) } },
+    vertexShader: `varying vec3 vW;
+      void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: `uniform float uOpacite; uniform vec3 uCouleur; varying vec3 vW;
+      void main() {
+        float al = (1.0 - smoothstep(${(R_NET * 0.55).toFixed(1)}, ${R_FIN.toFixed(1)}, length(vW))) * uOpacite;
+        if (al < 0.003) discard;
+        gl_FragColor = vec4(uCouleur, al);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, toneMapped: false,
+  });
+  const l = new THREE.LineSegments(geo, mat);
+  l.frustumCulled = false;
+  univers.add(l);
+  return l;
+})();
+
+// lueur du gaz chaud qui emplit tout l'espace près du Big Bang
+const lueur = new THREE.Mesh(new THREE.SphereGeometry(95, 32, 16), M.lumineux(COULEURS.ambre, 0.5));
+lueur.material.side = THREE.BackSide; lueur.material.blending = THREE.AdditiveBlending;
+S.scene.add(lueur);
+
+// galaxies remarquables : une image, un anneau repère, une fiche
+function galaxieRemarquable(id, cle, nom, opts) {
+  const ancre = new THREE.Group(); univers.add(ancre);   // position comobile, échelle 1/a : la galaxie ne grossit pas
+  const tenue = new THREE.Group(); ancre.add(tenue);      // décalage éventuel (Andromède dans le Groupe local)
+  const part = S.part(id, nom, { parent: tenue, ancre: [0, opts.taille * 0.75, 0], texte: opts.texte, chiffres: opts.chiffres, extra: opts.extra });
+  const img = mesh(new THREE.PlaneGeometry(opts.taille, opts.taille * (opts.spirale ? 1 : 0.72)),
+    new THREE.MeshBasicMaterial({ map: opts.spirale ? texSpirale : texElliptique, transparent: true, depthWrite: false,
+      blending: THREE.AdditiveBlending, side: THREE.DoubleSide, toneMapped: false }));
+  img.rotation.set(opts.inclinaison, opts.tour, 0);
+  S.add(part, img);
+  const matAnneau = M.peinture(); matAnneau.transparent = true; matAnneau.opacity = 0.55;
+  const anneau = mesh(new THREE.TorusGeometry(opts.taille * 0.72, 0.022, 8, 64), matAnneau);
+  S.add(part, anneau);
+  return { cle, ancre, tenue, img, anneau, part, taille: opts.taille };
+}
+const remarquables = [
+  galaxieRemarquable("voie-lactee", "mw", "Voie lactée", { taille: 1.0, spirale: true, inclinaison: -1.25, tour: 0.2,
+    texte: "Notre galaxie : une spirale barrée de quelque 100 000 années-lumière, riche de 100 à 400 milliards d'étoiles. Elle ne grossit pas avec l'expansion : la gravité de ses étoiles, de son gaz et de sa matière noire la tient. L'expansion ne se voit qu'entre les groupes de galaxies, à grande échelle.",
+    chiffres: "Diamètre ≈ 100 000 al (0,03 Mpc) · dessinée ≈ 100 fois trop grande" }),
+  galaxieRemarquable("andromede", "m31", "Andromède", { taille: 1.15, spirale: true, inclinaison: -0.4, tour: 0.9,
+    texte: "La grande voisine : avec la Voie lactée, elle domine le Groupe local, une famille de dizaines de galaxies, surtout des naines. Elle ne s'éloigne pas, elle s'approche de nous à environ 110 km/s : à cette échelle, la gravité du groupe l'emporte sur l'expansion. Les deux galaxies pourraient se rencontrer d'ici quelques milliards d'années.",
+    chiffres: "2,5 millions d'al (0,77 Mpc) · s'approche à ≈ 110 km/s · écart agrandi sur le schéma" }),
+  galaxieRemarquable("galaxie-a", "a", "Galaxie A", { taille: 0.9, spirale: false, inclinaison: 0.3, tour: -0.5,
+    texte: "Une galaxie à 100 Mpc, la distance de l'amas de Coma (≈ 330 millions d'années-lumière). Vue de la Voie lactée, elle s'éloigne à ≈ 7 000 km/s, et ses raies sont décalées de 2,3 % vers le rouge. Choisissez-la comme observateur : c'est alors la Voie lactée qui la fuit, à la même vitesse.",
+    chiffres: "100 Mpc · v ≈ 7 000 km/s · z ≈ 0,023 (aujourd'hui)" }),
+  galaxieRemarquable("galaxie-b", "b", "Galaxie B", { taille: 0.9, spirale: true, inclinaison: -0.9, tour: 1.4,
+    texte: "Une galaxie deux fois plus loin que A, à 200 Mpc (≈ 650 millions d'années-lumière). Elle s'éloigne deux fois plus vite, ≈ 14 000 km/s : c'est toute la loi de Hubble-Lemaître. Vue depuis A, elle est à ≈ 270 Mpc et s'éloigne en proportion : chaque galaxie a sa propre loi de Hubble, la même pour toutes.",
+    chiffres: "200 Mpc · v ≈ 14 000 km/s · z ≈ 0,047 (aujourd'hui)" }),
+];
+const RQ = Object.fromEntries(remarquables.map((r) => [r.cle, r]));
+RQ.mw.ancre.position.copy(SPEC.mw.p); RQ.a.ancre.position.copy(SPEC.a.p); RQ.b.ancre.position.copy(SPEC.b.p);
+RQ.m31.ancre.position.copy(SPEC.mw.p);
+
+// observateur : un repère toujours au centre du dessin
+const repere = S.part("observateur", "Observateur", { ancre: [0, -1.75, 0],
+  texte: "", chiffres: "La même loi v = H₀ × d vaut depuis chaque galaxie" });
+const matRepere = M.lumineux(COULEURS.etoile, 0.55);
+const cercleRepere = mesh(new THREE.RingGeometry(1.15, 1.2, 64), matRepere);
+const cercleRepere2 = mesh(new THREE.RingGeometry(1.45, 1.47, 64), M.lumineux(COULEURS.etoile, 0.25));
+S.add(repere, cercleRepere); S.add(repere, cercleRepere2);
+function texteObservateur() {
+  const nom = obs === "hasard" ? "une galaxie prise au hasard" : obs === "mw" ? "la Voie lactée" : obs === "a" ? "la galaxie A" : "la galaxie B";
+  repere.texte = `C'est la galaxie d'où l'on regarde, toujours au centre du dessin : ici, ${nom}. Toutes les autres la fuient, d'autant plus vite qu'elles sont loin. Changez d'observateur : le spectacle est exactement le même depuis chaque galaxie. L'expansion n'a donc pas de centre.`;
+}
+texteObservateur();
+
+// éléments sans objet propre : une étiquette et une fiche
+const partGalaxies = S.part("galaxies", "Les autres galaxies", { etiquette: false,
+  texte: "Chaque point est une galaxie : des spirales comme la nôtre, des elliptiques, des irrégulières. On n'en dessine qu'une boule autour de l'observateur, et beaucoup trop grosses : en réalité, elles emplissent tout l'espace, sans bord. Chacune a aussi un petit mouvement propre de quelques centaines de km/s, qui brouille la loi pour les plus proches.",
+  chiffres: "Plusieurs centaines de milliards de galaxies dans l'Univers observable · une grande galaxie tous les quelques Mpc" });
+const partVitesses = S.part("vitesses", "Vitesses d'éloignement", { etiquette: false,
+  texte: "Chaque trait part d'une galaxie et montre la vitesse à laquelle elle s'éloigne de l'observateur. Sa longueur est proportionnelle à la distance : v = H₀ × d, la loi de Hubble-Lemaître. Lemaître l'a déduite de la relativité générale en 1927, Hubble l'a mesurée en 1929 ; depuis 2018, l'Union astronomique internationale recommande les deux noms.",
+  chiffres: "H₀ ≈ 70 km/s par Mpc : +70 km/s tous les 3,26 millions d'al · Hubble trouvait ≈ 500 en 1929",
+  extra: () => `<p>La valeur exacte fait débat : ≈ 67 km/s par Mpc d'après le fond diffus cosmologique (satellite Planck), ≈ 73 d'après les céphéides et les supernovae. Cet écart, encore inexpliqué, s'appelle la « tension de Hubble ».</p>` });
+const partEspace = S.part("espace", "L'espace qui s'étire", { etiquette: false,
+  texte: "La grille est accrochée à l'espace lui-même : ses mailles grandissent, et les galaxies posées dessus s'écartent sans quitter leur case. C'est le pain aux raisins qui lève : chaque raisin voit tous les autres s'éloigner, et aucun n'est au centre. Ce n'est pas une explosion dans un espace vide : il n'y a pas d'extérieur dans lequel s'étendre.",
+  chiffres: "Maille de 100 Mpc aujourd'hui · toutes les distances × a(t) en même temps" });
+const ancres = { galaxies: new THREE.Vector3(), vitesses: new THREE.Vector3(), espace: new THREE.Vector3() };
+const visibles = { galaxies: false, vitesses: false, espace: false };
+for (const [p, cle] of [[partGalaxies, "galaxies"], [partVitesses, "vitesses"], [partEspace, "espace"]])
+  S.label(p.nom, () => ancres[cle], { partId: p.id, visible: () => visibles[cle] });
+
+// traits de vitesse (du plus sombre au plus clair, dans le sens du mouvement)
+const N_TRAITS = 180;
+const traits = (() => {
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(N_TRAITS * 6), 3));
+  geo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(N_TRAITS * 6), 3));
+  const l = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true,
+    blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }));
+  l.frustumCulled = false;
+  S.scene.add(l);
+  return l;
+})();
+const K_TRAIT = 2e-4; // unités par km/s : 14 000 km/s → 2,8 unités
+const cAmbre = new THREE.Color(COULEURS.ambre);
+
+// ---------- Observateur ----------
+function choisirObservateur(cle) {
+  obs = cle;
+  if (cle === "hasard") {
+    let i; do { i = Math.floor(Math.random() * N); } while (gal[i].p.length() > 14 || gal[i].p.distanceTo(pOcible) < 3);
+    pOcible.copy(gal[i].p);
+  } else pOcible.copy(SPEC[cle].p);
+  for (const k of ["mw", "a", "b", "hasard"]) document.getElementById("r-o-" + k)?.setAttribute("aria-pressed", String(k === cle));
+  texteObservateur();
+  S.refreshInfo();
+}
+
+// ---------- Boucle ----------
+const tmp = new THREE.Vector3(), tmp2 = new THREE.Vector3();
+let idxGalaxies = -1, idxVitesses = -1;
+const grapheDonnees = [];
+let finAtteinte = "";
+
+S.onFrame(({ dt }) => {
+  // horloge cosmique (plus lente près du Big Bang, où tout change très vite)
+  if (S.state.anim && !S.reduced) tCos += S.state.vitesse * 0.8 * dt * Math.min(1, Math.max(0.06, tCos / 3));
+  tCos = Math.min(T_MAX, Math.max(T_MIN, tCos));
+  a = aDeT(tCos);
+  pO.lerp(pOcible, 1 - Math.exp(-dt * 3.5));
+  if (pO.distanceToSquared(pOcible) < 1e-6) pO.copy(pOcible);
+
+  univers.scale.setScalar(a);
+  univers.position.copy(pO).multiplyScalar(-a);
+  const f = formation();
+  const cam = S.camera, el = S.renderer.domElement;
+  nuage.material.uniforms.uEchelle.value = cam.projectionMatrix.elements[5] * el.height / 2;
+  nuage.material.uniforms.uFormation.value = f;
+  grille.visible = S.state.grille;
+  grille.material.uniforms.uOpacite.value = 0.16 * lisse(0.05, 0.14, a);
+  const chaud = lisse(0.2, 0.035, a);
+  lueur.material.opacity = 0.42 * chaud;
+  lueur.material.color.set(COULEURS.ambre).lerp(new THREE.Color(COULEURS.etoile), lisse(0.08, 0.035, a));
+  lueur.visible = chaud > 0.002;
+  S.ciel.material.opacity = 0.7 * (1 - chaud);
+
+  // galaxies remarquables : taille fixe, fondu au bord du dessin, anneau tourné vers la caméra
+  for (const r of remarquables) {
+    r.ancre.scale.setScalar(1 / a);
+    if (r.cle === "m31") r.tenue.position.copy(DIR_M31).multiplyScalar(sepM31());
+    r.tenue.getWorldPosition(tmp);
+    const fondu = (1 - lisse(R_NET, R_FIN, tmp.length())) * f;
+    r.tenue.visible = fondu > 0.03;
+    r.img.material.opacity = fondu;
+    r.anneau.material.opacity = 0.55 * fondu;
+    r.anneau.lookAt(cam.position);
+  }
+  cercleRepere.lookAt(cam.position); cercleRepere2.lookAt(cam.position);
+  const pulse = 1 + 0.06 * Math.sin(performance.now() / 500);
+  cercleRepere2.scale.setScalar(pulse);
+
+  // traits de vitesse, données du graphique, ancres des étiquettes
+  const Ha = H(a);
+  const pos = traits.geometry.attributes.position.array, col = traits.geometry.attributes.color.array;
+  let nt = 0;
+  grapheDonnees.length = 0;
+  const trait = (w, v, fondu) => {
+    if (nt >= N_TRAITS) return;
+    const d = w.length(); if (d < 1e-6) return;
+    const u = tmp2.copy(w).divideScalar(d);
+    const L = Math.min(5, v * K_TRAIT), d0 = 0.42;
+    pos.set([w.x + u.x * d0, w.y + u.y * d0, w.z + u.z * d0, w.x + u.x * (d0 + L), w.y + u.y * (d0 + L), w.z + u.z * (d0 + L)], nt * 6);
+    col.set([cAmbre.r * 0.08 * fondu, cAmbre.g * 0.08 * fondu, cAmbre.b * 0.08 * fondu, cAmbre.r * 0.9 * fondu, cAmbre.g * 0.9 * fondu, cAmbre.b * 0.9 * fondu], nt * 6);
+    nt++;
+  };
+  const vitesses = S.state.vitesses && f > 0.05;
+  // remarquables d'abord (A, B, Voie lactée), pour qu'elles aient toujours leur trait
+  for (const k of ["mw", "a", "b"]) {
+    const w = mondeDe(SPEC[k].p), d = w.length();
+    if (d < 1.5) continue;
+    const fondu = (1 - lisse(R_NET, R_FIN, d)) * f;
+    if (vitesses && fondu > 0.03) trait(w, Ha * d * UNITE, fondu);
+  }
+  let premierTrait = -1, candidatG = -1, candidatV = -1;
+  const encoreG = idxGalaxies >= 0 && (() => { const d = mondeDe(gal[idxGalaxies].p).length(); return d > 6 && d < 22; })();
+  for (let i = 0; i < N; i++) {
+    const g = gal[i];
+    const dx = (g.p.x - pO.x) * a, dy = (g.p.y - pO.y) * a, dz = (g.p.z - pO.z) * a;
+    const d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > R_FIN * R_FIN) continue;
+    const d = Math.sqrt(d2);
+    if (d < 1.5) continue;
+    const dMpc = d * UNITE;
+    if (dMpc < 300 && grapheDonnees.length < 170) grapheDonnees.push([dMpc, Ha * dMpc + g.vp]);
+    const fondu = (1 - lisse(R_NET, R_FIN, d)) * f;
+    if (vitesses && d < R_NET && nt < N_TRAITS) {
+      trait(tmp.set(dx, dy, dz), Ha * dMpc, fondu);
+      if (premierTrait < 0 && d > 9 && d < 16 && dz > 4 && dx > 0 && dy < -1) premierTrait = i;
+    }
+    if (!encoreG && candidatG < 0 && d > 10 && d < 15 && dx < 0 && dy < -2 && dz > 0) candidatG = i;
+  }
+  if (!encoreG) idxGalaxies = candidatG;
+  const encoreV = idxVitesses >= 0 && (() => { const d = mondeDe(gal[idxVitesses].p).length(); return d > 7 && d < 18 && d * 1 < R_NET; })();
+  if (!encoreV) idxVitesses = premierTrait;
+  traits.geometry.setDrawRange(0, nt * 2);
+  traits.geometry.attributes.position.needsUpdate = true;
+  traits.geometry.attributes.color.needsUpdate = true;
+  traits.visible = vitesses;
+
+  // ancres des étiquettes « Les autres galaxies », « Vitesses », « L'espace qui s'étire »
+  visibles.galaxies = idxGalaxies >= 0 && f > 0.3;
+  if (visibles.galaxies) ancres.galaxies.copy(mondeDe(gal[idxGalaxies].p)).y += 0.45;
+  visibles.vitesses = vitesses && idxVitesses >= 0;
+  if (visibles.vitesses) {
+    const w = mondeDe(gal[idxVitesses].p), d = w.length();
+    ancres.vitesses.copy(w).setLength(d + 0.42 + Math.min(5, Ha * d * UNITE * K_TRAIT));
+  }
+  visibles.espace = S.state.grille && a > 0.12;
+  if (visibles.espace) {
+    const q = tmp.set(-4, -9, 12).divideScalar(a).add(pO).divideScalar(10).round().multiplyScalar(10);
+    ancres.espace.copy(mondeDe(q));
+    if (ancres.espace.length() > R_NET * 0.8) visibles.espace = false;
+  }
+
+  // bandeau près du Big Bang et au bout du futur
+  let message = "";
+  if (a < 0.06) message = "Moins de 300 millions d'années après le Big Bang : pas encore de galaxies. Partout, un gaz très dense et très chaud qui se dilue et refroidit.";
+  else if (a < 0.15) message = "Les premières galaxies se forment, quelques centaines de millions d'années après le Big Bang.";
+  if (tCos <= T_MIN + 1e-6) message = "On s'arrête ici, ≈ 90 millions d'années après le Big Bang. Avant, l'Univers était encore plus dense et plus chaud. Le Big Bang s'est produit partout à la fois, pas en un point.";
+  if (message !== finAtteinte) { S.notice(message || null); finAtteinte = message; }
+
+  if (S.state.graphique) dessinerGraphique(Ha);
+  if (S.state.spectre) dessinerSpectre(Ha);
+});
+
+// ---------- Encarts ----------
+const TXT = "rgba(196,208,224,0.85)", DIM = "rgba(196,208,224,0.45)", LIGNE = "rgba(255,255,255,0.12)";
+const hex = (h, al = 1) => { const c = new THREE.Color(h); return `rgba(${Math.round(c.r * 255)},${Math.round(c.g * 255)},${Math.round(c.b * 255)},${al})`; };
+function preparer(ap, ratio) {
+  const cv = ap.canvas, dpr = Math.min(devicePixelRatio, 2), W = cv.clientWidth;
+  if (!W) return null;
+  const Hh = Math.round(W * ratio);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(Hh * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(Hh * dpr); cv.style.height = Hh + "px"; }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, Hh);
+  return { c: ctx, W, H: Hh };
+}
+function texte(c, t, x, y, align = "center", couleur = TXT, taille = 10) {
+  c.font = `${taille}px Arial`; c.fillStyle = couleur; c.textAlign = align; c.textBaseline = "middle"; c.fillText(t, x, y);
+}
+const legendes = ["", ""];
+function legendeEncart(i, html) { if (html !== legendes[i]) { S.apercus[i].legende.innerHTML = html; legendes[i] = html; } }
+function pasRond(x) { const p = 10 ** Math.floor(Math.log10(x)), m = x / p; return (m < 1.5 ? 1 : m < 3.5 ? 2 : m < 7.5 ? 5 : 10) * p; }
+function epoque() {
+  const d = tCos - T0;
+  if (Math.abs(d) < 0.05) return "Aujourd'hui";
+  const v = Math.abs(d), mots = v < 2 ? "milliard" : "milliards";
+  return `${d < 0 ? "Il y a" : "Dans"} ${nb(v)} ${mots} d'années`;
+}
+// autres galaxies remarquables vues par l'observateur
+function cibles() {
+  return ["mw", "a", "b"].filter((k) => k !== obs).slice(0, 2).map((k) => {
+    const dMpc = mondeDe(SPEC[k].p).length() * UNITE;
+    return { k, nom: SPEC[k].nom, dMpc };
+  });
+}
+
+function dessinerGraphique(Ha) {
+  const p = preparer(S.apercus[0], 0.72); if (!p) return;
+  const { c, W, H: Hh } = p;
+  const g = 34, dr = 10, h = 10, b = 26;
+  const xMax = 300, yMax = pasRond(Ha * xMax / 4) * 4 * (Ha * xMax > pasRond(Ha * xMax / 4) * 4 ? 1.25 : 1);
+  const X = (d) => g + (d / xMax) * (W - g - dr), Y = (v) => Hh - b - (v / yMax) * (Hh - b - h);
+  // axes et graduations
+  c.strokeStyle = LIGNE; c.lineWidth = 1;
+  for (let d = 0; d <= xMax; d += 100) { c.beginPath(); c.moveTo(X(d), h); c.lineTo(X(d), Hh - b); c.stroke(); texte(c, String(d), X(d), Hh - b + 9, "center", DIM, 9.5); }
+  const py = pasRond(yMax / 4);
+  for (let v = 0; v <= yMax + 1; v += py) {
+    c.beginPath(); c.moveTo(g, Y(v)); c.lineTo(W - dr, Y(v)); c.stroke();
+    texte(c, v >= 1000 ? `${nb(v / 1000)}k` : String(v), g - 4, Y(v), "right", DIM, 9.5);
+  }
+  texte(c, "distance (Mpc)", W - dr, Hh - 6, "right", DIM, 9.5);
+  c.save(); c.translate(9, h + (Hh - b - h) / 2); c.rotate(-Math.PI / 2); texte(c, "vitesse (km/s)", 0, 0, "center", DIM, 9.5); c.restore();
+  // droite v = H × d
+  c.strokeStyle = hex(COULEURS.ambre, 0.85); c.lineWidth = 1.5;
+  const dFin = Math.min(xMax, yMax / Ha);
+  c.beginPath(); c.moveTo(X(0), Y(0)); c.lineTo(X(dFin), Y(Ha * dFin)); c.stroke();
+  // galaxies
+  c.fillStyle = "rgba(223,230,245,0.75)";
+  for (const [d, v] of grapheDonnees) { if (v < 0 || v > yMax) continue; c.beginPath(); c.arc(X(d), Y(v), 1.8, 0, 2 * Math.PI); c.fill(); }
+  for (const t of cibles()) {
+    if (t.dMpc > xMax || formation() < 0.3) continue;
+    const v = Ha * t.dMpc; if (v > yMax) continue;
+    c.fillStyle = hex(COULEURS.orange); c.beginPath(); c.arc(X(t.dMpc), Y(v), 3.6, 0, 2 * Math.PI); c.fill();
+    texte(c, t.k === "mw" ? "Voie lactée" : t.k.toUpperCase(), X(t.dMpc) + 6, Y(v) + 9, "left", hex(COULEURS.orange), 10);
+  }
+  const phase = a < A_ACCEL ? "l'expansion ralentit" : "l'expansion accélère";
+  const fin = tCos >= T_MAX - 1e-6 ? " · fin du schéma : rembobinez" : "";
+  legendeEncart(0, `<p><strong>${epoque()}</strong> · distances ×${nb(a, 2)} · ${phase}${fin}</p>
+    <p>Chaque point est une galaxie vue par l'observateur. Ils s'alignent sur une droite : la vitesse est proportionnelle à la distance. Sa pente est la constante de Hubble, H = ${nb(Math.round(Ha), 0)} km/s par Mpc ${Math.abs(tCos - T0) < 0.05 ? "aujourd'hui" : "à cette époque"}.</p>`);
+}
+
+// couleur d'une longueur d'onde visible (nm)
+function couleurOnde(l) {
+  let r = 0, g = 0, b = 0;
+  if (l < 440) { r = (440 - l) / 60; b = 1; } else if (l < 490) { g = (l - 440) / 50; b = 1; }
+  else if (l < 510) { g = 1; b = (510 - l) / 20; } else if (l < 580) { r = (l - 510) / 70; g = 1; }
+  else if (l < 645) { r = 1; g = (645 - l) / 65; } else r = 1;
+  const k = l < 420 ? 0.3 + 0.7 * (l - 380) / 40 : l > 700 ? 0.3 + 0.7 * (780 - l) / 80 : 1;
+  const q = (x) => Math.round(255 * Math.pow(Math.max(0, Math.min(1, x * k)), 0.8));
+  return `rgb(${q(r)},${q(g)},${q(b)})`;
+}
+const RAIES = [[393.4, ""], [396.8, "Ca"], [486.1, "Hβ"], [517.3, "Mg"], [589.3, "Na"], [656.3, "Hα"]];
+const L0 = 375, L1 = 760;
+function dessinerSpectre(Ha) {
+  const p = preparer(S.apercus[1], 0.5); if (!p) return;
+  const { c, W, H: Hh } = p;
+  const m = 6, axe = 14, rangH = (Hh - axe) / 3, bande = Math.max(8, rangH - 15);
+  const X = (l) => m + (l - L0) / (L1 - L0) * (W - 2 * m);
+  const lignes = [{ nom: "", z: 0 }, ...cibles().map((t) => {
+    const z = formation() < 0.3 ? null : Ha * t.dMpc / C_KMS;
+    return { nom: `${t.nom} · ${nb(Math.round(t.dMpc), 0)} Mpc`, z };
+  })];
+  lignes.forEach((ln, i) => {
+    const y0 = i * rangH + 12;
+    texte(c, ln.nom, m, y0 - 6, "left", TXT, 9.5);
+    if (ln.z !== null && i > 0) texte(c, `z = ${nb(ln.z, 3)} · v ≈ ${kms(ln.z * C_KMS)} km/s`, W - m, y0 - 6, "right", hex(COULEURS.orange), 9.5);
+    if (ln.z === null) { texte(c, "pas encore de galaxie", W / 2, y0 + bande / 2, "center", DIM, 9.5); return; }
+    for (let x = Math.floor(X(L0)); x < X(L1); x++) {
+      const l = L0 + (x - m) / (W - 2 * m) * (L1 - L0);
+      c.fillStyle = couleurOnde(l); c.fillRect(x, y0, 1.2, bande);
+    }
+    c.fillStyle = "rgba(4,6,12,0.92)";
+    for (const [l] of RAIES) { const ls = l * (1 + ln.z); if (ls < L1) c.fillRect(X(ls) - 0.9, y0, 1.8, bande); }
+    if (i > 0) {
+      // repère pointillé : position de Hα au laboratoire
+      c.strokeStyle = "rgba(246,249,253,0.6)"; c.setLineDash([2, 2]); c.lineWidth = 1;
+      c.beginPath(); c.moveTo(X(656.3), y0 - 1); c.lineTo(X(656.3), y0 + bande + 1); c.stroke(); c.setLineDash([]);
+    }
+  });
+  const yA = Hh - axe / 2;
+  for (const l of [400, 500, 600, 700]) texte(c, `${l} nm`, X(l), yA, "center", DIM, 9);
+  // ligne du laboratoire : nom des raies au-dessus, « au repos » à droite
+  texte(c, "Laboratoire", W - m, 6, "right", TXT, 9.5);
+  if (W > 200) for (const [l, n] of RAIES) if (n) texte(c, n, X(l) - (n === "Ca" ? 2 : 0), 6, "center", "rgba(196,208,224,0.7)", 9);
+  legendeEncart(1, `<p>Les raies sombres (calcium, hydrogène, sodium…) glissent vers le rouge, d'autant plus que la galaxie est loin. Le pointillé marque la place de la raie Hα au laboratoire.</p>
+    <p class="spec">Ce n'est pas tout à fait un effet Doppler : la longueur d'onde s'étire avec l'espace pendant le voyage de la lumière. z = Δλ / λ ≈ v / c pour les galaxies proches.</p>`);
+}
+
+// ---------- Départ ----------
+document.getElementById("r-o-mw").setAttribute("aria-pressed", "true");
+S.start();
+</script>
+</body>
+</html>
