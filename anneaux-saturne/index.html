@@ -1,0 +1,474 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Les anneaux de Saturne</title>
+<meta name="description" content="Schéma 3D interactif : Saturne sur son orbite de 29,5 ans, son axe incliné qui garde sa direction, et l'ouverture des anneaux vue de la Terre de 2025 à 2055, avec les passages par la tranche.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, legende, textures, faisceau, halo, vuesRondes } from "../commun/schema.js";
+
+// ---------- Échelle et repère ----------
+// 1 unité = 1/2 UA (75 millions de km) : la Terre tourne à 2 unités du Soleil, Saturne à 19.
+// Distances à l'échelle ; Soleil, Terre et Saturne très grossis (Saturne : rayon équatorial = 1 unité, environ 1 200 fois trop gros).
+// Les proportions entre le globe de Saturne et ses anneaux sont exactes.
+// Repère : plan de l'écliptique = plan XZ, pôle Nord de l'écliptique vers +Y.
+const DEG = Math.PI / 180;
+const UA = 2;
+const RS = 1, KM = RS / 60268;           // rayon équatorial de Saturne (60 268 km)
+const APLAT = 54364 / 60268;             // rayon polaire / rayon équatorial
+const R_IN = 74500 * KM, R_OUT = 136800 * KM; // bord intérieur de l'anneau C, bord extérieur de l'anneau A
+
+// ---------- Orbites réelles (éléments moyens J2000, JPL) ----------
+// a (UA), e, i, L0 (longitude moyenne à J2000), n (degrés par jour), w (longitude du périhélie), O (nœud ascendant)
+const ORB = {
+  terre: { a: 1.00000261, e: 0.01671123, i: 0, L0: 100.46457166, n: 35999.37244981 / 36525, w: 102.93768193, O: 0 },
+  saturne: { a: 9.53667594, e: 0.05386179, i: 2.48599187, L0: 49.95424423, n: 1222.49362201 / 36525, w: 92.59887831, O: 113.66242448 },
+};
+const J2000 = Date.UTC(2000, 0, 1, 12);
+const jour = (a, m, j) => (Date.UTC(a, m - 1, j) - J2000) / 864e5;
+
+/** Position héliocentrique (équation de Kepler), en unités de la scène. */
+function position(p, d, out = new THREE.Vector3()) {
+  const Mo = ((p.L0 + p.n * d - p.w) % 360) * DEG;
+  let E = Mo;
+  for (let k = 0; k < 8; k++) E -= (E - p.e * Math.sin(E) - Mo) / (1 - p.e * Math.cos(E));
+  const xp = p.a * (Math.cos(E) - p.e), yp = p.a * Math.sqrt(1 - p.e * p.e) * Math.sin(E);
+  const o = (p.w - p.O) * DEG, O = p.O * DEG, i = p.i * DEG;
+  const co = Math.cos(o), so = Math.sin(o), cO = Math.cos(O), sO = Math.sin(O), ci = Math.cos(i), si = Math.sin(i);
+  const X = (co * cO - so * sO * ci) * xp + (-so * cO - co * sO * ci) * yp;
+  const Y = (co * sO + so * cO * ci) * xp + (-so * sO + co * cO * ci) * yp;
+  const Z = so * si * xp + co * si * yp;
+  return out.set(X * UA, Z * UA, -Y * UA);
+}
+const posT = (d, out) => position(ORB.terre, d, out);
+const posS = (d, out) => position(ORB.saturne, d, out);
+/** Direction écliptique (λ, β en degrés) → vecteur unitaire de la scène. */
+const versDir = (l, b, out = new THREE.Vector3()) => out.set(Math.cos(b * DEG) * Math.cos(l * DEG), Math.sin(b * DEG), -Math.cos(b * DEG) * Math.sin(l * DEG));
+/** Ascension droite, déclinaison (degrés) → direction de la scène. */
+function equatorial(ad, dec) {
+  const EPS = 23.4393 * DEG, a = ad * DEG, dd = dec * DEG;
+  const b = Math.asin(Math.sin(dd) * Math.cos(EPS) - Math.cos(dd) * Math.sin(EPS) * Math.sin(a));
+  const l = Math.atan2(Math.sin(a) * Math.cos(EPS) + Math.tan(dd) * Math.sin(EPS), Math.cos(a));
+  return versDir(l / DEG, b / DEG);
+}
+// pôle Nord de Saturne (UAI) : AD 40,59°, Déc +83,54° — direction fixe dans l'espace
+const POLE = equatorial(40.589, 83.537);
+// pôle Nord céleste : le haut de l'image dans la vue depuis la Terre et dans l'encart
+const NORD_CELESTE = equatorial(0, 90);
+
+const _e = new THREE.Vector3(), _s = new THREE.Vector3(), _u = new THREE.Vector3();
+/** Ouverture des anneaux (degrés) vue de la Terre (B) et vue du Soleil (B'), positive quand on voit la face nord. */
+function ouverture(d) {
+  posT(d, _e); posS(d, _s);
+  _u.subVectors(_e, _s);
+  const dist = _u.length();
+  const B = Math.asin(_u.dot(POLE) / dist) / DEG;
+  const Bs = Math.asin(-_s.dot(POLE) / _s.length()) / DEG;
+  // élongation : angle Soleil – Terre – Saturne
+  const elong = Math.acos(Math.min(1, _e.clone().negate().normalize().dot(_s.clone().sub(_e).normalize()))) / DEG;
+  return { B, Bs, km: dist / UA * 149.6e6, elong };
+}
+
+// ---------- Période étudiée et moments clés (calculés par le modèle) ----------
+const D_MIN = jour(2025, 1, 1), D_MAX = jour(2055, 12, 31), N_JOURS = Math.round(D_MAX - D_MIN);
+const TRANCHES = [];          // passages de la Terre dans le plan des anneaux
+let MAX_SUD = D_MIN, MAX_NORD = D_MIN;
+{
+  let prec = ouverture(D_MIN - 1).B, bMin = 0, bMax = 0;
+  for (let d = D_MIN; d <= D_MAX; d++) {
+    const B = ouverture(d).B;
+    if (Math.sign(B) !== Math.sign(prec)) TRANCHES.push(d - 0.5);
+    if (B < bMin) { bMin = B; MAX_SUD = d; }
+    if (B > bMax) { bMax = B; MAX_NORD = d; }
+    prec = B;
+  }
+}
+// passages regroupés par période (simple ou triple)
+const SERIES = [];
+for (const d of TRANCHES) {
+  const s = SERIES[SERIES.length - 1];
+  if (s && d - s[s.length - 1] < 400) s.push(d); else SERIES.push([d]);
+}
+
+// ---------- Dates ----------
+const dateDe = (d) => new Date(J2000 + Math.floor(d + 0.5) * 864e5);
+const fmtDate = (d, mois = "long") => dateDe(d).toLocaleDateString("fr-FR", { day: "numeric", month: mois, year: "numeric", timeZone: "UTC" });
+const fmtMois = (d) => dateDe(d).toLocaleDateString("fr-FR", { month: "short", year: "numeric", timeZone: "UTC" });
+const annee = (d) => dateDe(d).getUTCFullYear();
+const fmt = (v, n = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: n, maximumFractionDigits: n });
+const AUJOURDHUI = Math.min(D_MAX, Math.max(D_MIN, Math.floor((Date.now() - J2000) / 864e5)));
+
+// ---------- État ----------
+const sim = { d: AUJOURDHUI, anim: null };
+let pilote = false;
+const ease = (t) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+function allerA(d) { sim.anim = { de: sim.d, vers: d, t: 0 }; }
+
+const titreSerie = (s) => s.length > 1 ? `${annee(s[0])}-${String(annee(s[s.length - 1])).slice(2)}` : String(annee(s[0]));
+const listeSerie = (s) => s.map((d) => fmtMois(d)).join(", ");
+
+const S = createSchema({
+  surtitre: "Support de formation · Ciel",
+  titre: "Les anneaux de Saturne",
+  sousTitre: "Exemple : Saturne de 2025 à 2055 · Newton 200/1000",
+  distanceMax: 100,
+  apercu: { titre: "Vu à l'oculaire" },
+  commandes: [
+    { type: "curseur", id: "date", label: "Date", min: 0, max: N_JOURS, pas: 1, valeur: sim.d - D_MIN,
+      format: (v) => fmtDate(D_MIN + v),
+      onInput: (v) => { if (!pilote) { sim.d = D_MIN + v; sim.anim = null; } } },
+    { type: "curseur", id: "vitesse", label: "Vitesse", min: 1, max: 24, pas: 1, valeur: 4, format: (v) => v + " mois/s" },
+    { type: "raccourcis", id: "moments", label: "Aller à", boutons: [
+      { id: "auj", label: "Aujourd'hui", onClick: () => allerA(AUJOURDHUI) },
+      { id: "t1", label: "Tranche " + titreSerie(SERIES[0]), onClick: () => allerA(SERIES[0][0]) },
+      { id: "sud", label: "Face sud " + annee(MAX_SUD), onClick: () => allerA(MAX_SUD) },
+      { id: "t2", label: "Tranche " + titreSerie(SERIES[1]), onClick: () => allerA(SERIES[1][0]) },
+      { id: "nord", label: "Face nord " + annee(MAX_NORD), onClick: () => allerA(MAX_NORD) },
+    ] },
+    { type: "bascule", id: "axe", label: "Axe de Saturne", actif: true },
+    { type: "bascule", id: "cles", label: "Positions clés", actif: true },
+    { type: "bascule", id: "visee", label: "Ligne de visée", actif: true },
+    { type: "bascule", id: "orbites", label: "Orbites", actif: true },
+  ],
+  vues: [
+    // le centre visé est décalé vers la droite : l'orbite reste dégagée de l'encart « Vu à l'oculaire »
+    { id: "iso", label: "3/4", pos: [66.5, 51, 17.5], cible: [3, -2, -7.2] },
+    { id: "dessus", label: "Dessus", pos: [0.01, 62, 0.01], cible: [0, 0, 0] },
+    { id: "saturne", label: "Saturne", exacte: true, suivre: true,
+      // un peu de côté par rapport au Soleil (pour voir les ombres), du côté de la face éclairée des anneaux
+      pos: () => { const c = sat.position.clone(), v = c.clone().negate().projectOnPlane(POLE).normalize().applyAxisAngle(POLE, 0.7);
+        const cote = Math.max(-1, Math.min(1, ouvertureCourante.Bs / 2));
+        return c.addScaledVector(v, 10.5).addScaledVector(POLE, 4.2 * cote); },
+      cible: () => sat.position.clone() },
+    { id: "terre", label: "Depuis la Terre", fov: 26, exacte: true, suivre: true, haut: NORD_CELESTE.toArray(),
+      pos: () => terre.position.clone().addScaledVector(_v.subVectors(sat.position, terre.position).normalize(), 0.4),
+      cible: () => sat.position.clone() },
+  ],
+  intro: () => `
+    <div class="eyebrow">Ce qu'on voit au télescope</div>
+    <p>D'une année à l'autre, les anneaux de Saturne ne se présentent pas de la même façon : tantôt grands ouverts, tantôt réduits à un trait, au point de disparaître presque.</p>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: `${fmtDate(SERIES[0][0])} : les anneaux sont vus par la tranche. Ils disparaissent presque.` },
+      { couleur: COULEURS.ambre, texte: `Ils s'ouvrent ensuite et montrent leur face sud, jusqu'à 27° d'ouverture en ${annee(MAX_SUD)}.` },
+      { couleur: COULEURS.orange, texte: `Ils se referment : nouveau passage par la tranche, en trois fois (${listeSerie(SERIES[1])}).` },
+      { couleur: COULEURS.corail, texte: `Puis c'est la face nord qui se montre, grande ouverte en ${annee(MAX_NORD)}, avant le passage de ${titreSerie(SERIES[2])}.` },
+    ])}
+    <div class="eyebrow">L'explication</div>
+    <p>L'axe de Saturne est incliné de 26,7° et garde toujours la même direction dans l'espace, comme celui de la Terre (c'est ce qui fait nos saisons). Les anneaux sont dans le plan de son équateur. En 29,5 ans, Saturne fait le tour du Soleil : vue d'ici, elle nous montre tour à tour le dessus, la tranche, puis le dessous de ses anneaux. Activez « Positions clés » et passez en vue « Dessus » pour le voir.</p>
+    <p class="spec">Saturne ne bascule pas : c'est notre point de vue qui fait le tour de ses anneaux en 29,5 ans, avec un passage par la tranche tous les 13 à 16 ans.</p>`,
+});
+const _v = new THREE.Vector3();
+
+// ---------- Éclairage : le Soleil au centre ----------
+S.scene.environment = null;
+S.lumieres.principale.intensity = 0;
+S.lumieres.contre.intensity = 0;
+S.lumieres.ambiance.intensity = 0.22;
+{ const l = new THREE.PointLight(0xfff4e0, 3.2, 0, 0); S.scene.add(l); }
+
+// ---------- Soleil ----------
+const R_SOLEIL = 0.45;
+const soleil = S.part("soleil", "Soleil", {
+  ancre: [0, R_SOLEIL + 0.3, 0],
+  texte: "Il éclaire Saturne et ses anneaux. Les anneaux ne brillent pas par eux-mêmes : ce sont des milliards de blocs de glace qui renvoient sa lumière. Quand le Soleil éclaire une face des anneaux et que la Terre voit l'autre, ils paraissent sombres.",
+  chiffres: "Diamètre : 1,39 million de km · ici grossi environ 50 fois",
+});
+S.add(soleil, mesh(new THREE.SphereGeometry(R_SOLEIL, 48, 24), M.lumineux(0xffd98a)));
+S.scene.add(halo(COULEURS.ambre, R_SOLEIL * 4.5));
+
+// ---------- Terre ----------
+const terre = new THREE.Group(); S.scene.add(terre);
+const pTerre = S.part("terre", "Terre", {
+  parent: terre, etiquette: false,
+  texte: "Notre point d'observation, tout près du Soleil à l'échelle de l'orbite de Saturne. Vue d'ici, Saturne se présente presque comme vue du Soleil. Mais en faisant son tour annuel, la Terre passe un peu au-dessus puis un peu au-dessous du plan des anneaux : c'est pourquoi un passage par la tranche se fait parfois en trois fois.",
+  chiffres: "Distance au Soleil : 1 UA (150 millions de km) · Saturne est 9,5 fois plus loin · l'angle sous lequel on voit les anneaux varie de ± 6° au cours d'une année",
+});
+S.add(pTerre, mesh(new THREE.SphereGeometry(0.13, 32, 16), M.astre(textures.terre())));
+S.label("Terre", () => terre.position.clone().add(new THREE.Vector3(0, 0.35, 0)), { partId: "terre" });
+
+// ---------- Saturne : groupe orienté (axe Y local = axe de rotation, fixe dans l'espace) ----------
+const sat = new THREE.Group(); S.scene.add(sat);
+sat.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), POLE);
+const texAnneaux = textures.anneauxSaturne();
+
+// ombres : celle du globe sur les anneaux et celle des anneaux sur le globe, calculées à chaque pixel
+// (rayons parallèles venant du Soleil, au centre de la scène)
+const versBoule = new THREE.Matrix3(); // repère monde → globe ramené à une sphère unité
+{
+  const rot = new THREE.Matrix3().setFromMatrix4(new THREE.Matrix4().makeRotationFromQuaternion(sat.quaternion)).transpose();
+  versBoule.set(1 / RS, 0, 0, 0, 1 / (RS * APLAT), 0, 0, 0, 1 / RS).multiply(rot);
+}
+const U = {
+  centreS: { value: new THREE.Vector3() }, poleS: { value: POLE.clone() }, versBoule: { value: versBoule },
+  rIn: { value: R_IN }, rOut: { value: R_OUT }, profil: { value: texAnneaux },
+};
+function ombrer(mat, cle) {
+  mat.customProgramCacheKey = () => "saturne-" + cle;
+  mat.onBeforeCompile = (sh) => {
+    Object.assign(sh.uniforms, U);
+    sh.vertexShader = sh.vertexShader
+      .replace("#include <common>", "#include <common>\nvarying vec3 vMondeS;")
+      .replace("#include <worldpos_vertex>", "#include <worldpos_vertex>\nvMondeS = (modelMatrix * vec4(transformed, 1.0)).xyz;");
+    const corps = cle === "anneau" ? `
+        vec3 d = versBoule * (vMondeS - centreS), l = normalize(versBoule * L);
+        float s = dot(d, l);
+        if (s <= 0.0) return 1.0;
+        return mix(0.05, 1.0, smoothstep(0.98, 1.02, length(d - s * l)));` : `
+        float dn = dot(L, poleS);
+        if (abs(dn) < 1e-5) return 1.0;
+        float t = dot(vMondeS - centreS, poleS) / dn;
+        if (t <= 0.0) return 1.0;
+        float u = (length(vMondeS - t * L - centreS) - rIn) / (rOut - rIn);
+        if (u < 0.0 || u > 1.0) return 1.0;
+        return 1.0 - 0.9 * texture(profil, vec2(u, 0.5)).a;`;
+    sh.fragmentShader = sh.fragmentShader
+      .replace("#include <common>", `#include <common>
+      varying vec3 vMondeS;
+      uniform vec3 centreS, poleS; uniform mat3 versBoule; uniform float rIn, rOut; uniform sampler2D profil;
+      float ombreSaturne() {
+        vec3 L = normalize(centreS);${corps}
+      }`)
+      .replace("#include <lights_fragment_end>", "#include <lights_fragment_end>\n{ float fo = ombreSaturne(); reflectedLight.directDiffuse *= fo; reflectedLight.directSpecular *= fo; }");
+  };
+  return mat;
+}
+
+const pSaturne = S.part("saturne", "Saturne", {
+  parent: sat, etiquette: false,
+  texte: "Une planète géante faite surtout d'hydrogène et d'hélium, sans surface solide. Elle tourne si vite sur elle-même qu'elle est nettement aplatie aux pôles. Ses anneaux sont dans le plan de son équateur, incliné de 26,7° sur son orbite.",
+  chiffres: "Diamètre équatorial : 120 500 km (9,5 Terres) · aplatie de 10 % · un tour sur elle-même en 10 h 34 min · ici grossie environ 1 200 fois",
+  extra: () => { const o = ouverture(sim.d); return `<p class="spec">Le ${fmtDate(sim.d)} : à ${fmt(o.km / 1e9, 2)} milliard de km de la Terre (la lumière met ${fmt(o.km / 299792.458 / 60)} min pour nous parvenir).</p>`; },
+});
+{
+  const g = new THREE.SphereGeometry(RS, 96, 48); g.scale(1, APLAT, 1);
+  S.add(pSaturne, mesh(g, ombrer(M.astre(textures.saturne()), "globe")));
+}
+S.label("Saturne", () => sat.position.clone().add(new THREE.Vector3(0, 2.5, 0)), { partId: "saturne" });
+
+/** Morceau d'anneau entre r0 et r1 (unités), dans le plan équatorial (XZ local), texturé selon le profil radial. */
+function geoAnneau(r0, r1) {
+  const g = new THREE.RingGeometry(r0, r1, 256, 2);
+  const p = g.attributes.position, uv = g.attributes.uv;
+  for (let i = 0; i < p.count; i++) uv.setXY(i, (Math.hypot(p.getX(i), p.getY(i)) - R_IN) / (R_OUT - R_IN), 0.5);
+  return g.rotateX(-Math.PI / 2);
+}
+function matAnneau() {
+  const m = M.astre(texAnneaux);
+  m.transparent = true; m.side = THREE.DoubleSide; m.depthWrite = false;
+  return ombrer(m, "anneau");
+}
+// anneaux : [id, nom, rayon début, fin (km), angle de l'étiquette, texte, chiffres]
+const ANNEAUX = [
+  ["anneauC", "Anneau C", 74500, 92000, 200,
+    "L'anneau le plus intérieur des trois visibles, très ténu : on l'appelle aussi « anneau de crêpe ». On le devine, gris et transparent, là où il passe devant le globe, seulement dans un bon instrument et par un ciel très stable.",
+    "De 74 500 à 92 000 km du centre de Saturne · 17 500 km de large · très peu dense"],
+  ["anneauB", "Anneau B", 92000, 117600, 140,
+    "Le plus large et le plus brillant : c'est lui qu'on remarque en premier au télescope. Comme les autres, il est formé de blocs de glace d'eau, de la taille d'un grain de sable à celle d'une maison, qui tournent chacun autour de Saturne.",
+    "De 92 000 à 117 600 km du centre · 25 600 km de large · épaisseur : quelques dizaines de mètres seulement"],
+  ["cassini", "Division de Cassini", 117600, 122200, 30,
+    "Une bande sombre qui sépare l'anneau B de l'anneau A. Elle n'est pas vide, mais contient beaucoup moins de blocs de glace : la petite lune Mimas, par ses passages réguliers, en chasse les particules. Découverte par Jean-Dominique Cassini en 1675.",
+    "4 600 km de large · vue de la Terre : 0,7″ seulement · visible dès 80 à 100 mm de diamètre, quand les anneaux sont bien ouverts et le ciel stable"],
+  ["anneauA", "Anneau A", 122200, 136800, -40,
+    "L'anneau extérieur, un peu moins brillant que l'anneau B. Près de son bord, la division de Encke, large de 325 km, demande un grand instrument et un ciel parfait.",
+    "De 122 200 à 136 800 km du centre · 14 600 km de large · diamètre total des anneaux : 273 600 km, plus de 2 fois Saturne"],
+];
+const pAnneaux = {};
+for (const [id, nom, k0, k1, ang, texte, chiffres] of ANNEAUX) {
+  const rm = (k0 + k1) / 2 * KM, a = ang * DEG;
+  const p = S.part(id, nom, { parent: sat, etiquette: false, ancre: [Math.cos(a) * rm, 0, -Math.sin(a) * rm], texte, chiffres });
+  S.add(p, mesh(geoAnneau(k0 * KM, k1 * KM), matAnneau()));
+  S.label(nom, () => sat.localToWorld(p.ancre.clone()), { partId: id, visible: () => procheDeSaturne() });
+  pAnneaux[id] = p;
+}
+/** La caméra montre Saturne en grand (vue rapprochée ou petit champ) : on affiche le détail des anneaux. */
+const procheDeSaturne = () => S.camera.position.distanceTo(sat.position) * Math.tan(S.camera.fov * DEG / 2) < 6;
+
+// ---------- Ombres ----------
+S.part("ombres", "Ombres", {
+  etiquette: false,
+  texte: "Le globe de Saturne projette son ombre sur les anneaux, derrière lui, et les anneaux projettent la leur sur le globe, en une bande sombre. Ces ombres se voient le mieux quelques mois avant ou après l'opposition, quand on regarde Saturne un peu de côté par rapport au Soleil.",
+  chiffres: "Vue de la Terre, Saturne n'est jamais éclairée de plus de 6° de côté : les ombres restent fines, mais bien visibles dans un instrument de 150 mm",
+});
+const _om = new THREE.Vector3();
+S.label("Ombre du globe", () => _om, { partId: "ombres", visible: () => procheDeSaturne() && Math.abs(ouvertureCourante.Bs) > 2 });
+
+// ---------- Axe de rotation ----------
+const axeGrp = new THREE.Group(); sat.add(axeGrp);
+const pAxe = S.part("axe", "Axe de rotation", {
+  parent: axeGrp, ancre: [0, 1.95, 0], etiquette: false,
+  texte: "Saturne tourne sur elle-même autour de cet axe, incliné de 26,7° sur le plan de son orbite. Comme celui de la Terre, il garde toujours la même direction dans l'espace pendant que Saturne fait le tour du Soleil. Saturne a donc des saisons, de plus de 7 ans chacune.",
+  chiffres: "Inclinaison : 26,7° (Terre : 23,4°) · le pôle Nord de Saturne pointe à moins de 6° de l'étoile Polaire",
+});
+S.add(pAxe, mesh(new THREE.CylinderGeometry(0.022, 0.022, 3.6, 12), M.lumineux(COULEURS.etoile)));
+S.add(pAxe, mesh(new THREE.ConeGeometry(0.07, 0.2, 16), M.lumineux(COULEURS.etoile), 0, 1.9, 0));
+S.label("Axe de rotation", () => sat.localToWorld(pAxe.ancre.clone()), { partId: "axe", visible: () => S.state.axe && procheDeSaturne() });
+S.label("N", () => sat.localToWorld(new THREE.Vector3(0, 2.15, 0)), { lumiere: true, visible: () => S.state.axe && procheDeSaturne() });
+
+// ---------- Orbites ----------
+const orbiteMat = (op) => new THREE.LineDashedMaterial({ color: 0x8b9ab0, dashSize: 0.35, gapSize: 0.25, transparent: true, opacity: op, depthWrite: false });
+function trace(f, periode, n = 360) {
+  const pts = []; for (let i = 0; i <= n; i++) pts.push(f(i / n * periode, new THREE.Vector3()));
+  return new THREE.BufferGeometry().setFromPoints(pts);
+}
+const orbiteTerre = new THREE.Line(trace(posT, 365.256), orbiteMat(0.5)); orbiteTerre.computeLineDistances();
+const orbiteSat = new THREE.Line(trace(posS, 10759.2), orbiteMat(0.55)); orbiteSat.computeLineDistances();
+S.scene.add(orbiteTerre, orbiteSat);
+S.part("orbite", "Orbite de Saturne", {
+  etiquette: false,
+  texte: "Saturne fait le tour du Soleil en 29,5 ans, sur une orbite un peu allongée. Elle va moins vite quand elle est loin du Soleil : c'est pourquoi les deux passages par la tranche ne sont pas également espacés (environ 13,7 ans puis 15,7 ans).",
+  chiffres: "Distance au Soleil : de 9,0 à 10,1 UA (1,35 à 1,51 milliard de km) · un tour en 29,46 ans · vitesse moyenne 9,7 km/s",
+});
+const D_LABEL_ORB = jour(2050, 1, 1);
+S.label("Orbite de Saturne", () => posS(D_LABEL_ORB, new THREE.Vector3()).add(new THREE.Vector3(0, 1.2, 0)), { partId: "orbite", visible: () => S.state.orbites && !procheDeSaturne() });
+
+// ---------- Positions clés : Saturne et son axe, toujours parallèle à lui-même ----------
+const pCles = S.part("cles", "Positions clés", {
+  etiquette: false,
+  texte: "Saturne à quatre moments de son orbite. Son axe et ses anneaux restent parallèles à eux-mêmes. Quand le plan des anneaux passe par le Soleil (et donc presque par la Terre), on les voit par la tranche ; un quart de tour plus loin, on les voit grands ouverts, par le sud puis par le nord.",
+  chiffres: "Même principe que les saisons sur Terre : aux équinoxes de Saturne, le Soleil éclaire les anneaux par la tranche",
+});
+const cles = pCles.group;
+const RING_B_IN = 92000 * KM;
+const CLES = [
+  [SERIES[0][0], `${annee(SERIES[0][0])} et ${annee(SERIES[2][0])} : par la tranche`],
+  [MAX_SUD, `${annee(MAX_SUD)} : face sud`],
+  [SERIES[1][1] ?? SERIES[1][0], `${titreSerie(SERIES[1])} : par la tranche`],
+  [MAX_NORD, `${annee(MAX_NORD)} : face nord`],
+];
+for (const [d, texte] of CLES) {
+  const g = new THREE.Group();
+  posS(d, g.position); g.quaternion.copy(sat.quaternion);
+  const cercle = (r) => { const pts = []; for (let i = 0; i <= 96; i++) { const a = i / 96 * 2 * Math.PI; pts.push(new THREE.Vector3(Math.cos(a) * r, 0, Math.sin(a) * r)); } return pts; };
+  const lm = new THREE.LineBasicMaterial({ color: 0xb8c4d6, transparent: true, opacity: 0.45, depthWrite: false });
+  g.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(cercle(R_OUT)), lm));
+  g.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(cercle(RING_B_IN)), lm));
+  g.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, -1.8, 0), new THREE.Vector3(0, 1.8, 0)]),
+    new THREE.LineBasicMaterial({ color: COULEURS.etoile, transparent: true, opacity: 0.6, depthWrite: false })));
+  g.add(mesh(new THREE.SphereGeometry(RS, 32, 16).scale(1, APLAT, 1), M.lumineux(0x8b9ab0, 0.18)));
+  S.add(pCles, g); // le globe fantôme rend la position cliquable
+  const pos = g.position.clone();
+  S.label(texte, () => pos.clone().add(new THREE.Vector3(0, -2.4, 0)), { partId: "cles", visible: () => S.state.cles && !procheDeSaturne() });
+}
+
+// ---------- Ligne de visée Saturne → Terre ----------
+S.part("visee", "Ligne de visée", {
+  etiquette: false,
+  texte: "La direction dans laquelle on voit Saturne depuis la Terre. L'angle entre cette ligne et le plan des anneaux est l'« ouverture » des anneaux : 0° quand on les voit par la tranche, jusqu'à 27° quand ils sont grands ouverts.",
+  chiffres: "Distance Terre – Saturne : de 1,2 à 1,7 milliard de km · la lumière met de 67 à 93 minutes pour nous parvenir",
+});
+const rayon = faisceau(0.5, 0.32, 8);
+S.scene.add(rayon.group);
+const _lv = new THREE.Vector3();
+S.label("Ligne de visée", () => _lv, { partId: "visee", visible: () => S.state.visee && !procheDeSaturne() });
+
+// ---------- Encart : Saturne vue à l'oculaire (rendu 3D depuis la direction de la Terre) ----------
+const ap = S.apercu;
+const rendu2 = new THREE.WebGLRenderer({ antialias: true, alpha: true, preserveDrawingBuffer: true });
+rendu2.setClearColor(0x000000, 0);
+rendu2.toneMapping = THREE.ACESFilmicToneMapping;
+rendu2.setPixelRatio(1);
+rendu2.setSize(400, 400, false);
+const camOc = new THREE.PerspectiveCamera(20, 1, 0.5, 400);
+const D_OC = 8, MOITIE_CHAMP = R_OUT * 1.32;
+camOc.fov = 2 * Math.atan(MOITIE_CHAMP / D_OC) / DEG;
+camOc.updateProjectionMatrix();
+const caches = [axeGrp, cles, rayon.group, orbiteTerre, orbiteSat, terre];
+let legendePrec = "";
+const GROS = 167, LUNE = 1865; // ×167 : Newton 200/1000 avec un oculaire de 6 mm ; pleine Lune : 31′ de diamètre moyen
+
+function dessinerOculaire() {
+  if (!ap.canvas.clientWidth) return;
+  // la caméra se place sur la ligne Terre – Saturne, nord céleste en haut (est à gauche, comme à l'œil nu)
+  _v.subVectors(sat.position, terre.position).normalize();
+  camOc.position.copy(sat.position).addScaledVector(_v, -D_OC);
+  camOc.up.copy(NORD_CELESTE);
+  camOc.lookAt(sat.position);
+  const vis = caches.map((o) => o.visible);
+  caches.forEach((o) => { o.visible = false; });
+  rendu2.render(S.scene, camOc);
+  caches.forEach((o, i) => { o.visible = vis[i]; });
+  vuesRondes(ap.canvas, [{ image: rendu2.domElement, titre: "Nord en haut · est à gauche" }]);
+
+  const o = ouvertureCourante, aB = Math.abs(o.B);
+  const face = o.B > 0 ? "face nord" : "face sud";
+  const sombre = Math.sign(o.B) !== Math.sign(o.Bs) && aB > 0.05;
+  const arcsec = 273600 / o.km * 206265;
+  let titre, quoi;
+  if (aB < 0.6) {
+    titre = "Anneaux par la tranche";
+    quoi = "Épais de quelques dizaines de mètres pour 273 600 km de diamètre, ils se réduisent à un trait invisible dans un instrument d'amateur. Seule leur ombre, une fine ligne sombre sur le globe, trahit leur présence.";
+  } else if (sombre) {
+    titre = "On voit la face sombre";
+    quoi = "Le Soleil éclaire une face des anneaux et la Terre voit l'autre : ils paraissent sombres, presque invisibles, comme une lame posée devant le globe.";
+  } else if (aB < 8) {
+    titre = `Anneaux peu ouverts, ${face}`;
+    quoi = "Les anneaux forment une ellipse très plate. La division de Cassini est difficile à voir.";
+  } else {
+    titre = `Anneaux ouverts, ${face}`;
+    quoi = `Au Newton 200/1000 avec un oculaire de 6 mm (×167), les anneaux paraissent aussi larges que ${fmt(arcsec * GROS / LUNE)} pleines Lunes à l'œil nu${aB > 15 ? ", et la division de Cassini se voit bien" : ""}.`;
+  }
+  const serie = SERIES.find((s) => s.length > 1 && sim.d >= s[0] - 60 && sim.d <= s[s.length - 1] + 60);
+  if (serie) quoi += ` Triple passage : en faisant le tour du Soleil, la Terre traverse trois fois le plan des anneaux (${listeSerie(serie)}).`;
+  if (o.elong < 18) quoi = "Saturne est presque derrière le Soleil : noyée dans sa lumière, elle est inobservable. " + quoi;
+  const html = `<h2>${titre}</h2><p class="spec">${fmtDate(sim.d)} · ouverture ${o.B >= 0 ? "+" : "−"}${fmt(aB, 1)}° · anneaux larges de ${fmt(arcsec)}″ (image grossie)</p><p>${quoi}</p>`;
+  if (html !== legendePrec) { ap.legende.innerHTML = html; legendePrec = html; }
+}
+
+// ---------- Animation ----------
+let ouvertureCourante = ouverture(sim.d);
+let affiche = null, tPrec = 0;
+function recalerDate() {
+  const v = Math.round(sim.d - D_MIN);
+  if (v === affiche) return;
+  affiche = v; pilote = true; S.regler("date", v); pilote = false;
+}
+S.onFrame(({ dt, time }) => {
+  const dtt = time - tPrec; tPrec = time;
+  if (sim.anim) {
+    sim.anim.t = S.reduced ? 1 : Math.min(1, sim.anim.t + dt / 1.6);
+    sim.d = sim.anim.de + (sim.anim.vers - sim.anim.de) * ease(sim.anim.t);
+    if (sim.anim.t >= 1) sim.anim = null;
+  } else if (dtt > 0) {
+    sim.d += dtt * S.state.vitesse * 30.44;
+    if (sim.d > D_MAX) sim.d = D_MIN;
+  }
+  sim.d = Math.min(D_MAX, Math.max(D_MIN, sim.d));
+  recalerDate();
+
+  posT(sim.d, terre.position); posS(sim.d, sat.position);
+  terre.rotation.y += dt * 0.4;
+  U.centreS.value.copy(sat.position);
+  ouvertureCourante = ouverture(sim.d);
+
+  // ombre du globe sur les anneaux : derrière Saturne, dans le plan des anneaux
+  _om.copy(sat.position).normalize().projectOnPlane(POLE).normalize().multiplyScalar(1.45).add(sat.position);
+
+  rayon.poser([{ pts: [sat.position.clone(), terre.position.clone()], cols: [COULEURS.ambre] }]);
+  rayon.animer(time * 2, 3);
+  // depuis la Terre, la ligne de visée part de l'œil : on la masque ; de près, les positions clés gêneraient la vue
+  rayon.group.visible = S.state.visee && S.camera.position.distanceTo(terre.position) > 1.5;
+  _lv.lerpVectors(sat.position, terre.position, 0.5).add(new THREE.Vector3(0, 0.6, 0));
+
+  axeGrp.visible = S.state.axe;
+  cles.visible = S.state.cles && !procheDeSaturne();
+  orbiteTerre.visible = orbiteSat.visible = S.state.orbites;
+
+  dessinerOculaire();
+});
+
+S.start();
+</script>
+</body>
+</html>

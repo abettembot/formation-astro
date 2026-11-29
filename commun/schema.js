@@ -226,7 +226,50 @@ function cvMercure() {
     }
   });
 }
+let _cvSaturne, _cvAnneaux;
+function cvSaturne() {
+  return _cvSaturne ??= canvasDessin(512, 256, (ctx, w, h) => {
+    // bandes nuageuses parallèles à l'équateur : pôles gris bleuté, zone équatoriale claire, ceintures plus sombres
+    const g = ctx.createLinearGradient(0, 0, 0, h);
+    const BANDES = [[0, "#7c8a92"], [0.1, "#8f9592"], [0.17, "#b3a684"], [0.26, "#c9b791"], [0.33, "#b39a70"], [0.38, "#d4c29a"],
+      [0.43, "#bea47a"], [0.47, "#e3d4ac"], [0.53, "#e6d8b1"], [0.57, "#bfa57b"], [0.62, "#d2bf97"], [0.67, "#b59c72"],
+      [0.74, "#c8b690"], [0.83, "#b0a383"], [0.9, "#8e9592"], [1, "#7c8a92"]];
+    for (const [t, c] of BANDES) g.addColorStop(t, c);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+    const r = alea(29);
+    for (let i = 0; i < 160; i++) { // fines stries le long des parallèles
+      const y = r() * h;
+      ctx.fillStyle = r() < 0.5 ? "rgba(255,248,225,0.07)" : "rgba(90,70,40,0.06)";
+      ctx.fillRect(0, y, w, 1 + r() * 2.5);
+    }
+  });
+}
+// rayons (km) des anneaux de Saturne : [début, fin, couleur, opacité]
+const ANNEAUX = [[74500, 92000, [138, 127, 112], 0.16], [92000, 99000, [201, 184, 147], 0.6], [99000, 110000, [226, 211, 174], 0.95],
+  [110000, 117600, [216, 200, 162], 0.88], [117600, 122200, [111, 106, 98], 0.06], [122200, 133420, [196, 180, 149], 0.7],
+  [133420, 133750, [111, 106, 98], 0.04], [133750, 136800, [190, 175, 146], 0.62]];
+function cvAnneaux() {
+  return _cvAnneaux ??= canvasDessin(1024, 4, (ctx, w, h) => {
+    const img = ctx.createImageData(w, h), r = alea(37);
+    for (let x = 0; x < w; x++) {
+      const km = 74500 + (x + 0.5) / w * (136800 - 74500);
+      const [, , c, a] = ANNEAUX.find(([r0, r1]) => km >= r0 && km < r1) || ANNEAUX[ANNEAUX.length - 1];
+      const k = 0.88 + 0.12 * r(), op = Math.min(1, a * (0.9 + 0.2 * r()));
+      for (let y = 0; y < h; y++) {
+        const q = (y * w + x) * 4;
+        img.data[q] = c[0] * k; img.data[q + 1] = c[1] * k; img.data[q + 2] = c[2] * k; img.data[q + 3] = 255 * op;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  });
+}
 export const textures = {
+  /** Saturne : bandes nuageuses beige et gris bleuté parallèles à l'équateur. Texture pour une sphère. */
+  saturne: () => versTexture(cvSaturne()),
+  /** Anneaux de Saturne, profil radial : u = 0 au bord intérieur de l'anneau C (74 500 km du centre),
+   *  u = 1 au bord extérieur de l'anneau A (136 800 km). Anneaux C, B, division de Cassini, A, division de Encke.
+   *  Le canal alpha donne l'opacité de l'anneau (à utiliser avec transparent: true). */
+  anneauxSaturne: () => versTexture(cvAnneaux()),
   /** Vénus : couche de nuages jaune pâle, presque uniforme. Texture pour une sphère. */
   venus: () => versTexture(cvVenus()),
   /** Mercure : sol gris criblé de cratères. Texture pour une sphère. */
