@@ -1,0 +1,623 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>La soirée raclette</title>
+<meta name="description" content="Schéma 3D humoristique : pendant le repas raclette du club, la lunette photographie M42 toute seule dans le jardin. Poêlons, poses, air chaud et turbulence.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeX, mesh, halo, faisceau, legende, alea, css } from "../commun/schema.js";
+
+// ---------- Échelle : 1 unité = 25 cm ----------
+// Nord = +X (le jardin), haut = +Y, est = +Z. La salle est au sud de la lunette :
+// pour viser M42 au sud, la lunette regarde donc au-dessus de la salle.
+const DEG = Math.PI / 180;
+const PHI = 47 * DEG;            // latitude du club
+const DEC = -5.4 * DEG;          // déclinaison de M42
+const MERIDIEN = 22 * 60 + 50;   // passage de M42 au méridien le 15 janvier (heure légale)
+const T0 = 19 * 60 + 30, T1 = 25 * 60;   // 19 h 30 → 1 h
+const YT = 3;                    // dessus de la table (75 cm)
+const XA = -6, ZA = 0;           // centre de l'appareil à raclette
+const ZG = 0.6;                  // ouverture de la porte-fenêtre (7,5 cm), où passe le câble
+const YG = 8.8;                  // haut de l'ouverture (2,20 m)
+const HAUT_PANACHE = 14;         // le panache se dilue en ≈ 3,5 m
+const Y_TETE = 5.2;              // tête de la monture (1,30 m)
+
+// ---------- La soirée ----------
+const CONVIVES = 8, TRANCHE = 25, MEULE = 2700;   // g
+const DEBUT_REPAS = 20 * 60 + 30, CYCLE = 22, CUISSON = 5;  // min
+const DEBUT_POSES = 20 * 60, POSE = 3.25;  // 180 s + téléchargement et dithering
+const sim = { t: 21 * 60 + 5, d: 2.5 };
+const XT = () => sim.d * 4;
+
+const heure = (t) => { const m = Math.round(t); return `${Math.floor(m / 60) % 24} h ${String(m % 60).padStart(2, "0")}`; };
+const fr = (x, n = 1) => x.toFixed(n).replace(".", ",");
+
+/** Poses terminées à l'heure t (heure de fin de chaque pose). Pause de 10 min pour le retournement au méridien. */
+function poses(t) {
+  const L = [];
+  for (let u = DEBUT_POSES + POSE; u <= Math.min(t, MERIDIEN); u += POSE) L.push(u);
+  for (let u = MERIDIEN + 10 + POSE; u <= t; u += POSE) L.push(u);
+  return L;
+}
+/** État du poêlon i : cycle en cours, phase (min) et nombre de tranches entamées / servies. */
+function poelon(i, t) {
+  const t0 = DEBUT_REPAS + i * CYCLE / CONVIVES;
+  if (t < t0) return { k: -1, ph: 0, entamees: 0, servies: 0 };
+  const k = Math.floor((t - t0) / CYCLE), ph = t - t0 - k * CYCLE;
+  return { k, ph, entamees: Math.min(CONVIVES, k + 1), servies: Math.min(CONVIVES, k + (ph >= CUISSON ? 1 : 0)) };
+}
+function bilan(t) {
+  let entamees = 0, servies = 0;
+  for (let i = 0; i < CONVIVES; i++) { const p = poelon(i, t); entamees += p.entamees; servies += p.servies; }
+  return { entamees, servies, reste: MEULE - entamees * TRANCHE };
+}
+const raclette = (t) => t >= 20 * 60 + 15 && t < 23 * 60 + 45;  // appareil allumé
+
+// ---------- Pointage de la monture ----------
+const P = new THREE.Vector3(Math.cos(PHI), Math.sin(PHI), 0);  // axe polaire, vers le pôle nord céleste
+function geometrie(t, xt) {
+  const H = (t - MERIDIEN) / 60 * 15.04 * DEG;  // angle horaire de M42
+  const d = new THREE.Vector3(
+    Math.cos(PHI) * Math.sin(DEC) - Math.sin(PHI) * Math.cos(DEC) * Math.cos(H),   // nord
+    Math.sin(PHI) * Math.sin(DEC) + Math.cos(PHI) * Math.cos(DEC) * Math.cos(H),   // haut
+    -Math.cos(DEC) * Math.sin(H)).normalize();                                     // est
+  const A = new THREE.Vector3().crossVectors(P, d).normalize();   // axe de déclinaison
+  const tete = new THREE.Vector3(xt, Y_TETE, 0);
+  const pivot = tete.clone().addScaledVector(P, 0.55);
+  const centre = pivot.clone().addScaledVector(A, 0.62);
+  const O = centre.clone().addScaledVector(d, 1.5);               // objectif
+  return { d, A, tete, pivot, centre, O };
+}
+
+// ---------- Panache d'air chaud : monte le long de la façade et s'élargit ----------
+const panacheX = (y) => 0.15 + 0.35 * (y - YG);
+const panacheR = (y) => 0.6 + 0.3 * (y - YG);
+/** Turbulence traversée par la ligne de visée (0 = rien, 1 = beaucoup) à l'heure t. */
+function turbulence(t, xt) {
+  const { d, O } = geometrie(t, xt), p = new THREE.Vector3();
+  let s = 0;
+  for (let u = 0; u < 70; u += 0.2) {
+    p.copy(O).addScaledVector(d, u);
+    if (p.y < YG || p.y > YG + HAUT_PANACHE) continue;
+    const r = panacheR(p.y);
+    if (Math.hypot(p.x - panacheX(p.y), p.z - ZG) < r) s += 0.2 * (0.6 / r) ** 2; // chaleur diluée dans une section qui grandit
+  }
+  return Math.min(1, s / 0.8) * (raclette(t) ? 1 : 0.6);
+}
+const fwhm = (t, xt) => 2.2 + 4 * turbulence(t, xt);
+
+// ---------- Schéma ----------
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+let pilote = false;
+const S = createSchema({
+  surtitre: "Support de formation · Gastronomie céleste",
+  titre: "La soirée raclette",
+  sousTitre: "Exemple : 15 janvier · 8 convives · M42 en poses de 3 min",
+  distanceMin: 2, distanceMax: 80,
+  commandes: [
+    { type: "curseur", id: "heure", label: "Heure", min: T0, max: T1, pas: 1, valeur: sim.t, format: heure,
+      onInput: (v) => { if (!pilote) sim.t = v; maj(); } },
+    { type: "raccourcis", id: "moments", label: "Aller à", boutons: [
+      { id: "apero", label: "L'apéritif", onClick: () => aller(20 * 60) },
+      { id: "meridien", label: "M42 au sud", onClick: () => aller(MERIDIEN - 5) },
+      { id: "digestif", label: "Le digestif", onClick: () => aller(23 * 60 + 45) },
+    ] },
+    { type: "curseur", id: "distance", label: "Lunette à", min: 1.5, max: 8, pas: 0.5, valeur: sim.d,
+      format: (v) => `${fr(v)} m de la salle`, onInput: (v) => { sim.d = v; maj(); } },
+    { type: "bascule", id: "lumiere", label: "Lumière de M42", actif: true },
+    { type: "bascule", id: "air", label: "Air chaud", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => (innerWidth < 760 ? [36, 10, 10] : [20, 9.5, 27]), cible: () => (innerWidth < 760 ? [-3, 4.5, 0] : [9, 5, 0]) },
+    { id: "table", label: "La table", pos: [XA + 4.6, YT + 5.4, 6.6], cible: [XA + 0.6, YT + 0.2, 0] },
+    { id: "lunette", label: "La lunette", pos: () => [XT() + 5.5, 7.5, 6.5], cible: () => [XT() - 0.5, 5.2, 0] },
+    { id: "axe", label: "Derrière la lunette", fov: 55, exacte: true, suivre: true,
+      pos: () => { const g = geometrie(sim.t, XT()); return g.centre.clone().addScaledVector(g.d, -6).add(new THREE.Vector3(0, 1.6, 0)); },
+      cible: () => { const g = geometrie(sim.t, XT()); return g.O.clone().addScaledVector(g.d, 14); } },
+  ],
+  apercu: { titre: "Pendant ce temps, dehors" },
+  intro: () => `
+    <div class="eyebrow">Le déroulé de la soirée</div>
+    ${legende([
+      { couleur: SEG[0], texte: "19 h 30 · Mise en station dans le jardin. On lance la séquence de poses et on rentre au chaud." },
+      { couleur: SEG[1], texte: "20 h 30 · Les poêlons entrent sous la résistance. Dehors, les poses s'empilent toutes seules." },
+      { couleur: SEG[2], texte: "22 h 50 · M42 passe au sud, juste au-dessus de la porte-fenêtre entrouverte : l'air chaud de la salle fait gonfler les étoiles." },
+      { couleur: SEG[3], texte: "23 h 45 · Plus personne n'a faim. La lunette, elle, continue jusqu'à 1 h." },
+    ])}
+    <p class="spec">Une pose de 3 min vaut à peu près un poêlon : à la fin du repas, on compte autant de poses que de poêlons servis, environ 65 de chaque.</p>`,
+});
+
+function aller(t) { sim.t = t; recaler(); maj(); }
+let affiche = null;
+function recaler() {
+  const m = Math.round(sim.t);
+  if (m === affiche) return;
+  affiche = m; pilote = true; S.regler("heure", m); pilote = false;
+}
+
+// ---------- Éclairage : nuit d'hiver dehors, lumière chaude dans la salle ----------
+S.scene.environmentIntensity = 0.35;
+S.lumieres.principale.intensity = 1.1;
+S.lumieres.principale.color.set(0xc8d6ff);
+const lampe = new THREE.PointLight(0xffb873, 60, 16, 1.6);
+lampe.position.set(XA, 8, 0);
+S.scene.add(lampe);
+
+// ---------- La salle (décor, en coupe) ----------
+{
+  const bois = M.bois();
+  S.scene.add(mesh(new THREE.BoxGeometry(12, 0.2, 12), bois, -6, -0.1, 0));       // parquet
+  const mur = M.peinture(); mur.color.set(0xd9cdb8);
+  S.scene.add(mesh(new THREE.BoxGeometry(0.2, 9.6, 12), mur, -12.1, 4.8, 0));     // mur du fond
+  S.scene.add(mesh(new THREE.BoxGeometry(12, 9.6, 0.2), mur, -6, 4.8, -6.1));     // mur latéral
+  // dehors : la neige
+  const neige = mesh(new THREE.PlaneGeometry(46, 30).rotateX(-Math.PI / 2), M.neige(), 23, 0, 0);
+  S.scene.add(neige);
+  const r = alea(9);
+  for (let i = 0; i < 14; i++) {  // congères
+    const c = mesh(new THREE.SphereGeometry(1, 20, 10, 0, 2 * Math.PI, 0, Math.PI / 2), M.neige(), 4 + r() * 38, 0, (r() - 0.5) * 26);
+    c.scale.set(1 + r() * 2.5, 0.25 + r() * 0.35, 1 + r() * 2);
+    if (Math.abs(c.position.z) > 4 || c.position.x > 36) S.scene.add(c);
+  }
+}
+
+// ---------- Table et couverts (décor) ----------
+{
+  S.scene.add(mesh(new THREE.BoxGeometry(8.8, 0.16, 4), M.bois(), XA, YT - 0.08, ZA));
+  for (const [x, z] of [[-4.1, -1.7], [4.1, -1.7], [-4.1, 1.7], [4.1, 1.7]]) S.scene.add(mesh(new THREE.BoxGeometry(0.22, YT - 0.16, 0.22), M.bois(), XA + x, (YT - 0.16) / 2, ZA + z));
+  const assiettes = [[-2.6, -1.55], [0, -1.55], [2.6, -1.55], [-2.6, 1.55], [0, 1.55], [2.6, 1.55], [-3.9, 0], [3.9, 0]];
+  for (const [x, z] of assiettes) {
+    S.scene.add(mesh(new THREE.CylinderGeometry(0.46, 0.38, 0.05, 32), M.peinture(), XA + x, YT + 0.025, ZA + z));
+    S.scene.add(mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.012, 3).scale(1, 1, 9), M.alu(), XA + x + 0.62 * Math.sign(x || 1), YT + 0.01, ZA + z)); // couteau
+  }
+}
+
+// ---------- Appareil à raclette ----------
+const appareil = S.part("appareil", "Appareil à raclette", {
+  ancre: [XA, YT + 0.75, ZA - 0.3],
+  texte: "Une résistance électrique chauffe par rayonnement le dessus des poêlons glissés en dessous : le fromage fond et dore par le haut, comme sous le gril d'un four. La plaque du dessus garde les pommes de terre au chaud. C'est le seul instrument de la soirée qu'on n'a jamais besoin de collimater.",
+  chiffres: "8 poêlons · ≈ 1 200 W · résistance au rouge sombre, vers 600 °C",
+});
+const resistanceRaclette = [];
+{
+  S.add(appareil, mesh(new THREE.CylinderGeometry(0.95, 1.0, 0.12, 48), M.noir(), XA, YT + 0.06, ZA));
+  S.add(appareil, mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.4, 20), M.noir(), XA, YT + 0.3, ZA));
+  S.add(appareil, mesh(new THREE.CylinderGeometry(0.95, 0.95, 0.07, 48), M.noir(), XA, YT + 0.52, ZA));
+  S.add(appareil, mesh(new THREE.CylinderGeometry(0.9, 0.9, 0.02, 48), M.alu(), XA, YT + 0.475, ZA));
+  for (const r of [0.38, 0.62]) {
+    const anneau = S.add(appareil, mesh(new THREE.TorusGeometry(r, 0.022, 8, 64).rotateX(Math.PI / 2), M.lumineux(COULEURS.orange), XA, YT + 0.43, ZA));
+    resistanceRaclette.push(anneau);
+  }
+  const lueur = halo(COULEURS.orange, 1.3); lueur.position.set(XA, YT + 0.3, ZA);
+  S.scene.add(lueur); resistanceRaclette.push(lueur);
+}
+
+// ---------- Poêlons ----------
+const poelons = S.part("poelons", "Poêlons", {
+  ancre: [XA + 1.25, YT + 0.35, ZA + 0.75],
+  texte: "Chaque poêlon reçoit une tranche de fromage et l'accumule sous la résistance, comme un pixel accumule la lumière pendant la pose. Trop court, c'est sous-exposé : le fromage reste ferme. Trop long, c'est saturé : il brûle et colle. Le bon temps de pose dépend de l'appareil et du fromage.",
+  chiffres: "Tranche de 25 g · 4 à 5 min sous la résistance · 8 tranches par convive, soit 200 g",
+});
+const FRAIS = new THREE.Color(0xf4e3a6), FONDU = new THREE.Color(0xf2b640), GRATINE = new THREE.Color(0xc98a32);
+const pans = [];
+for (let i = 0; i < CONVIVES; i++) {
+  const a = (i + 0.5) * 2 * Math.PI / CONVIVES;
+  const g = new THREE.Group();
+  g.rotation.y = -a;
+  const n = M.noir();
+  g.add(mesh(new THREE.BoxGeometry(0.44, 0.025, 0.36), n));
+  for (const s of [-1, 1]) {
+    g.add(mesh(new THREE.BoxGeometry(0.02, 0.07, 0.36), n, s * 0.22, 0.035, 0));
+    g.add(mesh(new THREE.BoxGeometry(0.44, 0.07, 0.02), n, 0, 0.035, s * 0.18));
+  }
+  g.add(mesh(axeX(new THREE.CylinderGeometry(0.022, 0.022, 0.5, 8)), M.alu(), 0.47, 0.05, 0));
+  g.add(mesh(axeX(new THREE.CylinderGeometry(0.045, 0.04, 0.3, 12)), M.bois(), 0.82, 0.05, 0));
+  const fromage = mesh(new THREE.BoxGeometry(0.38, 0.05, 0.3), M.aliment(FRAIS.getHex(), 0.45), 0, 0.04, 0);
+  g.add(fromage);
+  S.add(poelons, g);
+  pans.push({ g, a, fromage });
+}
+function poserPoelons(t) {
+  for (let i = 0; i < CONVIVES; i++) {
+    const { g, a, fromage } = pans[i], p = poelon(i, t);
+    let r = 0.95, plein = false, f = 0;
+    if (p.k >= 0 && p.k < CONVIVES) {
+      if (p.ph < CUISSON) { r = 0.48; plein = true; f = p.ph / CUISSON; }
+      else if (p.ph < CUISSON + 1) { const u = p.ph - CUISSON; r = 0.48 + 0.47 * u; plein = u < 0.6; f = 1; }  // on le sort et on le racle
+    }
+    g.position.set(XA + Math.cos(a) * r, YT + 0.16, ZA + Math.sin(a) * r);
+    fromage.visible = plein;
+    if (plein) {
+      const c = fromage.material.color;
+      if (f < 0.8) c.lerpColors(FRAIS, FONDU, f / 0.8); else c.lerpColors(FONDU, GRATINE, (f - 0.8) / 0.2);
+      fromage.scale.set(1 + 0.08 * f, 1 - 0.45 * f, 1 + 0.12 * f);  // il s'étale en fondant
+    }
+  }
+}
+
+// ---------- Pommes de terre ----------
+const patates = S.part("patates", "Pommes de terre", {
+  ancre: [XA - 0.3, YT + 0.85, ZA],
+  texte: "Cuites à l'eau avant le repas, elles restent au chaud sur la plaque du dessus. Elles portent le fromage fondu comme une monture porte l'instrument : on n'en parle jamais, mais rien ne tient sans elles.",
+  chiffres: "≈ 250 g par convive · en robe des champs · 2 kg pour 8",
+});
+{
+  const r = alea(3);
+  for (let i = 0; i < 7; i++) {
+    const a = i * 2 * Math.PI / 7 + r() * 0.3, rr = i === 6 ? 0 : 0.5;
+    const pt = mesh(new THREE.SphereGeometry(0.13, 16, 10), M.aliment(0xc59a5a, 0.8), XA + Math.cos(a) * rr * (i < 6 ? 1 : 0), YT + 0.64, ZA + Math.sin(a) * rr);
+    pt.scale.set(1.35, 0.85, 1); pt.rotation.y = r() * 3;
+    S.add(patates, pt);
+  }
+}
+
+// ---------- Fromage (demi-meule) ----------
+let coupe = null;
+const fromage = S.part("fromage", "Fromage à raclette", {
+  ancre: [XA + 2.7, YT + 0.6, ZA],
+  texte: "Pâte pressée non cuite au lait de vache, qui fond sans se séparer en gras et en protéines. La règle veut 200 g par personne ; la tradition du club veut qu'on en achète toujours davantage. Avancez l'heure : la meule fond à vue d'œil.",
+  chiffres: "Demi-meule de 2,7 kg · 8 convives × 200 g = 1,6 kg mangés",
+  extra: () => { const b = bilan(sim.t); return `<p class="spec">À ${heure(sim.t)} : ${b.servies} poêlons servis · il reste ${fr(b.reste / 1000, 2)} kg</p>`; },
+});
+{
+  S.add(fromage, mesh(new THREE.BoxGeometry(1.15, 0.07, 0.95), M.bois(), XA + 2.7, YT + 0.035, ZA));
+  coupe = S.add(fromage, mesh(new THREE.BufferGeometry(), M.aliment(0xf0d27c, 0.5), XA + 2.7, YT + 0.07, ZA + 0.3));
+}
+let resteAffiche = -1;
+function poserMeule(reste) {
+  if (reste === resteAffiche) return;
+  resteAffiche = reste;
+  const th = Math.PI * reste / MEULE, s = new THREE.Shape();
+  s.moveTo(0, 0); s.absarc(0, 0, 0.58, Math.PI / 2 - th / 2 + Math.PI / 2, Math.PI / 2 + th / 2 + Math.PI / 2, false); s.lineTo(0, 0);
+  const g = new THREE.ExtrudeGeometry(s, { depth: 0.28, bevelEnabled: true, bevelThickness: 0.02, bevelSize: 0.02, bevelSegments: 2, curveSegments: 40 });
+  g.rotateX(-Math.PI / 2); g.translate(0.28, 0, 0);
+  coupe.geometry.dispose(); coupe.geometry = g;
+  if (S.state.selected === "fromage") S.refreshInfo();
+}
+
+// ---------- Charcuterie ----------
+const charcuterie = S.part("charcuterie", "Charcuterie", {
+  ancre: [XA - 2.7, YT + 0.45, ZA],
+  texte: "Jambon cru, viande des Grisons et rosette accompagnent le fromage. Attention aux confusions : la rosette se mange, la nébuleuse de la Rosette se photographie, de préférence en Hα. Les deux sont rouges.",
+  chiffres: "≈ 150 g par convive · nébuleuse de la Rosette : NGC 2237, 1,3° de diamètre, dans la Licorne",
+});
+{
+  S.add(charcuterie, mesh(new THREE.BoxGeometry(1.0, 0.07, 0.85), M.bois(), XA - 2.7, YT + 0.035, ZA));
+  const r = alea(21);
+  for (let i = 0; i < 9; i++) {
+    const tr = mesh(new THREE.CylinderGeometry(0.13, 0.13, 0.025, 20), M.aliment(0x9c3b3f, 0.7), XA - 2.95 + (i % 3) * 0.17, YT + 0.085 + i * 0.006, ZA - 0.25 + Math.floor(i / 3) * 0.12);
+    tr.rotation.set((r() - 0.5) * 0.3, 0, (r() - 0.5) * 0.3);
+    S.add(charcuterie, tr);
+  }
+  for (let i = 0; i < 3; i++) {
+    const j = mesh(new THREE.SphereGeometry(0.2, 18, 8), M.aliment(0xc8686a, 0.55), XA - 2.45, YT + 0.1, ZA - 0.2 + i * 0.22);
+    j.scale.set(1.2, 0.12, 0.45); j.rotation.y = 0.3 * i;
+    S.add(charcuterie, j);
+  }
+}
+
+// ---------- PC d'acquisition (sur un guéridon près de la porte-fenêtre) ----------
+const YP = 2.8;
+{
+  S.scene.add(mesh(new THREE.CylinderGeometry(0.75, 0.75, 0.08, 32), M.bois(), -1.6, YP - 0.04, 3.4));
+  S.scene.add(mesh(new THREE.CylinderGeometry(0.08, 0.08, YP - 0.08, 12), M.noir(), -1.6, (YP - 0.08) / 2, 3.4));
+  S.scene.add(mesh(new THREE.CylinderGeometry(0.5, 0.55, 0.05, 24), M.noir(), -1.6, 0.025, 3.4));
+}
+const ecranCv = document.createElement("canvas"); ecranCv.width = 240; ecranCv.height = 160;
+const ecranTex = new THREE.CanvasTexture(ecranCv); ecranTex.colorSpace = THREE.SRGBColorSpace;
+const pc = S.part("pc", "PC d'acquisition", {
+  ancre: [-1.6, YP + 0.95, 3.4],
+  texte: "Il pilote toute la séquence dehors : pointage, mise au point, autoguidage, poses et petits décalages entre les poses (dithering). On le surveille entre deux poêlons, de loin. Règle du club : pas de doigts pleins de fromage sur le clavier.",
+  chiffres: "Poses de 180 s · ≈ 15 s de téléchargement et de dithering par pose · 18 poses par heure",
+});
+{
+  const g = new THREE.Group();
+  g.position.set(-1.6, YP, 3.4); g.rotation.y = Math.PI / 2 + 0.5;  // tourné vers la table
+  g.add(mesh(new THREE.BoxGeometry(1.3, 0.05, 0.9), M.noir(), 0, 0.025, 0));
+  const dos = new THREE.Group(); dos.position.set(0, 0.05, -0.45); dos.rotation.x = -0.25; g.add(dos);
+  dos.add(mesh(new THREE.BoxGeometry(1.3, 0.85, 0.04), M.noir(), 0, 0.425, -0.02));
+  const ecranMat = M.lumineux(0xffffff); ecranMat.map = ecranTex; ecranMat.side = THREE.FrontSide;
+  dos.add(mesh(new THREE.PlaneGeometry(1.2, 0.78), ecranMat, 0, 0.43, 0.005));
+  S.add(pc, g);
+}
+
+// ---------- Porte-fenêtre ----------
+const baie = S.part("baie", "Porte-fenêtre", {
+  ancre: [0, 9.3, -3],
+  texte: "Ses vitres laissent filer la lumière de la salle vers le jardin : mieux vaut que la lunette ne voie pas la lampe. Entrouverte pour laisser passer le câble, elle laisse surtout sortir un panache d'air chaud par le haut de l'ouverture, pendant que l'air froid entre par le bas. Ce panache monte le long de la façade et trouble l'air juste là où vise la lunette.",
+  chiffres: "Salle à 20 °C · jardin à −3 °C · ouverture de 7,5 cm sur 2,20 m",
+});
+{
+  const vitre = (z0, z1) => { const m = M.verre(); m.opacity = 0.16; m.depthWrite = false; return mesh(new THREE.BoxGeometry(0.04, 8.6, z1 - z0), m, 0, 4.5, (z0 + z1) / 2); };
+  S.add(baie, vitre(-6, ZG - 0.15));
+  S.add(baie, vitre(ZG + 0.15, 6));
+  for (const z of [-6, -2.7, ZG - 0.15, ZG + 0.15, 3.3, 6]) S.add(baie, mesh(new THREE.BoxGeometry(0.16, 9, 0.12), M.noir(), z === ZG + 0.15 ? 0.12 : 0, 4.5, z));
+  S.add(baie, mesh(new THREE.BoxGeometry(0.18, 0.14, 12.1), M.noir(), 0, 0.07, 0));
+  S.add(baie, mesh(new THREE.BoxGeometry(0.18, 0.4, 12.1), M.noir(), 0, 9.1, 0));
+}
+
+// ---------- Monture équatoriale (le pied suit le curseur de distance) ----------
+const grpPied = new THREE.Group(); S.scene.add(grpPied);
+const grpDec = new THREE.Group(); S.scene.add(grpDec);
+const grpTube = new THREE.Group(); S.scene.add(grpTube);
+const monture = S.part("monture", "Monture équatoriale", {
+  parent: grpPied, ancre: [0, 3.2, 1.1],
+  texte: "Son axe polaire vise le pôle céleste : il est incliné de 47°, la latitude du lieu. En tournant d'un tour par jour sidéral autour de cet axe, la monture compense la rotation de la Terre et garde M42 au centre toute la soirée. Avancez l'heure : la lunette suit Orion de l'est vers le sud. Vers 22 h 50, M42 passe au méridien et la monture doit se retourner : quelqu'un doit sortir vérifier. Personne ne se lève.",
+  chiffres: "15° par heure · un tour en 23 h 56 min · retournement au méridien vers 22 h 50",
+});
+{
+  const pieds = [];
+  for (let k = 0; k < 3; k++) {
+    const a = k * 2 * Math.PI / 3 + Math.PI / 2, bas = new THREE.Vector3(Math.cos(a) * 1.7, 0, Math.sin(a) * 1.7), haut = new THREE.Vector3(Math.cos(a) * 0.25, Y_TETE - 0.45, Math.sin(a) * 0.25);
+    const l = bas.distanceTo(haut), jambe = mesh(new THREE.CylinderGeometry(0.06, 0.05, l, 10), M.alu());
+    jambe.position.copy(bas).add(haut).multiplyScalar(0.5);
+    jambe.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), haut.clone().sub(bas).normalize());
+    S.add(monture, jambe); pieds.push(bas);
+  }
+  S.add(monture, mesh(new THREE.CylinderGeometry(0.32, 0.28, 0.25, 24), M.noir(), 0, Y_TETE - 0.4, 0));
+  S.add(monture, mesh(new THREE.BoxGeometry(0.42, 0.35, 0.42), M.noir(), 0, Y_TETE - 0.15, 0));
+  const axe = mesh(new THREE.CylinderGeometry(0.2, 0.2, 1.1, 24), M.peinture());
+  axe.position.copy(P).multiplyScalar(0.2).add(new THREE.Vector3(0, Y_TETE, 0));
+  axe.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), P);
+  S.add(monture, axe);
+}
+const contrepoids = S.part("contrepoids", "Contrepoids", {
+  parent: grpDec, ancre: [-1.6, 0.45, 0],
+  texte: "Il équilibre la lunette autour de l'axe polaire : bien réglé, la monture tourne sans forcer et le suivi reste régulier pendant toute la pose. Au club, certains proposent d'y suspendre le reste de la meule. C'est non.",
+  chiffres: "≈ 5 kg sur une barre de 20 mm · équilibre réglé axe débrayé",
+});
+{
+  S.add(contrepoids, mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.5, 24).rotateZ(Math.PI / 2), M.peinture(), 0.15, 0, 0));
+  S.add(contrepoids, mesh(axeX(new THREE.CylinderGeometry(0.05, 0.05, 1.8, 12)), M.alu(), -0.9, 0, 0));
+  S.add(contrepoids, mesh(axeX(new THREE.CylinderGeometry(0.3, 0.3, 0.3, 24)), M.alu(), -1.3, 0, 0));
+}
+
+// ---------- Lunette, résistance chauffante, caméra (le tube regarde vers +X local) ----------
+const RT = 0.24;
+const lunette = S.part("lunette", "Lunette astrophoto", {
+  parent: grpTube, ancre: [0.2, RT + 0.15, 0],
+  texte: "Une lunette apochromatique de 102 mm, parfaite pour les grandes nébuleuses comme M42, dans Orion. Ce soir-là, Orion passe au sud vers 22 h 50 : pile au-dessus de la salle chauffée, évidemment.",
+  chiffres: "102/714 · f/7 · champ ≈ 1,9° × 1,25° avec un capteur APS-C",
+});
+{
+  S.add(lunette, mesh(axeX(new THREE.CylinderGeometry(RT, RT, 2.4, 40)), M.peinture(), -0.15, 0, 0));
+  S.add(lunette, mesh(axeX(new THREE.CylinderGeometry(RT + 0.04, RT + 0.04, 0.9, 40, 1, true)), M.noir(), 1.1, 0, 0)).material.side = THREE.DoubleSide;
+  S.add(lunette, mesh(axeX(new THREE.CylinderGeometry(RT - 0.02, RT - 0.02, 0.04, 40)), M.lentille(), 0.9, 0, 0));
+  for (const x of [-0.6, 0.4]) S.add(lunette, mesh(axeX(new THREE.CylinderGeometry(RT + 0.05, RT + 0.05, 0.14, 40)), M.noir(), x, 0, 0));
+  S.add(lunette, mesh(new THREE.BoxGeometry(1.4, 0.14, 0.16), M.alu(), -0.1, -RT - 0.12, 0));
+  S.add(lunette, mesh(axeX(new THREE.CylinderGeometry(0.13, 0.13, 0.35, 24)), M.noir(), -1.5, 0, 0));
+}
+const bande = S.part("bande", "Résistance chauffante", {
+  parent: grpTube, ancre: [0.75, RT + 0.2, 0.15],
+  texte: "Une bande chauffante enroulée près de l'objectif le garde quelques degrés au-dessus du point de rosée : sans elle, la buée s'y dépose en quelques dizaines de minutes par une nuit humide. Même principe que l'appareil à raclette, en beaucoup plus doux : on veut éviter la buée, pas gratiner l'objectif.",
+  chiffres: "≈ 8 W sous 12 V, contre ≈ 1 200 W pour la raclette : 150 fois moins",
+});
+{
+  S.add(bande, mesh(axeX(new THREE.CylinderGeometry(RT + 0.03, RT + 0.03, 0.16, 40)), M.caoutchouc(), 0.75, 0, 0));
+  S.add(bande, mesh(new THREE.BoxGeometry(0.08, 0.05, 0.05), M.lumineux(COULEURS.corail), 0.75, RT + 0.05, 0));
+}
+const camera = S.part("camera", "Caméra refroidie", {
+  parent: grpTube, ancre: [-1.95, 0.4, 0],
+  texte: "Son capteur est refroidi par un module à effet Peltier pour limiter le bruit thermique. Pendant que le fromage grimpe vers 80 °C sous la résistance, le capteur reste sagement à −10 °C : 90 °C d'écart entre les deux capteurs de la soirée.",
+  chiffres: "Capteur APS-C à −10 °C · 30 à 35 °C sous l'air ambiant · poses de 180 s",
+});
+{
+  S.add(camera, mesh(axeX(new THREE.CylinderGeometry(0.25, 0.25, 0.42, 32)), M.alu(), -1.9, 0, 0));
+  for (let k = 0; k < 4; k++) S.add(camera, mesh(axeX(new THREE.CylinderGeometry(0.27, 0.27, 0.025, 32)), M.noir(), -2.0 - k * 0.05, 0, 0));
+  S.add(camera, mesh(axeX(new THREE.CylinderGeometry(0.1, 0.1, 0.06, 16)), M.noir(), -2.15, 0, 0));
+}
+
+// ---------- Câble USB : du PC à la caméra, par la porte-fenêtre ----------
+const cableMat = M.noir();
+const cable = S.part("cable", "Câble USB", {
+  ancre: [1.6, 0.5, ZG],
+  texte: "Il relie le PC à la caméra en passant par la porte-fenêtre, qu'il oblige à rester entrouverte. Résultat : l'air chaud de la salle sort par le haut de l'ouverture, l'air froid entre par le bas, et le convive assis près de la porte garde son manteau. Un mini-PC fixé sur la monture et piloté en Wi-Fi règle les deux problèmes.",
+  chiffres: "USB 2.0 passif : 5 m au maximum · au-delà, rallonge active ou réseau",
+});
+const cableMesh = S.add(cable, mesh(new THREE.BufferGeometry(), cableMat));
+function poserCable(g) {
+  const xt = XT(), arriere = grpTube.localToWorld(new THREE.Vector3(-2.15, 0, 0));
+  const pts = [[-1.25, YP + 0.05, 3.1], [-1.0, YP - 0.3, 2.9], [-0.7, 0.04, 2.4], [-0.4, 0.04, ZG], [0.6, 0.04, ZG], [xt - 2.5, 0.04, 0.6], [xt - 0.35, 0.3, 0.1], [xt - 0.2, Y_TETE - 0.5, 0.1]]
+    .map((p) => new THREE.Vector3(...p));
+  pts.push(g.pivot.clone().add(new THREE.Vector3(0, -0.2, 0)), arriere.clone().add(new THREE.Vector3(0, -0.35, 0)), arriere);
+  const geo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, false, "catmullrom", 0.3), 160, 0.025, 6);
+  cableMesh.geometry.dispose(); cableMesh.geometry = geo;
+}
+
+// ---------- Lumière de M42 (dans le repère du tube) ----------
+const rayons = faisceau(0.5, 0.36);
+grpTube.add(rayons.group);
+rayons.poser([[0.15, 0], [-0.15, 0], [0, 0.15], [0, -0.15]].map(([y, z]) => ({ pts: [[30, y, z], [0.9, y, z], [-1.9, 0, 0]], cols: [SEG[0], SEG[1]] })));
+S.label("Lumière de M42", () => { const g = geometrie(sim.t, XT()); return g.O.clone().addScaledVector(g.d, 9).add(new THREE.Vector3(0, 0.4, 0)); },
+  { lumiere: true, visible: () => S.state.lumiere });
+
+// ---------- Air chaud qui sort, air froid qui entre ----------
+const N_CHAUD = 80, N_FROID = 22;
+const chaud = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.5, 1), M.air(COULEURS.orange, 0.22), N_CHAUD);
+const froid = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.5, 1), M.air(COULEURS.froid, 0.3), N_FROID);
+chaud.frustumCulled = froid.frustumCulled = false;
+S.scene.add(chaud, froid);
+const graines = []; { const r = alea(13); for (let i = 0; i < N_CHAUD + N_FROID; i++) graines.push([r(), r(), r()]); }
+const m4 = new THREE.Matrix4(), q0 = new THREE.Quaternion(), v3 = new THREE.Vector3(), sc = new THREE.Vector3();
+function animerAir(time) {
+  const k = raclette(sim.t) ? 1 : 0.65;
+  for (let i = 0; i < N_CHAUD; i++) {
+    const [a, b, c] = graines[i], age = (time * 0.12 + a) % 1, y = YG + age * HAUT_PANACHE, r = panacheR(y);
+    v3.set(panacheX(y) + (b - 0.5) * r * 1.3, y, ZG + (c - 0.5) * r * 1.5);
+    sc.setScalar(Math.max(0.001, k * (0.3 + 1.1 * age) * Math.sin(Math.PI * Math.min(1, age * 1.15))));
+    chaud.setMatrixAt(i, m4.compose(v3, q0, sc));
+  }
+  for (let i = 0; i < N_FROID; i++) {
+    const [a, b, c] = graines[N_CHAUD + i], age = (time * 0.2 + a) % 1;
+    v3.set(0.4 - age * 4.2, 0.2 + b * 0.5, ZG + (c - 0.5) * (0.3 + age * 2.2));
+    sc.setScalar(Math.max(0.001, 0.5 * Math.sin(Math.PI * age)));
+    froid.setMatrixAt(i, m4.compose(v3, q0, sc));
+  }
+  chaud.instanceMatrix.needsUpdate = froid.instanceMatrix.needsUpdate = true;
+}
+S.label("Air chaud", () => new THREE.Vector3(panacheX(YG + 7) + 1.6, YG + 7, ZG), { lumiere: true, visible: () => S.state.air });
+S.label("Air froid", () => new THREE.Vector3(-2.6, 1.1, ZG), { lumiere: true, visible: () => S.state.air });
+
+// ---------- Image simulée de M42 (empilement) ----------
+const IW = 150, IH = 100;
+const nebuleuse = (() => {
+  const r = alea(42), neb = new Float32Array(IW * IH), coeur = new Float32Array(IW * IH), etoiles = new Float32Array(IW * IH);
+  const blobs = [[0.5, 0.52, 0.1, 1]];
+  for (let i = 0; i < 26; i++) { const a = r() * 2 * Math.PI, d = 0.06 + r() * 0.26; blobs.push([0.5 + Math.cos(a) * d * 1.1, 0.52 + Math.sin(a) * d * 0.8 + 0.05, 0.03 + r() * 0.07, 0.2 + r() * 0.45 * (1 - d * 2)]); }
+  blobs.push([0.56, 0.22, 0.045, 0.5]);  // M43
+  const ast = [[0.5, 0.5, 0.9], [0.515, 0.49, 0.7], [0.495, 0.515, 0.6], [0.51, 0.52, 0.5]];  // Trapèze
+  for (let i = 0; i < 60; i++) ast.push([r(), r(), 0.15 + r() * r() * 0.9]);
+  for (let j = 0; j < IH; j++) for (let i = 0; i < IW; i++) {
+    const x = i / IW, y = j / IH * (IH / IW), q = j * IW + i;
+    let n = 0;
+    for (const [bx, by, s, a] of blobs) { const dx = x - bx, dy = y - by * (IH / IW); n += a * Math.exp(-(dx * dx + dy * dy) / (2 * s * s)); }
+    const lx = x - 0.57, ly = y - 0.43 * (IH / IW);  // la « bouche du poisson », bande sombre
+    n *= 1 - 0.75 * Math.exp(-(lx * lx * 3 + ly * ly) / (2 * 0.035 * 0.035));
+    neb[q] = n * 0.42;
+    const cx = x - 0.5, cy = y - 0.5 * (IH / IW);
+    coeur[q] = 0.55 * Math.exp(-(cx * cx + cy * cy) / (2 * 0.03 * 0.03));
+  }
+  for (const [x, y, a] of ast) {
+    const cx = x * IW, cy = y * IH;
+    for (let j = Math.max(0, Math.floor(cy - 4)); j < Math.min(IH, cy + 4); j++) for (let i = Math.max(0, Math.floor(cx - 4)); i < Math.min(IW, cx + 4); i++)
+      etoiles[j * IW + i] += a * 2 * Math.exp(-((i - cx) ** 2 + (j - cy) ** 2) / (2 * 0.6 * 0.6));
+  }
+  const flou = (src, sg) => {  // flou gaussien séparable (seeing)
+    const g = []; for (let d = -8; d <= 8; d++) g.push(Math.exp(-(d * d) / (2 * sg * sg)));
+    const sum = g.reduce((a, b) => a + b, 0);
+    let a = src;
+    for (const horiz of [true, false]) {
+      const out = new Float32Array(IW * IH);
+      for (let j = 0; j < IH; j++) for (let i = 0; i < IW; i++) {
+        let s = 0;
+        for (let d = -8; d <= 8; d++) { const ii = horiz ? Math.min(IW - 1, Math.max(0, i + d)) : i, jj = horiz ? j : Math.min(IH - 1, Math.max(0, j + d)); s += a[jj * IW + ii] * g[d + 8]; }
+        out[j * IW + i] = s / sum;
+      }
+      a = out;
+    }
+    return a;
+  };
+  const bruit = [0, 1, 2].map(() => { const b = new Float32Array(IW * IH); for (let q = 0; q < b.length; q++) b[q] = Math.sqrt(-2 * Math.log(r() + 1e-9)) * Math.cos(2 * Math.PI * r()); return b; });
+  return { neb, coeur, etoiles, etoilesFloues: flou(etoiles, 2.2), nebFloue: flou(neb, 1.5), bruit };
+})();
+const imgCv = document.createElement("canvas"); imgCv.width = IW; imgCv.height = IH;
+function dessinerImage(n, flouStack) {
+  const ctx = imgCv.getContext("2d"), img = ctx.createImageData(IW, IH), { neb, coeur, etoiles, etoilesFloues, nebFloue, bruit } = nebuleuse;
+  const sb = n > 0 ? 0.5 / Math.sqrt(n) : 0, m = Math.min(1, Math.max(0, flouStack));
+  const etire = (v) => 255 * Math.min(1, Math.max(0, Math.asinh(v * 3.5) / Math.asinh(3.5)));
+  for (let q = 0; q < IW * IH; q++) {
+    if (n === 0) { img.data[q * 4 + 3] = 255; continue; }
+    const nb = neb[q] * (1 - m) + nebFloue[q] * m, et = etoiles[q] * (1 - m) + etoilesFloues[q] * m * 2.2, co = coeur[q];
+    const rgb = [nb * 1.0 + co * 0.85 + et, nb * 0.33 + co * 0.9 + et, nb * 0.45 + co * 1.0 + et];
+    for (let c = 0; c < 3; c++) img.data[q * 4 + c] = etire(0.03 + rgb[c] + bruit[c][q] * sb);
+    img.data[q * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  // écran du PC : la même image, avec un bandeau de séquence
+  const e = ecranCv.getContext("2d");
+  e.fillStyle = "#0b0f18"; e.fillRect(0, 0, 240, 160);
+  e.drawImage(imgCv, 8, 26, 224, 126);
+  e.fillStyle = "#5b9bd5"; e.fillRect(0, 0, 240, 20);
+  e.fillStyle = "#f6f9fd"; e.font = "bold 12px Arial"; e.textAlign = "left";
+  e.fillText(n ? `Séquence M42 · pose ${n}` : "Séquence M42 · en attente", 8, 14);
+  ecranTex.needsUpdate = true;
+}
+
+// ---------- Encart ----------
+let etat = null;
+function dessinerApercu() {
+  const ap = S.apercu, cv = ap.canvas, W0 = cv.clientWidth;
+  if (!etat) return;
+  if (W0) {
+    const dpr = Math.min(devicePixelRatio, 2), hI = Math.round(W0 / 1.5), lab = 18, hB = 10, Ht = hI + lab + 2 * (hB + 20);
+    if (cv.width !== Math.round(W0 * dpr) || cv.height !== Math.round(Ht * dpr)) { cv.width = Math.round(W0 * dpr); cv.height = Math.round(Ht * dpr); cv.style.height = Ht + "px"; }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W0, Ht);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(imgCv, 0, 0, W0, hI);
+    ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1; ctx.strokeRect(0.5, 0.5, W0 - 1, hI - 1);
+    ctx.font = "11.5px Arial"; ctx.textAlign = "center"; ctx.fillStyle = "#c4d0e0";
+    const petit = W0 < 260;
+    ctx.fillText(etat.n ? (petit ? `${etat.n} poses empilées` : `Empilement de ${etat.n} poses de 3 min`) : "En attente…", W0 / 2, hI + 13);
+    // deux jauges côte à côte : poses (pour 90 possibles) et poêlons (pour 64)
+    const jauge = (y, frac, couleur, texte) => {
+      ctx.fillStyle = "rgba(255,255,255,0.08)"; ctx.fillRect(0, y, W0, hB);
+      ctx.fillStyle = css(couleur); ctx.fillRect(0, y, W0 * Math.min(1, frac), hB);
+      ctx.textAlign = "left"; ctx.fillStyle = "#c4d0e0"; ctx.font = "11px Arial"; ctx.fillText(texte, 0, y + hB + 13);
+    };
+    jauge(hI + lab + 2, etat.n / 90, COULEURS.ambre, `Poses : ${etat.n}`);
+    jauge(hI + lab + hB + 24, etat.b.servies / (CONVIVES * CONVIVES), COULEURS.orange, petit ? `Poêlons : ${etat.b.servies}` : `Poêlons servis : ${etat.b.servies} · fromage restant : ${fr(etat.b.reste / 1000, 2)} kg`);
+  }
+  const { n, b, f, fStack, t } = etat;
+  let msg;
+  if (t < DEBUT_POSES) msg = "Mise en station et mise au point. Les convives, eux, ont déjà attaqué l'apéritif.";
+  else if (t >= MERIDIEN && t < MERIDIEN + 10) msg = "Retournement au méridien : la séquence est en pause. Quelqu'un doit sortir vérifier. Personne ne se lève.";
+  else if (f > 2.8) msg = `M42 passe au-dessus de la porte-fenêtre : la lunette vise à travers l'air chaud de la salle et les étoiles gonflent. Éloignez la lunette, ou fermez la porte.`;
+  else if (t >= 23 * 60 + 45) msg = `Plus personne n'a faim. Il reste ${fr(b.reste / 1000, 1)} kg de fromage, comme chaque année. Dehors, la pile continue de grossir.`;
+  else if (t < DEBUT_REPAS) msg = "Les premières poses arrivent. L'appareil à raclette préchauffe.";
+  else msg = "Tout va bien : on mange, la lunette travaille. Le bruit de l'image baisse comme 1/√N.";
+  S.apercu.legende.innerHTML = `<h2>${n} poses · ${b.servies} poêlons</h2>
+    <p class="spec">Temps de pose cumulé ${Math.floor(n * 3 / 60)} h ${String(n * 3 % 60).padStart(2, "0")} · signal/bruit × ${fr(Math.sqrt(Math.max(1, n)))} · étoiles : ${fr(f)}″ maintenant, ${fr(fStack)}″ sur la pile</p>
+    <p>${msg}</p>`;
+}
+
+// ---------- Mise à jour (heure, distance) ----------
+let cle = "";
+function maj() {
+  const t = sim.t, xt = XT(), g = geometrie(t, xt);
+  grpPied.position.set(xt, 0, 0);
+  grpDec.position.copy(g.pivot);
+  grpDec.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(g.A, P, new THREE.Vector3().crossVectors(g.A, P)));
+  grpTube.position.copy(g.centre);
+  grpTube.quaternion.setFromUnitVectors(new THREE.Vector3(1, 0, 0), g.d);
+  grpTube.updateMatrixWorld(true);
+  poserPoelons(t);
+  const b = bilan(t);
+  poserMeule(b.reste);
+  for (const o of resistanceRaclette) o.visible = raclette(t);
+  const k = `${Math.round(t)}|${sim.d}`;
+  if (k === cle) return;
+  cle = k;
+  poserCable(g);
+  const L = poses(t), f = fwhm(t, xt);
+  const fStack = L.length ? L.reduce((s, u) => s + fwhm(u, xt), 0) / L.length : 2.2;
+  dessinerImage(L.length, (fStack - 2.2) / 2.5);
+  etat = { n: L.length, b, f, fStack, t };
+  dessinerApercu();
+  S.notice(S.state.air && f > 2.8 ? "La lunette vise à travers l'air chaud qui sort de la salle : les étoiles gonflent." : null);
+}
+
+// ---------- Animation : 1 seconde = 2 minutes de soirée ----------
+let largeur = 0;
+S.onFrame(({ dt, time }) => {
+  if (S.state.anim && !S.reduced) {
+    sim.t += dt * 2;
+    if (sim.t > T1) sim.t = T0;
+    recaler();
+    maj();
+  }
+  const w = S.apercu.canvas.clientWidth;
+  if (w !== largeur) { largeur = w; dessinerApercu(); }
+  rayons.group.visible = S.state.lumiere;
+  rayons.animer(time, 4);
+  chaud.visible = froid.visible = S.state.air;
+  if (S.state.air) animerAir(time);
+});
+
+S.start();
+maj();
+</script>
+</body>
+</html>

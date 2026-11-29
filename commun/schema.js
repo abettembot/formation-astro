@@ -42,6 +42,10 @@ export const materiaux = {
   bois: () => new THREE.MeshStandardMaterial({ color: 0xa47548, roughness: 0.75, metalness: 0 }),
   // sol d'un paysage (herbe sombre), éclairé par le Soleil du schéma
   sol: () => new THREE.MeshStandardMaterial({ color: 0x34462f, roughness: 1, metalness: 0, envMapIntensity: 0.3 }),
+  // sol enneigé (nuit d'hiver) : blanc bleuté, mat
+  neige: () => new THREE.MeshStandardMaterial({ color: 0x9eabbf, roughness: 0.95, metalness: 0, envMapIntensity: 0.5 }),
+  // nourriture (fromage, pommes de terre, charcuterie) : mate, couleur au choix (modifiable à chaque image)
+  aliment: (couleur, rugosite = 0.6) => new THREE.MeshStandardMaterial({ color: couleur, roughness: rugosite, metalness: 0, envMapIntensity: 0.6 }),
   // eau de mer (océans, enveloppe déformée par la marée) : bleu sourd, translucide pour laisser voir le globe
   eau: (opacite = 0.5) => new THREE.MeshStandardMaterial({ color: 0x6aa8d8, roughness: 0.35, metalness: 0, transparent: true, opacity: opacite, depthWrite: false, envMapIntensity: 0 }),
   // bulle d'air (cellule de turbulence, panache chaud) : très translucide, surlignable.
