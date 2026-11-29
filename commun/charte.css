@@ -285,6 +285,27 @@ body.accueil { min-height: 100vh; font-size: 15px; line-height: 1.55; }
 .card p { margin: 0; color: var(--ink); font-size: 14.5px; }
 .tags { display: flex; flex-wrap: wrap; gap: 6px; margin-top: auto; padding-top: 8px; }
 .tags span { font-size: 12px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 3px; color: var(--ink-dim); }
+/* Niveau de stage (data-niveau="1" à "4", ou "hors" sans pastille) : pastille posée sur la vignette */
+.card[data-niveau]:not([data-niveau="hors"])::before {
+  content: "★ " attr(data-niveau);
+  position: absolute; top: 10px; left: 10px; z-index: 1;
+  font: 700 11px/1 var(--font-body); letter-spacing: .06em; color: var(--title);
+  padding: 5px 8px; border: 1px solid rgba(126, 180, 232, .45); border-radius: 999px;
+  background: rgba(7, 11, 20, .78);
+}
+/* Filtre par niveau (créé par commun/catalogue.js) */
+.filtre-niveau { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 14px 0 0; }
+.filtre-niveau .libelle { font: 700 10.5px/1.2 var(--font-body); letter-spacing: .26em; text-transform: uppercase; color: var(--accent); margin-right: 4px; }
+.filtre-niveau button {
+  font: 13px/1 var(--font-body); padding: 7px 12px; border: 1px solid var(--line); border-radius: 999px;
+  color: var(--ink); background: var(--card); cursor: pointer; transition: border-color .15s, color .15s, background .15s;
+}
+.filtre-niveau button:hover:not(:disabled) { border-color: var(--accent); color: var(--title); }
+.filtre-niveau button[aria-pressed="true"] { border-color: var(--accent); background: rgba(91, 155, 213, .22); color: var(--title); }
+.filtre-niveau button:disabled { opacity: .4; cursor: default; }
+.filtre-niveau .nb { color: var(--ink-dim); margin-left: 4px; font-size: 12px; }
+.filtre-niveau .note { flex-basis: 100%; margin: 2px 0 0; color: var(--ink-dim); font-size: 13px; }
+.card[hidden], .rubrique[hidden], .sommaire a[hidden] { display: none; }
 .accueil footer { border-top: 1px solid var(--line); }
 .accueil footer .wrap { padding-block: 22px 28px; display: flex; flex-wrap: wrap; gap: 12px 24px; align-items: center; justify-content: space-between; color: var(--ink-dim); font-size: 13px; }
 .accueil footer .brand { height: 28px; opacity: .7; }

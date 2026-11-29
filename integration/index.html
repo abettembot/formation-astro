@@ -13,6 +13,7 @@
   Catalogue à intégrer sur reperes-astro.fr (via integration.js, dans une iframe).
   Rien à maintenir ici : le contenu est lu à chaque affichage dans ../index.html
   (sommaire + rubriques + cartes), les liens sont rendus absolus vers GitHub Pages.
+  Le filtre par niveau vient de ../commun/catalogue.js, comme sur l'accueil.
 -->
 <main class="catalogue">
   <div class="wrap" id="catalogue">
@@ -44,6 +45,8 @@
       });
       wrap.querySelectorAll('[src]').forEach((el) => { el.src = new URL(el.getAttribute('src'), racine).href; });
       zone.replaceChildren(...wrap.childNodes);
+      // Filtre par niveau de stage, le même que sur l'accueil.
+      import('../commun/catalogue.js').then((m) => m.filtreNiveaux(zone)).catch(() => {});
     })
     .catch(() => {
       zone.innerHTML = '<p class="intro">Le catalogue n’a pas pu être chargé. <a href="' + racine.href + '" target="_blank" rel="noopener">Voir les supports pédagogiques</a>.</p>';
