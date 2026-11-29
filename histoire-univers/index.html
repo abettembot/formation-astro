@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>L'histoire de l'Univers</title>
+<meta name="description" content="Schéma 3D interactif de l'histoire de l'Univers : du Big Bang à aujourd'hui en 13,8 milliards d'années, en échelle linéaire ou logarithmique, et ramenée à une année.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, css, materiaux as M, axeX, mesh, textureHalo, faisceau, legende, alea } from "../commun/schema.js";
+
+// ---------- Échelle ----------
+// 1 unité = 1/20 de la frise : ≈ 690 millions d'années en échelle linéaire,
+// ≈ 2,7 décades de temps en échelle logarithmique (de 10⁻³⁶ s à aujourd'hui).
+// Le rayon du cône suit la taille relative de l'Univers (facteur d'échelle a, 1 aujourd'hui),
+// calculée avec le modèle ΛCDM (paramètres Planck 2018 : H0 = 67,7 km/s/Mpc, Ωm = 0,311).
+
+// ---------- Temps et cosmologie ----------
+const AN = 3.15576e7, MA = 1e6 * AN, GA = 1e9 * AN;
+const H0 = 67.7 / 3.0857e19;               // s⁻¹
+const OM = 0.311, OR = 9.1e-5, OL = 1 - OM - OR;  // matière, rayonnement (photons + neutrinos), énergie sombre
+const KR = 2 * H0 * Math.sqrt(OR);          // ère du rayonnement : a = √(KR·t)
+const TMIN = 1e-36, TINF = 1e-32, NEF = 60; // début et fin de l'inflation (ordre de grandeur), facteur e⁶⁰ ≈ 10²⁶
+
+// t(a) intégré de a = 10⁻⁹ à a = 1 : dt = d(ln a) / H(a)
+const NT = 4000, A0 = 1e-9, LNA0 = Math.log(A0);
+const tabT = new Float64Array(NT), tabLnA = new Float64Array(NT);
+{
+  const H = (a) => H0 * Math.sqrt(OR / a ** 4 + OM / a ** 3 + OL);
+  const pas = -LNA0 / (NT - 1);
+  tabLnA[0] = LNA0; tabT[0] = A0 * A0 / KR;
+  for (let i = 1; i < NT; i++) {
+    tabLnA[i] = LNA0 + i * pas;
+    tabT[i] = tabT[i - 1] + pas * 0.5 * (1 / H(Math.exp(tabLnA[i - 1])) + 1 / H(Math.exp(tabLnA[i])));
+  }
+}
+const AGE = tabT[NT - 1];                   // ≈ 13,79 milliards d'années
+const A_FIN_INF = Math.sqrt(KR * TINF);
+function aDeT(t) {
+  if (t >= AGE) return 1;
+  if (t <= TINF) return A_FIN_INF * Math.exp(-NEF * (1 - t / TINF));
+  if (t <= tabT[0]) return Math.sqrt(KR * t);
+  let lo = 0, hi = NT - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (tabT[m] < t) lo = m; else hi = m; }
+  const f = Math.log(t / tabT[lo]) / Math.log(tabT[hi] / tabT[lo]);
+  return Math.exp(tabLnA[lo] + f * (tabLnA[hi] - tabLnA[lo]));
+}
+const LA0 = Math.log10(aDeT(TMIN));          // ≈ −52
+const LT0 = Math.log10(TMIN), LT1 = Math.log10(AGE);
+const T_CMB = 380e3 * AN;
+
+// ---------- Géométrie de la frise ----------
+const L = 20, X0 = -L / 2, RMIN = 0.12, RMAX = 4, YR = -(RMAX + 0.6);
+let echelle = "lin";                          // "lin" ou "log"
+let tCur = AGE;                               // instant choisi
+const uDeT = (t) => echelle === "lin" ? Math.max(t, 0) / AGE
+  : (Math.log10(Math.max(t, TMIN)) - LT0) / (LT1 - LT0);
+const tDeU = (u) => echelle === "lin" ? Math.max(u * AGE, TMIN) : 10 ** (LT0 + u * (LT1 - LT0));
+const X = (t) => X0 + L * uDeT(t);
+function rayon(t) {
+  const a = aDeT(t);
+  const f = echelle === "lin" ? a : Math.max(0, (Math.log10(a) - LA0) / -LA0);
+  return RMIN + (RMAX - RMIN) * f;
+}
+
+// ---------- Mise en forme des nombres ----------
+const nb = (v) => v.toLocaleString("fr-FR", { maximumFractionDigits: 6 });
+const sig = (v, n) => Number(v.toPrecision(n));
+const SUP = { "-": "⁻", 0: "⁰", 1: "¹", 2: "²", 3: "³", 4: "⁴", 5: "⁵", 6: "⁶", 7: "⁷", 8: "⁸", 9: "⁹" };
+const exposant = (e) => String(e).split("").map((c) => SUP[c]).join("");
+function puissance(v, unite) {
+  let e = Math.floor(Math.log10(v)), m = Math.round(v / 10 ** e);
+  if (m >= 10) { m = 1; e++; }
+  return `${m === 1 ? "" : m + " × "}10${exposant(e)}${unite}`;
+}
+function duree(t) {
+  if (t < 1e-3) return puissance(t, " s");
+  if (t < 60) return nb(sig(t, 2)) + " s";
+  if (t < 3600) return nb(sig(t / 60, 2)) + " min";
+  if (t < 86400) return nb(sig(t / 3600, 2)) + " h";
+  if (t < AN) return nb(sig(t / 86400, 2)) + " jours";
+  if (t < 1e6 * AN) return nb(sig(t / AN, 3)) + " ans";
+  if (t < 1e9 * AN) { const v = sig(t / MA, 3); return `${nb(v)} million${v >= 2 ? "s" : ""} d'années`; }
+  const v = sig(t / GA, 3); return `${nb(v)} milliard${v >= 2 ? "s" : ""} d'années`;
+}
+function temperature(t) {
+  if (t <= TINF) return "extrême, mal connue (phase d'inflation)";
+  const T = 2.7255 / aDeT(t);
+  return "≈ " + (T >= 1e5 ? puissance(T, " K") : nb(sig(T, 2)) + " K");
+}
+function taille(t) {
+  const a = aDeT(t);
+  if (t <= TINF) return `≈ ${puissance(a, "")} fois sa taille actuelle (selon les modèles)`;
+  if (a >= 0.5) return `${Math.round(a * 100)} % de sa taille actuelle`;
+  const k = 1 / a;
+  return `${k >= 1e6 ? puissance(k, "") : nb(sig(k, 3))} fois plus petit qu'aujourd'hui`;
+}
+
+// ---------- Année cosmique : 13,8 milliards d'années ramenées à 365 jours ----------
+const MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
+const MOIS_COURT = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+const JOURS = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const ANNEE_S = 365 * 86400;
+function dateCal(t) {
+  const s = Math.min(t / AGE, 1) * ANNEE_S;
+  if (s < 1) return `1er janvier, minuit + ${puissance(Math.max(s, 1e-60), " s")}`;
+  if (s >= ANNEE_S - 0.5) return "31 décembre, minuit";
+  let j = Math.floor(s / 86400), m = 0;
+  while (j >= JOURS[m]) { j -= JOURS[m]; m++; }
+  const r = s % 86400, h = Math.floor(r / 3600), mn = Math.floor((r % 3600) / 60), sec = Math.floor(r % 60);
+  return `${j === 0 ? "1er" : j + 1} ${MOIS[m]}, ${h} h ${String(mn).padStart(2, "0")} min ${String(sec).padStart(2, "0")} s`;
+}
+const EVENEMENTS = [
+  { t: 0, nom: "Big Bang" },
+  { t: T_CMB, nom: "Fond diffus" },
+  { t: 150 * MA, nom: "Premières étoiles" },
+  { t: AGE - 13 * GA, nom: "Plus vieilles étoiles de la Voie lactée" },
+  { t: AGE - 4.57 * GA, nom: "Naissance du Soleil" },
+  { t: AGE - 3.7 * GA, nom: "Premières traces de vie sur Terre" },
+  { t: AGE - 230 * MA, nom: "Premiers dinosaures" },
+  { t: AGE - 66 * MA, nom: "Fin des dinosaures" },
+  { t: AGE - 300e3 * AN, nom: "Premiers Homo sapiens" },
+  { t: AGE - 5000 * AN, nom: "Invention de l'écriture" },
+];
+
+// ---------- Couleurs des époques ----------
+const GRIS = 0x6b7388;
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, GRIS, COULEURS.froid, COULEURS.violet];
+// éclat de la paroi du cône selon log10(t) : [log t, couleur, intensité]
+const PAROI = [
+  [-36, COULEURS.etoile, 0.16], [-5, COULEURS.etoile, 0.12], [2.26, COULEURS.ambre, 0.12], [3.08, COULEURS.orange, 0.11],
+  [12.9, COULEURS.corail, 0.09], [13.25, GRIS, 0.045], [15.5, GRIS, 0.04], [15.7, COULEURS.froid, 0.06],
+  [16.5, COULEURS.violet, 0.045], [17.7, COULEURS.violet, 0.05],
+];
+const _c1 = new THREE.Color(), _c2 = new THREE.Color();
+function couleurEpoque(t, out) {
+  const lt = Math.log10(Math.max(t, TMIN));
+  let i = 0; while (i < PAROI.length - 2 && lt > PAROI[i + 1][0]) i++;
+  const [l0, c0, k0] = PAROI[i], [l1, c1, k1] = PAROI[i + 1];
+  const f = Math.min(1, Math.max(0, (lt - l0) / (l1 - l0)));
+  _c1.setHex(c0).multiplyScalar(k0); _c2.setHex(c1).multiplyScalar(k1);
+  return out.copy(_c1).lerp(_c2, f);
+}
+
+// ---------- Époques (fiche de la coupe et encart) ----------
+const EPOQUES = [
+  { fin: TINF, nom: "Inflation", texte: "L'Univers grandit de façon fulgurante. De minuscules fluctuations sont étirées à grande échelle : ce sont les germes des futures galaxies." },
+  { fin: 1e-5, nom: "Soupe de particules", texte: "Des quarks, des électrons, des neutrinos et de la lumière, à une température immense. Rien ne peut encore s'assembler." },
+  { fin: 180, nom: "Protons et neutrons", texte: "Les quarks se sont regroupés par trois en protons et en neutrons, encore trop agités pour s'assembler." },
+  { fin: 1200, nom: "Nucléosynthèse", texte: "Les protons et les neutrons s'assemblent en noyaux d'hélium, comme au cœur d'une étoile." },
+  { fin: 370e3 * AN, nom: "Plasma opaque", texte: "Des noyaux et des électrons libres : la lumière rebondit sans cesse sur les électrons, l'Univers est opaque comme un brouillard." },
+  { fin: 400e3 * AN, nom: "L'Univers devient transparent", texte: "Les électrons se lient aux noyaux pour former des atomes : la lumière du fond diffus part en ligne droite." },
+  { fin: 100 * MA, nom: "Âges sombres", texte: "Du gaz neutre et pas encore d'étoiles. La gravité rassemble lentement la matière dans les zones un peu plus denses." },
+  { fin: 1 * GA, nom: "Premières étoiles et réionisation", texte: "Les premières étoiles et galaxies s'allument. Leur ultraviolet ionise le gaz : des bulles grandissent autour d'elles jusqu'à se rejoindre." },
+  { fin: AGE - 4.57 * GA, nom: "L'ère des galaxies", texte: "Les galaxies grandissent en fusionnant entre elles. La Voie lactée prend forme." },
+  { fin: AGE * 0.999, nom: "Le Soleil est né", texte: "Le Soleil et la Terre existent. L'Univers continue de grandir, de plus en plus vite." },
+  { fin: Infinity, nom: "Aujourd'hui", texte: "L'Univers a 13,8 milliards d'années. Nous voyons son passé en regardant loin : la lumière met du temps à nous parvenir." },
+];
+const epoque = (t) => EPOQUES.find((e) => t < e.fin);
+
+// ---------- Étapes (anneaux sur le cône) ----------
+const ETAPES = [
+  { id: "bigbang", nom: "Big Bang", t: TMIN, couleur: COULEURS.etoile, echelle: "log",
+    texte: "Ce n'est pas une explosion dans l'espace à partir d'un point. C'est l'état de <strong>tout</strong> l'Univers il y a 13,8 milliards d'années : partout à la fois très chaud et très dense. Depuis, l'espace lui-même s'étire et l'Univers se refroidit. L'instant zéro lui-même reste inconnu : nos théories ne s'y appliquent plus.",
+    chiffres: "Âge de l'Univers : 13,8 milliards d'années (mission Planck, à 20 millions d'années près)" },
+  { id: "inflation", nom: "Inflation", t: TINF, aller: 1e-34, couleur: COULEURS.etoile, echelle: "log", bouton: "Inflation",
+    texte: "Selon l'hypothèse la plus admise, l'Univers a d'abord grandi de façon fulgurante, en une fraction infime de seconde. Cette inflation l'a lissé et a étiré de minuscules fluctuations jusqu'à des tailles géantes : ce sont les germes des futures galaxies. C'est un modèle, pas encore une observation directe.",
+    chiffres: "Vers 10⁻³⁶ à 10⁻³² s (selon les modèles) · taille multipliée par au moins 10²⁶" },
+  { id: "particules", nom: "Protons et neutrons", t: 1e-5, couleur: COULEURS.etoile, echelle: "log", bouton: "Protons",
+    texte: "L'Univers est une soupe de particules et de lumière. En refroidissant, les quarks se regroupent par trois pour former les protons et les neutrons. Vers 1 seconde, il reste environ 1 neutron pour 6 protons : ce rapport fixera la quantité d'hélium.",
+    chiffres: "≈ 10⁻⁵ s (un cent-millième de seconde) · plus de 10¹² K (mille milliards de degrés) · à 1 s : ≈ 10¹⁰ K" },
+  { id: "nucleo", nom: "Nucléosynthèse", t: 180, couleur: COULEURS.ambre, echelle: "log", bouton: "Noyaux",
+    texte: "Entre 3 et 20 minutes environ, l'Univers entier est un réacteur nucléaire, comme le cœur d'une étoile. Protons et neutrons s'assemblent en noyaux d'hélium, avec des traces de deutérium et de lithium. Puis l'Univers devient trop froid et trop dilué : sa composition est figée jusqu'aux premières étoiles.",
+    chiffres: "≈ 3 à 20 min · ≈ 10⁹ K au départ · ≈ 75 % d'hydrogène, ≈ 25 % d'hélium (en masse)" },
+  { id: "fond", nom: "Fond diffus", t: T_CMB, couleur: COULEURS.orange, echelle: "log", bouton: "Fond diffus",
+    texte: "Jusque-là, l'Univers est un plasma : la lumière rebondit sans cesse sur les électrons libres, comme dans un brouillard. À ≈ 3 000 K, les électrons se lient aux noyaux pour former des atomes, et la lumière file enfin en ligne droite. Elle nous arrive encore de toutes les directions : c'est le fond diffus cosmologique, la plus vieille image de l'Univers.",
+    chiffres: "≈ 380 000 ans · ≈ 3 000 K · Univers ≈ 1 100 fois plus petit · aujourd'hui à 2,7 K (micro-ondes)" },
+  { id: "ages", nom: "Âges sombres", t: 10 * MA, couleur: GRIS, echelle: "log",
+    texte: "Il n'y a pas encore d'étoiles. L'Univers est rempli d'hydrogène et d'hélium neutres, qui ne brillent pas. Lentement, la gravité rassemble la matière, surtout la matière noire, autour des zones un peu plus denses héritées de l'inflation.",
+    chiffres: "De 380 000 ans à ≈ 100 millions d'années · de 3 000 K à ≈ 80 K" },
+  { id: "etoiles", nom: "Premières étoiles", t: 150 * MA, couleur: COULEURS.froid, echelle: "lin", bouton: "1res étoiles",
+    texte: "Dans les nuages les plus denses, le gaz s'effondre et s'allume : ce sont les premières étoiles. Faites seulement d'hydrogène et d'hélium, elles étaient sans doute très massives et vivaient peu. En explosant, elles ont semé les premiers éléments lourds : carbone, oxygène, fer (voir <a class=\"voir\" href=\"../cycle-etoiles/\">Cycle de vie des étoiles</a>).",
+    chiffres: "Vers 100 à 200 millions d'années · jamais observées directement · plusieurs dizaines à centaines de masses solaires (estimation)" },
+  { id: "jwst", nom: "Galaxies du James Webb", t: 290 * MA, couleur: COULEURS.froid, echelle: "lin", bouton: "James Webb",
+    texte: "Le télescope spatial James Webb voit des galaxies telles qu'elles étaient quelques centaines de millions d'années après le Big Bang. Leur lumière a voyagé plus de 13 milliards d'années, et l'expansion l'a étirée de l'ultraviolet vers l'infrarouge. Elles sont plus nombreuses et plus brillantes que prévu : une énigme encore étudiée.",
+    chiffres: "JADES-GS-z14-0 (2024) et MoM-z14 (2025) : vues ≈ 280 à 300 millions d'années après le Big Bang · décalage vers le rouge z ≈ 14" },
+  { id: "reion", nom: "Réionisation", t: 1 * GA, couleur: COULEURS.froid, echelle: "lin",
+    texte: "L'ultraviolet des premières étoiles et galaxies arrache à nouveau les électrons des atomes d'hydrogène. Des bulles de gaz ionisé grandissent autour d'elles, se rejoignent et remplissent tout l'espace. Le gaz entre les galaxies est resté ionisé depuis.",
+    chiffres: "À moitié faite vers 700 millions d'années · terminée vers 1 milliard d'années (z ≈ 6)" },
+  { id: "voie", nom: "Voie lactée", t: AGE - 10 * GA, couleur: COULEURS.violet, echelle: "lin", bouton: "Voie lactée",
+    texte: "Notre galaxie a grandi en avalant des galaxies plus petites. Ses plus vieilles étoiles ont ≈ 13 milliards d'années. Sa dernière grande fusion, avec la galaxie Gaia-Enceladus, date d'il y a ≈ 10 milliards d'années ; ensuite, le disque où naîtra le Soleil se forme peu à peu. C'est aussi l'époque où l'Univers fabrique le plus d'étoiles.",
+    chiffres: "Plus vieilles étoiles : ≈ 13 milliards d'années · fusion avec Gaia-Enceladus : il y a ≈ 10 milliards d'années · pic de formation d'étoiles de l'Univers vers 3,5 milliards d'années" },
+  { id: "soleil", nom: "Naissance du Soleil", t: AGE - 4.57 * GA, couleur: COULEURS.ambre, echelle: "lin", bouton: "Soleil",
+    texte: "Le Soleil et ses planètes naissent dans un nuage de gaz et de poussières, enrichi par des générations d'étoiles mortes avant lui. Le fer de notre sang et le calcium de nos os ont été fabriqués dans ces étoiles. L'Univers avait déjà les deux tiers de son âge actuel.",
+    chiffres: "Il y a 4,57 milliards d'années · l'Univers avait ≈ 9,2 milliards d'années · dans l'année cosmique : début septembre" },
+  { id: "auj", nom: "Aujourd'hui", t: AGE, couleur: COULEURS.etoile, echelle: "lin", bouton: "Aujourd'hui",
+    texte: "L'Univers a 13,8 milliards d'années et continue de grandir. Depuis ≈ 6 milliards d'années, son expansion accélère, sous l'effet de ce qu'on appelle l'énergie sombre. La lumière du fond diffus s'est refroidie jusqu'à 2,7 K.",
+    chiffres: "13,8 milliards d'années · fond diffus à 2,725 K · Univers observable : ≈ 93 milliards d'années-lumière de diamètre" },
+];
+
+// ---------- Commandes ----------
+const tel = (ordi, telephone) => (innerWidth < 760 ? telephone : ordi); // 760 px : seuil de la mise en page téléphone
+const NS = 10000; // crans du curseur
+let lecture = false;
+function allerA(t, ech) {
+  if (ech && ech !== echelle) changerEchelle(ech);
+  S.regler("instant", Math.min(NS, Math.ceil(uDeT(t) * NS)));
+}
+function changerEchelle(ech) {
+  const t = tCur;
+  echelle = ech;
+  document.querySelector("#r-lin")?.setAttribute("aria-pressed", String(ech === "lin"));
+  document.querySelector("#r-log")?.setAttribute("aria-pressed", String(ech === "log"));
+  construire();
+  S.regler("instant", Math.round(uDeT(t) * NS));
+}
+function basculerLecture(on = !lecture) {
+  lecture = on;
+  if (lecture && S.state.instant >= NS) S.regler("instant", 0);
+  const b = document.querySelector("#r-lecture");
+  if (b) { b.setAttribute("aria-pressed", String(lecture)); b.textContent = lecture ? "Pause" : "Lecture"; }
+}
+
+const S = createSchema({
+  surtitre: "Support de formation · Cosmologie",
+  titre: "L'histoire de l'Univers",
+  sousTitre: "Modèle ΛCDM · Planck 2018 · 13,8 milliards d'années",
+  distanceMin: 1.5, distanceMax: 110,
+  commandes: [
+    { type: "curseur", id: "instant", label: "Instant", min: 0, max: NS, pas: 1, valeur: NS,
+      format: (v) => (echelle === "lin" && v === 0 ? "Big Bang" : duree(tDeU(v / NS))),
+      onInput: (v) => { tCur = tDeU(v / NS); majInstant(); } },
+    { type: "raccourcis", id: "echelle", label: "Échelle du temps", boutons: [
+      { id: "lin", label: "Linéaire", onClick: () => changerEchelle("lin") },
+      { id: "log", label: "Logarithmique", onClick: () => changerEchelle("log") },
+    ] },
+    { type: "raccourcis", id: "etapes", label: "Aller à", boutons: [
+      ...ETAPES.filter((e) => e.bouton).map((e) => ({ id: "e-" + e.id, label: e.bouton, onClick: () => { basculerLecture(false); allerA(e.aller ?? e.t, e.echelle); } })),
+      { id: "lecture", label: "Lecture", onClick: () => basculerLecture() },
+    ] },
+    { type: "bascule", id: "fond", label: "Lumière du fond diffus", actif: true, onChange: (v) => { photons.group.visible = v; } },
+    { type: "bascule", id: "calendrier", label: "Année-calendrier", actif: false, onChange: () => { construireRegle(); majCalendrier(); } },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", exacte: true, pos: () => tel([9.5, 9.5, 31], [57, 25, 52]), cible: () => tel([4.5, -0.6, 0], [1.5, -0.5, 0]) },
+    { id: "profil", label: "Profil", exacte: true, pos: () => tel([4, 0.4, 32], [0, 0.4, 92]), cible: () => tel([4, -0.4, 0], [0, -0.5, 0]) },
+    { id: "axe", label: "Depuis aujourd'hui", pos: [26, 3, 3.5], cible: [-2, 0, 0] },
+    { id: "coupe", label: "Coupe", exacte: true, suivre: true,
+      pos: () => { const x = X(tCur), d = Math.max(2.4, rayon(tCur) * 2.5); return [x + d * 0.75, d * 0.45, d * 0.6]; },
+      cible: () => [X(tCur), 0, 0] },
+  ],
+  apercu: [{ titre: "À cet instant" }, { titre: "Année cosmique" }],
+  intro: () => `
+    <div class="eyebrow">13,8 milliards d'années d'histoire</div>
+    <p>Le Big Bang n'est pas une explosion en un point : c'est l'état très chaud et très dense de <strong>tout</strong> l'Univers, il y a 13,8 milliards d'années. Le temps court le long du cône ; sa largeur montre l'Univers qui s'étire.</p>
+    ${legende([
+      { couleur: SEG[0], texte: "Les premières fractions de seconde : l'inflation, puis une soupe de particules d'où sortent les protons et les neutrons." },
+      { couleur: SEG[1], texte: "Entre 3 et 20 minutes : les premiers noyaux d'hélium. L'Univers compte ≈ 75 % d'hydrogène et ≈ 25 % d'hélium." },
+      { couleur: SEG[2], texte: "Jusqu'à 380 000 ans, un plasma opaque. Puis l'Univers devient transparent : c'est la lumière du fond diffus." },
+      { couleur: SEG[3], texte: "Les âges sombres : du gaz neutre, pas encore d'étoiles." },
+      { couleur: SEG[4], texte: "Vers 100 à 200 millions d'années, les premières étoiles s'allument et ionisent le gaz qui les entoure." },
+      { couleur: SEG[5], texte: "Les galaxies grandissent : la Voie lactée, puis le Soleil, il y a 4,6 milliards d'années." },
+    ])}
+    <p class="spec">En échelle linéaire, tout ce qui précède les premières étoiles tient dans la pointe du cône : l'échelle logarithmique déplie les premières minutes.</p>`,
+});
+
+// ---------- Paroi du cône (lumière des époques) ----------
+const NU = 320, NA = 64;
+const paroiGeo = new THREE.BufferGeometry();
+const pPos = new Float32Array(NU * NA * 3), pCol = new Float32Array(NU * NA * 3), pT = new Float64Array(NU);
+paroiGeo.setAttribute("position", new THREE.BufferAttribute(pPos, 3));
+paroiGeo.setAttribute("color", new THREE.BufferAttribute(pCol, 3));
+{
+  const idx = [];
+  for (let i = 0; i < NU - 1; i++) for (let j = 0; j < NA; j++) {
+    const a = i * NA + j, b = i * NA + (j + 1) % NA, c = a + NA, d = b + NA;
+    idx.push(a, c, b, b, c, d);
+  }
+  paroiGeo.setIndex(idx);
+}
+const paroi = new THREE.Mesh(paroiGeo, M.voile(0.9));
+paroi.frustumCulled = false;
+S.scene.add(paroi);
+
+// génératrices du cône : la pièce cliquable « L'Univers qui grandit »
+const cone = S.part("cone", "L'Univers qui grandit", {
+  texte: "Chaque tranche du cône représente tout l'Univers à un instant donné, et sa largeur la taille d'une même région qui s'étire avec l'espace. L'Univers n'a pas de bord et il est peut-être infini : on n'en montre qu'une portion. Les galaxies ne s'éloignent pas d'un centre : c'est l'espace entre elles qui grandit (voir <a class=\"voir\" href=\"../expansion-univers/\">L'expansion de l'Univers</a>). Le rayon suit le vrai calcul du modèle cosmologique, la lente expansion des débuts puis l'accélération récente.",
+  chiffres: "Univers ≈ 1 100 fois plus petit au fond diffus · 2 fois plus petit il y a ≈ 8 milliards d'années · expansion qui accélère depuis ≈ 6 milliards d'années",
+});
+const NG = 8;
+const generatrices = [];
+for (let k = 0; k < NG; k++) {
+  const m = S.add(cone, new THREE.Mesh(new THREE.BufferGeometry(), M.lumineux(0xc4d0e0, 0.35)));
+  generatrices.push(m);
+}
+
+// ---------- Particules : plasma, gaz neutre, premières étoiles, galaxies ----------
+const rnd = alea(20261129);
+const gauss = () => Math.sqrt(-2 * Math.log(rnd() + 1e-12)) * Math.cos(2 * Math.PI * rnd());
+const disque = () => { const r = Math.sqrt(rnd()) * 0.92, a = rnd() * 2 * Math.PI; return [r * Math.cos(a), r * Math.sin(a)]; };
+const AMAS = Array.from({ length: 34 }, () => disque());
+function nuage(n, tirerT, couleur, taille, amas) {
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    let [y, z] = amas ? AMAS[Math.floor(rnd() * AMAS.length)] : disque();
+    if (amas) { y += gauss() * 0.055; z += gauss() * 0.055; const r = Math.hypot(y, z); if (r > 0.94) { y *= 0.94 / r; z *= 0.94 / r; } }
+    const c = new THREE.Color(typeof couleur === "function" ? couleur() : couleur);
+    pts.push({ t: tirerT(), y, z, c });
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  geo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  const obj = new THREE.Points(geo, new THREE.PointsMaterial({ size: taille, map: textureHalo(), vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  obj.frustumCulled = false;
+  S.scene.add(obj);
+  return { pts, obj };
+}
+const logUni = (t0, t1) => () => 10 ** (Math.log10(t0) + rnd() * Math.log10(t1 / t0));
+const NUAGES = [
+  nuage(700, logUni(1e-5, T_CMB), () => [COULEURS.ambre, COULEURS.orange, COULEURS.corail][Math.floor(rnd() * 3)], 0.08, false),
+  nuage(260, logUni(T_CMB, 150 * MA), GRIS, 0.07, false),
+  nuage(360, logUni(100 * MA, 1.2 * GA), () => rnd() < 0.5 ? 0xffffff : COULEURS.froid, 0.11, true),
+  nuage(1500, () => 250 * MA + rnd() * (AGE - 250 * MA), () => rnd() < 0.55 ? COULEURS.violet : COULEURS.etoile, 0.15, true),
+];
+
+// ---------- Anneaux des étapes ----------
+const anneaux = ETAPES.map((e) => {
+  const p = S.part(e.id, e.nom, { texte: e.texte, chiffres: e.chiffres, etiquette: false });
+  const m = S.add(p, new THREE.Mesh(new THREE.BufferGeometry(), M.lumineux(e.couleur, 0.85)));
+  const lbl = S.label(e.nom, () => p.ancre, { partId: e.id, visible: () => p.montrer });
+  p.montrer = true;
+  return { e, p, m, lbl };
+});
+
+// ---------- Coupe à l'instant choisi ----------
+const coupe = S.part("coupe", "Coupe à l'instant choisi", { etiquette: false, texte: "", chiffres: "" });
+const disqueCoupe = S.add(coupe, mesh(new THREE.CircleGeometry(1, 72).rotateY(Math.PI / 2), M.lumineux(COULEURS.etoile, 0.18)));
+const bordCoupe = new THREE.LineLoop(
+  new THREE.BufferGeometry().setFromPoints(Array.from({ length: 96 }, (_, i) => new THREE.Vector3(0, Math.cos(i / 96 * 2 * Math.PI), Math.sin(i / 96 * 2 * Math.PI)))),
+  new THREE.LineBasicMaterial({ color: COULEURS.etoile, transparent: true, opacity: 0.9, depthWrite: false }));
+coupe.group.add(bordCoupe);
+const lblCoupe = S.label("", () => new THREE.Vector3(X(tCur), -rayon(tCur) - 0.15, 0).add(new THREE.Vector3(0, -0.35, 0)), { lumiere: true });
+lblCoupe.getPos = () => new THREE.Vector3(X(tCur), -rayon(tCur) - 0.55, 0);
+
+// ---------- Lumière du fond diffus ----------
+const photons = faisceau(0.45, 0.22, 64);
+S.scene.add(photons.group);
+
+// ---------- Règle graduée sous le cône ----------
+const regle = new THREE.LineSegments(new THREE.BufferGeometry(),
+  new THREE.LineBasicMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.45, depthWrite: false }));
+S.scene.add(regle);
+const graduations = [];
+const lblsRegle = Array.from({ length: 16 }, (_, i) => S.label("", () => new THREE.Vector3(graduations[i]?.x ?? 0, YR - 0.32, 0), { visible: () => i < graduations.length }));
+
+function construireRegle() {
+  const traits = [], g = [];
+  if (S.state.calendrier) {
+    let j = 0;
+    MOIS_COURT.forEach((m, k) => { const x = X(Math.max(j / 365 * AGE, TMIN)); traits.push([x, 0.25]); g.push({ x, texte: m }); j += JOURS[k]; });
+  } else if (echelle === "lin") {
+    for (let k = 0; k <= 13; k++) traits.push([X(k * GA), k % 2 ? 0.12 : 0.25]);
+    for (let k = 0; k <= 12; k += 2) g.push({ x: X(k * GA), texte: k === 12 ? "12 milliards d'années" : String(k) });
+  } else {
+    for (let d = -36; d <= 17; d++) traits.push([X(10 ** d), d % 10 ? 0.1 : 0.25]);
+    [[1e-30, "10⁻³⁰ s"], [1e-20, "10⁻²⁰ s"], [1e-10, "10⁻¹⁰ s"], [1, "1 s"], [AN, "1 an"], [1e3 * AN, "1 000 ans"], [1e6 * AN, "1 million d'années"], [1e9 * AN, "1 milliard d'années"]]
+      .forEach(([t, texte]) => { const x = X(t); traits.push([x, 0.25]); g.push({ x, texte }); });
+  }
+  // pas d'étiquettes qui se chevauchent
+  graduations.length = 0;
+  let dernier = -Infinity;
+  const ecart = S.state.calendrier || echelle === "lin" ? 0.9 : 1.9;
+  for (const q of g) if (q.x - dernier >= ecart) { graduations.push(q); dernier = q.x; }
+  graduations.forEach((q, i) => { lblsRegle[i].el.textContent = q.texte; });
+  const pts = [new THREE.Vector3(X0, YR, 0), new THREE.Vector3(X0 + L, YR, 0)];
+  for (const [x, h] of traits) pts.push(new THREE.Vector3(x, YR, 0), new THREE.Vector3(x, YR + h, 0));
+  regle.geometry.dispose();
+  regle.geometry = new THREE.BufferGeometry().setFromPoints(pts);
+}
+
+// ---------- Construction (à chaque changement d'échelle) ----------
+function construire() {
+  // paroi
+  for (let i = 0; i < NU; i++) {
+    const u = i / (NU - 1), t = tDeU(u), x = X0 + L * u, r = rayon(t);
+    pT[i] = t;
+    for (let j = 0; j < NA; j++) {
+      const a = j / NA * 2 * Math.PI, k = (i * NA + j) * 3;
+      pPos[k] = x; pPos[k + 1] = r * Math.cos(a); pPos[k + 2] = r * Math.sin(a);
+    }
+  }
+  paroiGeo.attributes.position.needsUpdate = true;
+  paroiGeo.computeBoundingSphere();
+  // génératrices
+  generatrices.forEach((m, k) => {
+    const a = (k + 0.5) / NG * 2 * Math.PI, pts = [];
+    for (let i = 0; i < NU; i += 4) { const t = pT[i], r = rayon(t) + 0.005; pts.push(new THREE.Vector3(X(t), r * Math.cos(a), r * Math.sin(a))); }
+    pts.push(new THREE.Vector3(X0 + L, (RMAX + 0.005) * Math.cos(a), (RMAX + 0.005) * Math.sin(a)));
+    m.geometry.dispose();
+    m.geometry = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 160, 0.018, 5, false);
+  });
+  cone.ancre.set(X0 + L * 0.8, rayon(tDeU(0.8)) + 0.25, 0);
+  // particules
+  for (const n of NUAGES) {
+    const P = n.obj.geometry.attributes.position;
+    n.pts.forEach((p, i) => { const r = rayon(p.t); p.x = X(p.t); P.setXYZ(i, p.x, p.y * r, p.z * r); });
+    P.needsUpdate = true;
+  }
+  // anneaux et étiquettes (sans chevauchement : le Big Bang, puis de la plus récente à la plus ancienne)
+  const gardees = [];
+  for (const A of [anneaux[0], ...anneaux.slice(1).reverse()]) {
+    const x = X(A.e.t), r = rayon(A.e.t);
+    A.m.geometry.dispose();
+    A.m.geometry = axeX(new THREE.TorusGeometry(r + 0.03, 0.028 + 0.012 * r / RMAX, 8, 96).rotateX(Math.PI / 2));
+    A.m.position.x = x;
+    A.p.ancre.set(x, r + 0.18, 0);
+    A.p.montrer = gardees.every((g) => Math.abs(g - x) >= 0.75);
+    A.m.visible = A.p.montrer || A.e.id === "fond";
+    if (A.p.montrer) gardees.push(x);
+  }
+  construireRegle();
+}
+
+// ---------- Mise à jour à chaque changement d'instant ----------
+const cTmp = new THREE.Color();
+let derniereFiche = 0;
+function majInstant() {
+  const xc = X(tCur), rc = rayon(tCur), uc = uDeT(tCur);
+  // paroi : le passé éclairé, le futur estompé
+  for (let i = 0; i < NU; i++) {
+    couleurEpoque(pT[i], cTmp);
+    const k = pT[i] <= tCur ? 1 : 0.22;
+    for (let j = 0; j < NA; j++) { const q = (i * NA + j) * 3; pCol[q] = cTmp.r * k; pCol[q + 1] = cTmp.g * k; pCol[q + 2] = cTmp.b * k; }
+  }
+  paroiGeo.attributes.color.needsUpdate = true;
+  // particules : seulement ce qui existe déjà, plus vif près de la coupe
+  for (const n of NUAGES) {
+    const C = n.obj.geometry.attributes.color;
+    n.pts.forEach((p, i) => {
+      const k = p.t > tCur ? 0 : Math.abs(uDeT(p.t) - uc) < 0.012 ? 1.8 : 1;
+      C.setXYZ(i, p.c.r * k, p.c.g * k, p.c.b * k);
+    });
+    C.needsUpdate = true;
+  }
+  // coupe
+  // (la position du groupe d'une pièce est gérée par schema.js : on déplace ses objets)
+  disqueCoupe.position.x = bordCoupe.position.x = xc;
+  disqueCoupe.scale.set(1, rc, rc);
+  bordCoupe.scale.set(1, rc, rc);
+  couleurEpoque(tCur, cTmp);
+  const m = Math.max(cTmp.r, cTmp.g, cTmp.b) || 1;
+  disqueCoupe.material.color.copy(cTmp).multiplyScalar(1 / m);
+  coupe.ancre.set(xc, rc, 0);
+  lblCoupe.el.textContent = echelle === "lin" && S.state.instant === 0 ? "Big Bang" : duree(tCur);
+  // lumière du fond diffus : du fond diffus jusqu'à l'instant choisi, de plus en plus rougie
+  if (tCur <= T_CMB * 1.01) photons.poser([]);
+  else {
+    const u0 = uDeT(T_CMB), n = 40, liste = [];
+    for (let k = 0; k < 8; k++) {
+      const a = (k + 0.25) / 8 * 2 * Math.PI, pts = [], cols = [];
+      for (let i = 0; i <= n; i++) {
+        const u = u0 + (uc - u0) * i / n, t = tDeU(u), r = rayon(t) * 0.93;
+        pts.push([X0 + L * u, r * Math.cos(a), r * Math.sin(a)]);
+        if (i < n) cols.push(_c1.setHex(COULEURS.orange).lerp(_c2.setHex(COULEURS.rouge), i / n).getHex());
+      }
+      liste.push({ pts, cols });
+    }
+    photons.poser(liste);
+  }
+  // fiche de la coupe
+  const ep = epoque(tCur);
+  coupe.texte = ep.texte;
+  coupe.chiffres = `Âge : ${lblCoupe.el.textContent} · Température : ${temperature(tCur)} · Taille : ${taille(tCur)}`;
+  const now = performance.now();
+  if (S.state.selected === "coupe" && now - derniereFiche > 300) { derniereFiche = now; S.refreshInfo(); }
+  majCalendrier();
+}
+
+// ---------- Encarts ----------
+function preparer(cv, ratio) {
+  const dpr = Math.min(devicePixelRatio, 2), W = cv.clientWidth, H = Math.round(W * ratio);
+  if (!W) return null;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  return { ctx, W, H };
+}
+const rgba = (hex, a) => { const c = new THREE.Color(hex); return `rgba(${Math.round(c.r * 255)},${Math.round(c.g * 255)},${Math.round(c.b * 255)},${a})`; };
+// points de base de l'encart (unités du disque), regroupés peu à peu en amas
+const rA = alea(4242);
+const BASE = (() => {
+  const centres = Array.from({ length: 14 }, () => { const r = Math.sqrt(rA()) * 0.78, a = rA() * 2 * Math.PI; return [r * Math.cos(a), r * Math.sin(a)]; });
+  return Array.from({ length: 230 }, (_, i) => {
+    const r = Math.sqrt(rA()) * 0.97, a = rA() * 2 * Math.PI, c = centres[i % centres.length];
+    const g = () => Math.sqrt(-2 * Math.log(rA() + 1e-9)) * Math.cos(2 * Math.PI * rA());
+    return { u: [r * Math.cos(a), r * Math.sin(a)], c: [c[0] + g() * 0.06, c[1] + g() * 0.06], j: rA() * 6.28, k: i % centres.length };
+  });
+})();
+const CENTRES = Array.from(new Set(BASE.map((b) => b.k))).map((k) => BASE.find((b) => b.k === k).c);
+const lisse = (x) => (x <= 0 ? 0 : x >= 1 ? 1 : x * x * (3 - 2 * x));
+
+function dessinerInstant(time) {
+  const ap = S.apercus[0], c = preparer(ap.canvas, 0.78);
+  if (!c) return;
+  const { ctx, W, H } = c, cx = W / 2, cy = H / 2, R = Math.min(W, H) * 0.45;
+  const lt = Math.log10(Math.max(tCur, TMIN)), t = tCur;
+  const P = (b, k) => { const x = b.u[0] + (b.c[0] - b.u[0]) * k, y = b.u[1] + (b.c[1] - b.u[1]) * k; return [cx + x * R, cy + y * R]; };
+  const point = (x, y, r, col) => { ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, y, r, 0, 2 * Math.PI); ctx.fill(); };
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, 2 * Math.PI); ctx.clip();
+  // fond : la lueur de l'époque
+  couleurEpoque(t, cTmp);
+  const m = Math.max(cTmp.r, cTmp.g, cTmp.b) || 1, lum = t < T_CMB * 1.05 ? 0.55 : 0.12;
+  const grad = ctx.createRadialGradient(cx, cy, 0, cx, cy, R);
+  grad.addColorStop(0, rgba(cTmp.clone().multiplyScalar(1 / m).getHex(), lum));
+  grad.addColorStop(1, rgba(cTmp.clone().multiplyScalar(1 / m).getHex(), lum * 0.6));
+  ctx.fillStyle = "#070b14"; ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+  const bouge = (b, amp) => [Math.cos(time * 2 + b.j) * amp, Math.sin(time * 2.3 + b.j) * amp];
+  if (t <= TINF) {
+    // fluctuations quantiques étirées
+    BASE.forEach((b, i) => { if (i % 3) return; const [x, y] = P(b, 0); point(x, y, R * 0.12, rgba(i % 2 ? 0xffffff : 0x000000, 0.06)); });
+  } else if (t < 1e-5) {
+    // soupe de quarks (charges de couleur) et de lumière
+    const QC = [COULEURS.rouge, COULEURS.vert, COULEURS.bleu];
+    BASE.forEach((b, i) => { const [x, y] = P(b, 0), [dx, dy] = bouge(b, 3); point(x + dx, y + dy, 1.7, css(QC[i % 3])); });
+  } else if (t < T_CMB * 0.97) {
+    // protons, neutrons, puis noyaux d'hélium ; électrons libres et lumière qui rebondit
+    const fHe = lisse((t - 180) / 1020);
+    BASE.forEach((b, i) => {
+      const [x0, y0] = P(b, 0), [dx, dy] = bouge(b, t < 1200 ? 2.5 : 1.5), x = x0 + dx, y = y0 + dy;
+      const he = i % 13 === 0 && (i / 13) / (BASE.length / 13) < fHe;
+      if (he) { point(x - 1.6, y - 1.6, 1.9, css(COULEURS.corail)); point(x + 1.6, y + 1.6, 1.9, css(COULEURS.corail)); point(x + 1.6, y - 1.6, 1.9, "#cfd6e4"); point(x - 1.6, y + 1.6, 1.9, "#cfd6e4"); }
+      else if (i % 7 === 0 && fHe < 1 && !(i % 13 === 0)) point(x, y, 2, "#cfd6e4");
+      else point(x, y, 2, css(COULEURS.corail));
+      if (t > 1200 && i % 2 === 0) point(x + 4, y - 3, 0.9, "#ffffff");
+    });
+    // la lumière rebondit sans cesse (marche au hasard)
+    const r2 = alea(1 + Math.floor(time * 3));
+    ctx.strokeStyle = rgba(COULEURS.etoile, 0.55); ctx.lineWidth = 1;
+    for (let k = 0; k < 22; k++) {
+      let x = cx + (r2() * 2 - 1) * R, y = cy + (r2() * 2 - 1) * R;
+      ctx.beginPath(); ctx.moveTo(x, y);
+      for (let s = 0; s < 5; s++) { const a = r2() * 2 * Math.PI; x += Math.cos(a) * R * 0.07; y += Math.sin(a) * R * 0.07; ctx.lineTo(x, y); }
+      ctx.stroke();
+    }
+  } else {
+    // atomes neutres qui se regroupent peu à peu en amas
+    const k = Math.pow(lisse((lt - 13.1) / (17.2 - 13.1)), 0.7);
+    BASE.forEach((b) => { const [x, y] = P(b, k); point(x, y, 1.3, rgba(0x8d96ad, t < 1 * GA ? 0.9 : 0.45)); });
+    // la lumière du fond diffus file en ligne droite, de plus en plus rouge et faible
+    const f = Math.max(0, 1 - (lt - 13.08) / 1.5);
+    if (f > 0) {
+      ctx.strokeStyle = rgba(COULEURS.corail, 0.5 * f); ctx.lineWidth = 1;
+      for (let i = 0; i < 16; i++) {
+        const a = i * 2.4, d = ((time * 0.25 + i * 0.13) % 1) * 2 * R;
+        const x = cx + Math.cos(a) * (d - R), y = cy + Math.sin(a) * (d - R);
+        ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + Math.cos(a) * R * 0.25, y + Math.sin(a) * R * 0.25); ctx.stroke();
+      }
+    }
+    // bulles de gaz ionisé (réionisation)
+    const fb = lisse((lt - 15.5) / (16.5 - 15.5));
+    const ab = 0.13 * (1 - lisse((lt - 16.5) / 0.4));
+    if (lt > 15.5 && ab > 0.003) {
+      ctx.fillStyle = rgba(COULEURS.froid, ab);
+      for (const ce of CENTRES) { ctx.beginPath(); ctx.arc(cx + ce[0] * R, cy + ce[1] * R, R * (0.04 + 0.4 * fb), 0, 2 * Math.PI); ctx.fill(); }
+    }
+    // premières étoiles puis galaxies, au cœur des amas
+    if (lt > 15.5) {
+      const nb = Math.round(CENTRES.length * lisse((lt - 15.5) / 0.5));
+      CENTRES.slice(0, nb).forEach((ce, i) => {
+        const x = cx + ce[0] * R, y = cy + ce[1] * R;
+        if (t < 1 * GA) { point(x, y, 2.2, "#ffffff"); point(x + 4, y + 2, 1.4, css(COULEURS.froid)); }
+        else {
+          const s = 2.5 + 4 * lisse((t - GA) / (AGE - GA));
+          ctx.save(); ctx.translate(x, y); ctx.rotate(i * 1.3);
+          const gg = ctx.createRadialGradient(0, 0, 0, 0, 0, s * 2.2);
+          gg.addColorStop(0, rgba(COULEURS.etoile, 0.95)); gg.addColorStop(0.35, rgba(COULEURS.violet, 0.6)); gg.addColorStop(1, rgba(COULEURS.violet, 0));
+          ctx.fillStyle = gg; ctx.scale(1, 0.45); ctx.beginPath(); ctx.arc(0, 0, s * 2.2, 0, 2 * Math.PI); ctx.fill();
+          ctx.restore();
+          BASE.forEach((b) => { if (b.k === i && b.j < 1.2) { const [px, py] = P(b, 1); point(px, py, 1.4, rgba(COULEURS.violet, 0.8)); } });
+        }
+      });
+    }
+  }
+  ctx.restore();
+  ctx.strokeStyle = rgba(COULEURS.etoile, 0.45); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(cx, cy, R, 0, 2 * Math.PI); ctx.stroke();
+}
+let legendeInstant = "";
+function legendeCoupe() {
+  const ep = epoque(tCur);
+  const html = `<h2>${ep.nom}</h2><p>${ep.texte}</p>
+    <p class="spec">Âge : ${lblCoupe.el.textContent}<br>Température : ${temperature(tCur)}<br>Taille : ${taille(tCur)}</p>`;
+  if (html !== legendeInstant) { S.apercus[0].legende.innerHTML = html; legendeInstant = html; }
+}
+
+let legendeCal = "";
+function majCalendrier() {
+  const ap = S.apercus[1];
+  ap.el.style.display = S.state.calendrier ? "" : "none";
+  if (!S.state.calendrier) return;
+  const c = preparer(ap.canvas, 0.8);
+  if (c) {
+    const { ctx, W, H } = c, cx = W / 2, cy = H / 2 + 2, R = Math.min(W, H) * 0.36;
+    const ang = (f) => -Math.PI / 2 + f * 2 * Math.PI;
+    let j = 0;
+    MOIS.forEach((mo, k) => {
+      const a0 = ang(j / 365), a1 = ang((j + JOURS[k]) / 365);
+      ctx.strokeStyle = k % 2 ? "rgba(196,208,224,0.25)" : "rgba(196,208,224,0.5)"; ctx.lineWidth = 7;
+      ctx.beginPath(); ctx.arc(cx, cy, R, a0 + 0.01, a1 - 0.01); ctx.stroke();
+      const am = (a0 + a1) / 2;
+      ctx.fillStyle = "#c4d0e0"; ctx.font = "11px Arial"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(mo[0].toUpperCase(), cx + Math.cos(am) * (R + 15), cy + Math.sin(am) * (R + 15));
+      j += JOURS[k];
+    });
+    const f = Math.min(tCur / AGE, 1);
+    // époques passées en couleur sur l'anneau
+    ctx.strokeStyle = css(COULEURS.ambre); ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(cx, cy, R - 7, ang(0), ang(f)); ctx.stroke();
+    for (const ev of EVENEMENTS) {
+      const a = ang(ev.t / AGE), passe = ev.t <= tCur;
+      ctx.fillStyle = passe ? css(COULEURS.etoile) : "rgba(196,208,224,0.35)";
+      ctx.beginPath(); ctx.arc(cx + Math.cos(a) * R, cy + Math.sin(a) * R, 2.6, 0, 2 * Math.PI); ctx.fill();
+    }
+    ctx.strokeStyle = css(COULEURS.ambre); ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx + Math.cos(ang(f)) * (R - 2), cy + Math.sin(ang(f)) * (R - 2)); ctx.stroke();
+    point2(ctx, cx, cy);
+  }
+  const date = dateCal(tCur);
+  const html = `<h2>${date}</h2>
+    <p class="spec">1 jour = 37,8 millions d'années · 1 seconde = 437 ans</p>
+    <p>${EVENEMENTS.map((ev) => `<span style="color:${ev.t <= tCur ? "#f6f9fd" : "rgba(196,208,224,0.55)"}">${ev.nom} : ${dateCal(ev.t).replace(/ \d+ s$/, "")}</span>`).join("<br>")}</p>`;
+  if (html !== legendeCal) { ap.legende.innerHTML = html; legendeCal = html; }
+}
+function point2(ctx, x, y) { ctx.fillStyle = css(COULEURS.ambre); ctx.beginPath(); ctx.arc(x, y, 3, 0, 2 * Math.PI); ctx.fill(); }
+
+// ---------- Animation ----------
+let dessinA = 0;
+S.onFrame(({ dt, time }) => {
+  if (lecture && S.state.anim) {
+    const v = Math.min(NS, S.state.instant + dt * NS / 40);
+    S.regler("instant", Math.round(v * 1000) / 1000);
+    if (v >= NS) basculerLecture(false);
+  }
+  photons.animer(time, 3);
+  // anneau sélectionné plus lumineux
+  for (const A of anneaux) A.m.material.opacity = S.state.selected === A.e.id || S.state.hovered === A.e.id ? 1 : 0.7;
+  for (const g of generatrices) g.material.opacity = S.state.selected === "cone" || S.state.hovered === "cone" ? 0.85 : 0.3;
+  disqueCoupe.material.opacity = S.state.selected === "coupe" || S.state.hovered === "coupe" ? 0.35 : 0.16;
+  dessinA += dt;
+  if (dessinA > 1 / 30) { dessinA = 0; dessinerInstant(time); legendeCoupe(); }
+});
+
+construire();
+S.start();
+document.querySelector("#r-lin").setAttribute("aria-pressed", "true");
+majCalendrier();
+</script>
+</body>
+</html>
