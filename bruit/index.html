@@ -1,0 +1,466 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Le bruit en astrophoto</title>
+<meta name="description" content="Schéma 3D interactif du bruit en astrophotographie : bruit photonique, fond de ciel, signal thermique, bruit de lecture, rapport signal sur bruit et empilement.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, textureHalo, alea, css, legende } from "../commun/schema.js";
+
+// ---------- Échelle ----------
+// Schéma de principe, sans échelle réelle. À gauche, un pixel agrandi (puits de 3 × 3 × 5 unités) ;
+// au centre, une zone de 24 × 16 pixels (une colonne par pixel, pas de 0,42 unité) ; à droite, la pile des poses.
+// Les grandeurs sont en électrons (e⁻) comptés par pixel. Exemple : lunette 80/480 (f/6), caméra IMX571 (pixel 3,76 µm,
+// 1,6″ par pixel), nébuleuse faible donnant 0,28 e⁻/s par pixel, soit ≈ 22,5 mag par seconde d'arc carrée.
+
+const OBJET = 0.28; // signal de la nébuleuse au centre de la zone (e⁻/s par pixel)
+const CAMERAS = {
+  froide: { nom: "Caméra refroidie IMX571", court: "IMX571 refroidie", bouton: "Refroidie IMX571", lecture: 1.5, d0: 0.0022, t0: -10, tDefaut: -10 },
+  apn: { nom: "APN non refroidi", court: "APN", bouton: "APN", lecture: 4, d0: 0.15, t0: 24, tDefaut: 24 },
+};
+const CIELS = {
+  rural: { nom: "ciel rural", bouton: "Rural", flux: 0.5 },
+  peri: { nom: "ciel périurbain", bouton: "Périurbain", flux: 2.2 },
+  ville: { nom: "ciel de ville", bouton: "Ville", flux: 9 },
+};
+const COUL = { objet: COULEURS.ambre, ciel: COULEURS.orange, thermique: COULEURS.corail, lecture: COULEURS.froid };
+const st = { cam: "froide", ciel: "peri" };
+
+const v = (x, d = 1) => x.toFixed(d).replace(".", ",");
+const ent = (x) => Math.round(x).toLocaleString("fr-FR");
+const nb = (x) => (x >= 10 ? ent(x) : x === 0 ? "0" : String(Number(x.toPrecision(2))).replace(".", ","));
+const temp = (t) => (t < 0 ? "−" + -t : t > 0 ? "+" + t : "0") + " °C";
+function duree(s) {
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  const h = Math.floor(s / 3600), m = Math.round((s - h * 3600) / 60);
+  return m ? `${h} h ${String(m).padStart(2, "0")}` : `${h} h`;
+}
+function gauss() {
+  const u = Math.max(Math.random(), 1e-12), w = Math.random();
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * w);
+}
+
+// ---------- Bilan du bruit ----------
+function bilan() {
+  const s = S.state, cam = CAMERAS[st.cam], t = s.pose, N = s.poses;
+  const courant = cam.d0 * 2 ** ((s.temp - cam.t0) / 6);   // double tous les 6 °C
+  const flux = CIELS[st.ciel].flux;
+  const Sg = OBJET * t;
+  const B = s.ciel ? flux * t : 0;
+  const D = s.thermique ? courant * t : 0;
+  const R = s.lecture ? cam.lecture : 0;
+  const vObj = s.photonique ? Sg : 0;
+  const variance = vObj + B + D + R * R;
+  const s1 = Math.sqrt(variance);
+  const snr1 = s1 > 0 ? Sg / s1 : Infinity;
+  return { cam, t, N, courant, flux, Sg, B, D, R, vObj, variance, s1, snr1, snrN: snr1 * Math.sqrt(N),
+    tmin: (10 * cam.lecture ** 2) / flux, total: t * N };
+}
+const snrTxt = (x) => (isFinite(x) ? (x >= 10 ? ent(x) : v(x)) : "infini");
+
+// Sur ordinateur, l'encart occupe la droite de l'écran : les vues d'ensemble visent un point décalé vers la droite.
+const decale = (ecart, cibleOrdi) => {
+  const tel = innerWidth < 760, c = tel ? [-0.6, cibleOrdi[1] + 3.5, cibleOrdi[2]] : cibleOrdi;
+  return c.map((x, i) => x + ecart[i] * (tel ? 2.2 : 1));
+};
+
+// ---------- Géométrie ----------
+const XW = -6.6;                 // centre du pixel agrandi
+const LW = 3, HW = 5, EPW = 0.08; // largeur, hauteur, épaisseur des parois du puits
+const Y0 = 0.35;                 // fond du puits (dessus du substrat)
+const NX = 24, NZ = 16, PAS = 0.36, XG = 1.2; // grille : colonnes, rangées, pas, centre
+const IC = 12, JC = 8;           // pixel central (celui que l'on agrandit à gauche)
+const H0 = 1.0, HS = 2.2;        // hauteur du fond de ciel, hauteur de la nébuleuse (grille étirée)
+const XP = 6.0, ZP = 4.6;                 // pile des poses
+
+const S = createSchema({
+  surtitre: "Support de formation · Astrophotographie",
+  titre: "Le bruit",
+  sousTitre: "Exemple : lunette 80/480 · caméra IMX571 · nébuleuse faible",
+  commandes: [
+    { type: "raccourcis", id: "cams", label: "Caméra", boutons: Object.entries(CAMERAS).map(([id, c]) => ({ id: "ca-" + id, label: c.bouton, onClick: () => choisirCamera(id) })) },
+    { type: "raccourcis", id: "ciels", label: "Ciel", boutons: Object.entries(CIELS).map(([id, c]) => ({ id: "ci-" + id, label: c.bouton, onClick: () => { st.ciel = id; maj(); } })) },
+    { type: "curseur", id: "temp", label: "Température du capteur", min: -20, max: 30, pas: 1, valeur: -10, format: temp, onInput: () => maj() },
+    { type: "curseur", id: "pose", label: "Durée d'une pose", min: 10, max: 600, pas: 10, valeur: 180, format: (x) => `${x} s`, onInput: () => maj() },
+    { type: "curseur", id: "poses", label: "Nombre de poses", min: 1, max: 120, pas: 1, valeur: 1, format: (n) => String(n), onInput: () => maj() },
+    { type: "bascule", id: "photonique", label: "Bruit de l'objet", actif: true, onChange: () => maj() },
+    { type: "bascule", id: "ciel", label: "Fond de ciel", actif: true, onChange: () => maj() },
+    { type: "bascule", id: "thermique", label: "Thermique", actif: true, onChange: () => maj() },
+    { type: "bascule", id: "lecture", label: "Lecture", actif: true, onChange: () => maj() },
+    { type: "bascule", id: "photons", label: "Photons", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => decale([4, 15, 32], [3.4, 1.2, 0.6]), cible: () => decale([0, 0, 0], [3.4, 1.2, 0.6]) },
+    { id: "dessus", label: "Dessus", pos: () => decale([0, 36, 1.5], [3.6, 0, 0.8]), cible: () => decale([0, 0, 0], [3.6, 0, 0.8]) },
+    { id: "pixel", label: "Un pixel", pos: [XW + 8.5, 7.5, 13.5], cible: [XW + 1.6, 2.6, 0], fov: 34 },
+    { id: "profil", label: "Profil", pos: [XG + 2.6, 4.2, 23], cible: [XG + 2.6, 1.4, 0], fov: 30 },
+  ],
+  apercu: { titre: "Image simulée" },
+  distanceMax: 110,
+  intro: () => {
+    const b = bilan();
+    return `
+    <div class="eyebrow">D'où vient le bruit</div>
+    ${legende([
+      { couleur: COUL.objet, texte: "Les photons de la nébuleuse arrivent au hasard : leur nombre change d'une pose à l'autre. C'est le bruit photonique." },
+      { couleur: COUL.ciel, texte: "Le fond de ciel ajoute ses propres photons à chaque pixel, et leur bruit avec." },
+      { couleur: COUL.thermique, texte: "La chaleur du capteur libère des électrons parasites : le signal thermique." },
+      { couleur: COUL.lecture, texte: "La lecture du pixel ajoute une petite erreur, une fois par pose : le bruit de lecture." },
+    ])}
+    <p>Coupez une source pour voir ce qu'elle pèse. Augmentez le nombre de poses pour voir la nébuleuse sortir du bruit.</p>
+    <p class="spec">Bruit = √(objet + ciel + thermique + lecture²) · ici ${nb(b.s1)} e⁻ pour ${nb(b.Sg)} e⁻ de signal · empiler N poses multiplie le signal/bruit par √N</p>`;
+  },
+});
+
+function choisirCamera(id) {
+  st.cam = id;
+  S.regler("temp", CAMERAS[id].tDefaut); // appelle maj()
+}
+
+// ---------- Pixel agrandi (puits) ----------
+const photosite = S.part("photosite", "Photosite", {
+  ancre: [XW - LW / 2, HW + Y0 + 0.2, -LW / 2],
+  texte: "Chaque pixel est un petit puits qui accumule les électrons libérés par la lumière pendant la pose. À la fin, on compte ces électrons. Photons de l'objet, photons du ciel et électrons thermiques s'y mélangent : le pixel ne sait pas d'où vient chacun d'eux.",
+  chiffres: "IMX571 : pixel de 3,76 µm · puits plein ≈ 50 000 e⁻ · rendement ≈ 80 % (8 photons sur 10 comptés)",
+});
+{
+  S.add(photosite, mesh(new THREE.BoxGeometry(LW + 0.2, Y0, LW + 0.2), M.silicium(), XW, Y0 / 2, 0));
+  for (const [dx, dz, w, d] of [[-1, 0, EPW, LW], [1, 0, EPW, LW], [0, -1, LW, EPW], [0, 1, LW, EPW]]) {
+    S.add(photosite, mesh(new THREE.BoxGeometry(w, HW, d), M.silicium(), XW + dx * (LW - EPW) / 2, Y0 + HW / 2, dz * (LW - EPW) / 2));
+  }
+  // arêtes du puits, pour bien lire sa forme
+  const g = new THREE.EdgesGeometry(new THREE.BoxGeometry(LW, HW + Y0, LW));
+  const aretes = new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color: 0x9fb0cc, transparent: true, opacity: 0.35 }));
+  aretes.position.set(XW, (HW + Y0) / 2, 0);
+  photosite.group.add(aretes);
+}
+// couches d'électrons dans le puits : thermique au fond, puis ciel, puis objet
+const pObjet = S.part("objet", "Signal de l'objet", { ancre: [XW + LW / 2, 3, LW / 2] });
+const pCiel = S.part("ciel", "Fond de ciel", { ancre: [XW + LW / 2, 1.5, LW / 2] });
+const pTherm = S.part("thermique", "Signal thermique", { ancre: [XW - LW / 2, 0.6, LW / 2] });
+const LI = LW - 2 * EPW - 0.04;
+const couche = (p, c) => S.add(p, mesh(new THREE.BoxGeometry(LI, 1, LI), M.lumineux(c, 0.55), XW, 0, 0));
+const cObjet = couche(pObjet, COUL.objet), cCiel = couche(pCiel, COUL.ciel), cTherm = couche(pTherm, COUL.thermique);
+// bande ± 1 bruit autour du niveau moyen, et niveau effectivement lu sur la pose en cours
+const bande = mesh(new THREE.BoxGeometry(LI + 0.06, 1, LI + 0.06), M.lumineux(COULEURS.etoile, 0.16), XW, 0, 0);
+const lu = mesh(new THREE.BoxGeometry(LW + 0.3, 0.035, LW + 0.3), M.lumineux(COULEURS.etoile, 0.95), XW, 0, 0);
+S.scene.add(bande, lu);
+
+// étage de lecture sous le pixel
+const pLecture = S.part("lecture", "Lecture", { ancre: [XW + 1.2, -0.75, 1.2] });
+{
+  S.add(pLecture, mesh(new THREE.BoxGeometry(2.2, 0.55, 2.2), M.noir(), XW, -0.42, 0));
+  for (let k = 0; k < 4; k++) S.add(pLecture, mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.5, 10), M.alu(), XW - 0.75 + k * 0.5, -0.95, 1.1));
+  S.add(pLecture, mesh(new THREE.BoxGeometry(0.5, 0.06, 0.5), M.alu(), XW, -0.12, 0));
+}
+// témoin du bruit de lecture : un petit voyant qui scintille sous le pixel
+const voyant = new THREE.Sprite(new THREE.SpriteMaterial({ map: textureHalo(), color: COUL.lecture, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+voyant.position.set(XW, -0.42, 1.16); S.scene.add(voyant);
+
+// ---------- Zone de l'image (grille de colonnes) ----------
+const pGrille = S.part("grille", "Zone de l'image", { ancre: [XG + NX * PAS / 2, 0.6, -NZ * PAS / 2] });
+const NPIX = NX * NZ;
+const forme = new Float32Array(NPIX); // forme de la nébuleuse : 1 au pixel central
+{
+  for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) {
+    const a = ((i - IC) ** 2 + (j - JC) ** 2) / (2 * 2.6 ** 2);
+    const b = ((i - IC - 5) ** 2 + (j - JC + 3) ** 2) / (2 * 1.7 ** 2);
+    forme[j * NX + i] = Math.exp(-a) + 0.45 * Math.exp(-b);
+  }
+  const m = forme[JC * NX + IC];
+  for (let k = 0; k < NPIX; k++) forme[k] /= m;
+}
+const colonnes = new THREE.InstancedMesh(new THREE.BoxGeometry(PAS * 0.82, 1, PAS * 0.82).translate(0, 0.5, 0), M.peinture(), NPIX);
+S.add(pGrille, colonnes);
+S.add(pGrille, mesh(new THREE.BoxGeometry(NX * PAS + 0.3, 0.08, NZ * PAS + 0.3), M.noir(), XG, -0.04, 0));
+const hDepart = new Float32Array(NPIX), hCible = new Float32Array(NPIX), hAct = new Float32Array(NPIX).fill(H0);
+const posCol = (i, j) => [XG + (i - (NX - 1) / 2) * PAS, (j - (NZ - 1) / 2) * PAS];
+const mat4 = new THREE.Matrix4(), cTmp = new THREE.Color(), cBas = new THREE.Color(0x2c3442), cHaut = new THREE.Color(COULEURS.etoile);
+function poserColonnes() {
+  for (let j = 0; j < NZ; j++) for (let i = 0; i < NX; i++) {
+    const k = j * NX + i, [x, z] = posCol(i, j), h = hAct[k];
+    mat4.makeScale(1, h, 1).setPosition(x, 0, z);
+    colonnes.setMatrixAt(k, mat4);
+    cTmp.copy(cBas).lerp(cHaut, Math.min(1, Math.max(0, (h - 0.3) / (H0 + HS + 0.4))) ** 1.4);
+    colonnes.setColorAt(k, cTmp);
+  }
+  colonnes.instanceMatrix.needsUpdate = true;
+  colonnes.instanceColor.needsUpdate = true;
+}
+poserColonnes();
+
+// ---------- Pile des poses ----------
+const pPile = S.part("empilement", "Empilement", { ancre: [XP + 1.2, 0.5, ZP + 0.8] });
+const PL = 2.4, PP = 1.6, NMAX = 16;
+const cvPose = document.createElement("canvas"); cvPose.width = 96; cvPose.height = 64;
+const texPose = new THREE.CanvasTexture(cvPose); texPose.colorSpace = THREE.SRGBColorSpace;
+const plaques = [];
+{
+  const geo = new THREE.BoxGeometry(PL, 0.035, PP);
+  for (let k = 0; k < NMAX; k++) {
+    const mat = M.peinture(); mat.map = texPose; mat.color.set(0xffffff); mat.roughness = 0.6;
+    const p = S.add(pPile, mesh(geo, mat, XP, 0.1 + k * 0.14, ZP));
+    p.rotation.y = (k % 3 - 1) * 0.04;
+    plaques.push(p);
+  }
+}
+
+// ---------- Photons qui tombent dans le puits, électrons thermiques ----------
+const NPH = 40;
+const geoPh = new THREE.BufferGeometry();
+geoPh.setAttribute("position", new THREE.BufferAttribute(new Float32Array(NPH * 3), 3));
+geoPh.setAttribute("color", new THREE.BufferAttribute(new Float32Array(NPH * 3), 3));
+const photons = new THREE.Points(geoPh, new THREE.PointsMaterial({ size: 0.38, map: textureHalo(), vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+photons.frustumCulled = false; S.scene.add(photons);
+const phases = Array.from({ length: NPH }, () => ({ f: Math.random(), x: (Math.random() - 0.5) * LI, z: (Math.random() - 0.5) * LI, tour: -1, ciel: false }));
+const NTH = 14;
+const geoTh = new THREE.BufferGeometry();
+geoTh.setAttribute("position", new THREE.BufferAttribute(new Float32Array(NTH * 3), 3));
+geoTh.setAttribute("color", new THREE.BufferAttribute(new Float32Array(NTH * 3), 3));
+const thermiques = new THREE.Points(geoTh, new THREE.PointsMaterial({ size: 0.3, map: textureHalo(), vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+thermiques.frustumCulled = false; S.scene.add(thermiques);
+const etincelles = Array.from({ length: NTH }, () => ({ f: Math.random(), x: 0, y: 0, z: 0, tour: -1 }));
+
+// ---------- Étiquettes libres ----------
+const vuPhotons = () => S.state.photons;
+S.label("Lumière de la nébuleuse et du ciel", () => new THREE.Vector3(XW, HW + 5.6, 0), { lumiere: true, visible: vuPhotons });
+const lblLu = S.label("", () => new THREE.Vector3(XW - LW / 2 - 0.2, lu.position.y + 0.1, LW / 2), { lumiere: true });
+S.label("Ce pixel, agrandi à gauche", () => { const [x, z] = posCol(IC, JC); return new THREE.Vector3(x, hAct[JC * NX + IC] + 0.25, z); }, { lumiere: true });
+
+// ---------- Mise à jour ----------
+let b = bilan();
+let echelle = 1, niveauLu = 0;
+function placerPuits() {
+  const tot = b.Sg + b.B + b.D;
+  echelle = (HW - 0.5) / Math.max(tot + 3 * b.s1, 1e-6);
+  let y = Y0;
+  for (const [c, val] of [[cTherm, b.D], [cCiel, b.B], [cObjet, b.Sg]]) {
+    const h = val * echelle;
+    c.visible = h > 0.004;
+    c.scale.y = Math.max(h, 0.001); c.position.y = y + h / 2;
+    y += h;
+  }
+  pTherm.ancre.y = Math.max(Y0 + 0.15, cTherm.position.y);
+  pCiel.ancre.y = Math.max(Y0 + 0.5, cCiel.position.y);
+  pObjet.ancre.y = Math.max(y, Y0 + 1);
+  bande.scale.y = Math.max(2 * b.s1 * echelle, 0.001); bande.position.y = y; bande.visible = b.s1 > 0;
+  poserLu();
+}
+function poserLu() {
+  lu.position.y = Y0 + Math.max(0, niveauLu) * echelle;
+  lblLu.el.textContent = `Valeur lue : ${ent(Math.max(0, niveauLu))} e⁻`;
+}
+
+function majTextes() {
+  const cam = b.cam, s = S.state;
+  pObjet.texte = "Les photons arrivent au hasard, comme des gouttes de pluie : d'une pose à l'autre, un pixel en reçoit un peu plus ou un peu moins. Cet écart, le bruit photonique, vaut la racine carrée du nombre reçu. Il fait partie de la nature même de la lumière : on ne peut que collecter plus de photons, pour qu'il pèse moins en proportion.";
+  pObjet.chiffres = `Ici : ${nb(b.Sg)} e⁻ par pose → bruit √${nb(b.Sg)} ≈ ${nb(Math.sqrt(b.Sg))} e⁻ (${ent(100 / Math.sqrt(b.Sg))} %) · avec 10 000 e⁻ : 100 e⁻ (1 %)`;
+  pCiel.texte = "La pollution lumineuse et la lueur naturelle du ciel ajoutent des photons à chaque pixel. Leur niveau moyen se retire au traitement, mais pas leur bruit. Sous un ciel de ville, ce bruit noie une nébuleuse faible : il faut beaucoup plus de temps total pour la faire sortir.";
+  pCiel.chiffres = `Rural ≈ 0,5 e⁻/s · périurbain ≈ 2,2 e⁻/s · ville ≈ 9 e⁻/s par pixel · ici ${s.ciel ? `${nb(b.B)} e⁻ par pose → bruit ≈ ${nb(Math.sqrt(b.B))} e⁻` : "coupé"}`;
+  pTherm.texte = "Même dans le noir complet, l'agitation thermique du silicium libère des électrons qui s'ajoutent à ceux de la lumière. Leur nombre moyen se retire avec les darks, mais leur bruit reste. Ce courant d'obscurité double environ tous les 6 °C : refroidir le capteur le rend négligeable.";
+  pTherm.chiffres = `${cam.court} à ${temp(s.temp)} : ${nb(b.courant)} e⁻/s → ${nb(b.courant * b.t)} e⁻ par pose de ${b.t} s` + (st.cam === "froide" ? " · à +25 °C : ≈ 0,13 e⁻/s" : "");
+  pLecture.texte = "Au moment de lire le pixel, l'amplificateur et le convertisseur ajoutent une petite erreur, la même quelle que soit la durée de la pose. Elle compte une fois par pose : multiplier les poses très courtes multiplie ce bruit. Une pose est assez longue dès que le fond de ciel dépasse 10 fois le carré du bruit de lecture.";
+  pLecture.chiffres = `${cam.court} : ≈ ${v(cam.lecture)} e⁻ · pose minimale sous ce ${CIELS[st.ciel].nom} : 10 × ${v(cam.lecture)}² ÷ ${v(b.flux)} ≈ ${ent(b.tmin)} s`;
+  pGrille.texte = "Une petite zone de l'image autour de la nébuleuse, un pixel par colonne. La hauteur donne la valeur lue, fond de ciel moyen retiré, étirée pour que la nébuleuse garde toujours la même hauteur : seul le relief du bruit change. Quand le bruit approche du signal, la bosse de la nébuleuse disparaît.";
+  pGrille.chiffres = `24 × 16 pixels · bruit relatif au centre = 1 ÷ (signal/bruit) = ${isFinite(b.snrN) ? ent(100 / b.snrN) + " %" : "0 %"}`;
+  pPile.texte = "Le bruit change d'une pose à l'autre, le signal non. En faisant la moyenne de N poses alignées, le signal reste et le bruit diminue comme √N. Quatre fois plus de poses doublent le rapport signal/bruit : c'est le temps de pose total qui compte.";
+  pPile.chiffres = `Ici : ${b.N} pose${b.N > 1 ? "s" : ""} × ${b.t} s = ${duree(b.total)} → signal/bruit × ${v(Math.sqrt(b.N))}, de ${snrTxt(b.snr1)} à ${snrTxt(b.snrN)}`;
+}
+
+function maj() {
+  b = bilan();
+  for (const id of Object.keys(CAMERAS)) document.querySelector(`#r-ca-${id}`).setAttribute("aria-pressed", String(id === st.cam));
+  for (const id of Object.keys(CIELS)) document.querySelector(`#r-ci-${id}`).setAttribute("aria-pressed", String(id === st.ciel));
+  const n = Math.min(b.N, NMAX);
+  plaques.forEach((p, k) => { p.visible = k < n; });
+  pPile.ancre.y = 0.1 + (n - 1) * 0.14 + 0.3;
+  majTextes();
+  nouvellePose(true);
+  placerPuits();
+  S.refreshInfo();
+}
+
+// ---------- Tirage d'une pose (ou d'un empilement) ----------
+// Valeurs relatives au signal de l'objet au centre : fond de ciel moyen retiré, étirement constant.
+const IW = 150, IH = 100;
+const carte = new Float32Array(IW * IH);
+{ // nébuleuse : quelques nuages doux texturés, plus des étoiles
+  const r = alea(7);
+  const nuages = [[0.48, 0.5, 0.2, 1], [0.66, 0.36, 0.12, 0.55], [0.3, 0.62, 0.13, 0.45], [0.58, 0.68, 0.09, 0.35]];
+  const g = 14, grille = Array.from({ length: (g + 1) * (g + 1) }, () => r());
+  const lisse = (t) => t * t * (3 - 2 * t);
+  const vn = (x, y) => {
+    const i = Math.floor(x), j = Math.floor(y), fx = lisse(x - i), fy = lisse(y - j), at = (a, c) => grille[(c % (g + 1)) * (g + 1) + (a % (g + 1))];
+    return (at(i, j) * (1 - fx) + at(i + 1, j) * fx) * (1 - fy) + (at(i, j + 1) * (1 - fx) + at(i + 1, j + 1) * fx) * fy;
+  };
+  for (let y = 0; y < IH; y++) for (let x = 0; x < IW; x++) {
+    const u = x / IW, w = y / IH * (IH / IW);
+    let m = 0;
+    for (const [cx, cy, s, a] of nuages) m += a * Math.exp(-((u - cx) ** 2 + (w - cy * IH / IW) ** 2) / (2 * s * s));
+    const t = 0.55 * vn(u * 8, w * 8) + 0.3 * vn(u * 4 + 3, w * 4 + 1) + 0.15 * vn(u * 13, w * 13);
+    carte[y * IW + x] = m * (0.35 + 1.1 * t);
+  }
+  let mx = 0; for (const m of carte) mx = Math.max(mx, m);
+  for (let k = 0; k < carte.length; k++) carte[k] *= 1.1 / mx;
+  for (let e = 0; e < 26; e++) {
+    const cx = r() * IW, cy = r() * IH, A = 1.5 + 30 * r() ** 3, s = 0.75 + 0.35 * A / 30;
+    for (let y = Math.max(0, Math.floor(cy - 4)); y < Math.min(IH, cy + 4); y++)
+      for (let x = Math.max(0, Math.floor(cx - 4)); x < Math.min(IW, cx + 4); x++)
+        carte[y * IW + x] += A * Math.exp(-((x - cx) ** 2 + (y - cy) ** 2) / (2 * s * s));
+  }
+}
+const cvImg = document.createElement("canvas"); cvImg.width = IW; cvImg.height = IH;
+const ctxImg = cvImg.getContext("2d"), imgData = ctxImg.createImageData(IW, IH);
+const ctxPose = cvPose.getContext("2d"), poseData = ctxPose.createImageData(cvPose.width, cvPose.height);
+const gris = (rel) => Math.round(255 * Math.min(1, Math.max(0, (rel + 0.3) / 1.6)) ** 0.6);
+// écart type relatif au signal, pour un pixel recevant m fois le signal de l'objet
+const sigmaRel = (m, N) => Math.sqrt((S.state.photonique ? m * b.Sg : 0) + b.B + b.D + b.R * b.R) / b.Sg / Math.sqrt(N);
+
+function nouvellePose(immediat = false) {
+  // grille 3D
+  for (let k = 0; k < NPIX; k++) {
+    const m = forme[k], rel = m + gauss() * sigmaRel(m, b.N);
+    hDepart[k] = hAct[k];
+    hCible[k] = Math.min(6, Math.max(0.04, H0 + HS * rel));
+    if (immediat) hDepart[k] = hAct[k] = hCible[k];
+  }
+  if (immediat) { tPose = 1; poserColonnes(); }
+  // valeur lue sur le pixel agrandi : une seule pose
+  niveauLu = b.Sg + b.B + b.D + gauss() * b.s1;
+  poserLu();
+  // image de l'encart (empilement) et texture des plaques (une pose)
+  const d = imgData.data;
+  for (let k = 0; k < IW * IH; k++) {
+    const m = carte[k], g = gris(m + gauss() * sigmaRel(m, b.N));
+    d[k * 4] = g; d[k * 4 + 1] = Math.round(g * 0.985); d[k * 4 + 2] = Math.round(g * 0.96); d[k * 4 + 3] = 255;
+  }
+  ctxImg.putImageData(imgData, 0, 0);
+  const pd = poseData.data, pw = cvPose.width, ph = cvPose.height;
+  for (let y = 0; y < ph; y++) for (let x = 0; x < pw; x++) {
+    const m = carte[Math.floor(y * IH / ph) * IW + Math.floor(x * IW / pw)], g = gris(m + gauss() * sigmaRel(m, 1)), k = (y * pw + x) * 4;
+    pd[k] = g; pd[k + 1] = g; pd[k + 2] = g; pd[k + 3] = 255;
+  }
+  ctxPose.putImageData(poseData, 0, 0);
+  texPose.needsUpdate = true;
+  dessinerApercu();
+}
+
+// ---------- Encart ----------
+function dessinerApercu() {
+  const ap = S.apercu, cv = ap.canvas, W0 = cv.clientWidth;
+  if (W0) {
+    const dpr = Math.min(devicePixelRatio, 2), hI = Math.round(W0 / 1.5), lab = 18, hB = 12, petit = W0 < 300;
+    const Ht = hI + lab + hB + (petit ? 4 : 22);
+    if (cv.width !== Math.round(W0 * dpr) || cv.height !== Math.round(Ht * dpr)) {
+      cv.width = Math.round(W0 * dpr); cv.height = Math.round(Ht * dpr); cv.style.height = Ht + "px";
+    }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W0, Ht);
+    ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(cvImg, 0, 0, W0, hI);
+    ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1; ctx.strokeRect(0.5, 0.5, W0 - 1, hI - 1);
+    ctx.font = `${petit ? 10 : 11.5}px Arial`; ctx.textAlign = "center"; ctx.fillStyle = "#c4d0e0";
+    ctx.fillText(b.N > 1 ? `Empilement de ${b.N} poses de ${b.t} s` : `Une pose de ${b.t} s`, W0 / 2, hI + 13);
+    // budget du bruit : part de chaque source dans la variance d'une pose
+    const parts = [[b.vObj, COUL.objet, "objet"], [b.B, COUL.ciel, "ciel"], [b.D, COUL.thermique, "thermique"], [b.R * b.R, COUL.lecture, "lecture"]];
+    const y = hI + lab + 2;
+    let x = 0;
+    for (const [val, c] of parts) {
+      const w = b.variance > 0 ? (val / b.variance) * W0 : 0;
+      if (w > 0) { ctx.fillStyle = css(c); ctx.fillRect(x, y, w, hB); x += w; }
+    }
+    if (b.variance <= 0) { ctx.strokeStyle = "rgba(255,255,255,0.25)"; ctx.strokeRect(0.5, y + 0.5, W0 - 1, hB - 1); }
+    if (!petit) {
+      ctx.font = "11px Arial"; ctx.textAlign = "left";
+      let xl = 0;
+      for (const [val, c, nom] of parts) {
+        const pc = b.variance > 0 ? Math.round((val / b.variance) * 100) : 0;
+        const txt = `${nom} ${pc} %`;
+        ctx.fillStyle = css(c); ctx.fillRect(xl, y + hB + 8, 8, 8);
+        ctx.fillStyle = "#c4d0e0"; ctx.fillText(txt, xl + 11, y + hB + 16);
+        xl += ctx.measureText(txt).width + 22;
+      }
+    }
+  }
+  const s = S.state, parties = [];
+  if (s.photonique) parties.push(`${nb(b.Sg)}`);
+  if (s.ciel) parties.push(`${nb(b.B)}`);
+  if (s.thermique) parties.push(`${nb(b.D)}`);
+  if (s.lecture) parties.push(`${v(b.R)}²`);
+  let conseil;
+  if (!s.ciel || !s.lecture) conseil = "";
+  else if (b.B >= 10 * b.R * b.R) conseil = `Le fond de ciel (${nb(b.B)} e⁻) dépasse déjà 10 × lecture² (${nb(10 * b.R * b.R)} e⁻) : à temps total égal, des poses plus longues n'apportent presque plus rien. C'est le temps total qui compte.`;
+  else conseil = `Pose trop courte : le fond de ciel (${nb(b.B)} e⁻) n'atteint pas 10 × lecture² (${nb(10 * b.R * b.R)} e⁻), le bruit de lecture pèse encore. Visez au moins ${ent(b.tmin)} s par pose.`;
+  if (s.thermique && b.D > 0.25 * (b.B + b.vObj)) conseil += " Le signal thermique pèse lourd : refroidir le capteur l'écraserait.";
+  S.apercu.legende.innerHTML = `<h2>Signal/bruit : ${snrTxt(b.snrN)}</h2>
+    <p class="spec">Une pose : signal ${nb(b.Sg)} e⁻ · bruit √(${parties.join(" + ") || "0"}) = ${nb(b.s1)} e⁻ → ${snrTxt(b.snr1)}${b.N > 1 ? ` · ${b.N} poses (${duree(b.total)}) : × ${v(Math.sqrt(b.N))}` : ""}</p>
+    ${conseil ? `<p>${conseil}</p>` : ""}
+    <p>Images simulées, étirées de la même façon.</p>`;
+}
+
+// ---------- Animation ----------
+const CYCLE = 1.6; // une nouvelle pose toutes les 1,6 s
+let cycle = -1, tPose = 0, largeur = 0;
+const cP = new THREE.Color();
+S.onFrame(({ dt, time }) => {
+  const w = S.apercu.canvas.clientWidth;
+  if (w !== largeur) { largeur = w; dessinerApercu(); }
+  const anime = S.state.anim && !S.reduced;
+  // nouvelle pose
+  const c = Math.floor(time / CYCLE);
+  if (anime && c !== cycle) { if (cycle >= 0) { nouvellePose(); tPose = 0; } cycle = c; }
+  if (tPose < 1) {
+    tPose = Math.min(1, tPose + dt / 0.45);
+    const e = tPose * tPose * (3 - 2 * tPose);
+    for (let k = 0; k < NPIX; k++) hAct[k] = hDepart[k] + (hCible[k] - hDepart[k]) * e;
+    poserColonnes();
+  }
+  // photons : leur couleur suit la part de l'objet et du ciel dans la lumière reçue
+  const vis = S.state.photons;
+  photons.visible = vis && (anime || S.reduced);
+  thermiques.visible = vis;
+  voyant.visible = S.state.lecture;
+  voyant.scale.setScalar(S.state.lecture ? 0.35 + 0.25 * Math.abs(Math.sin(time * 23) * Math.sin(time * 7.3)) * (b.R / 4 + 0.4) : 0.01);
+  if (!vis) return;
+  const haut = Y0 + (b.Sg + b.B + b.D) * echelle, pObj = b.Sg / Math.max(b.Sg + b.B, 1e-9);
+  const P = geoPh.attributes.position, C = geoPh.attributes.color, Yh = HW + 5;
+  phases.forEach((p, k) => {
+    const u = time * 0.5 + p.f, tour = Math.floor(u), f = u - tour;
+    if (tour !== p.tour) { p.tour = tour; p.ciel = Math.random() > pObj; p.x = (Math.random() - 0.5) * LI; p.z = (Math.random() - 0.5) * LI; }
+    P.setXYZ(k, XW + p.x, Yh - f * (Yh - haut), p.z);
+    cP.setHex(p.ciel ? COUL.ciel : COUL.objet);
+    C.setXYZ(k, cP.r, cP.g, cP.b);
+  });
+  P.needsUpdate = true; C.needsUpdate = true;
+  // électrons thermiques : leur nombre suit la part du thermique dans les électrons collectés
+  const nTh = S.state.thermique ? Math.min(NTH, Math.round(NTH * 3 * b.D / Math.max(b.Sg + b.B + b.D, 1e-9))) : 0;
+  const PT = geoTh.attributes.position, CT = geoTh.attributes.color;
+  etincelles.forEach((e, k) => {
+    const u = time * 0.7 + e.f, tour = Math.floor(u), f = u - tour;
+    if (tour !== e.tour) { e.tour = tour; e.x = (Math.random() - 0.5) * LI; e.z = (Math.random() - 0.5) * LI; e.y = Y0 + Math.random() * Math.max(haut - Y0, 0.3); }
+    const a = k < nTh ? Math.sin(Math.PI * f) : 0;
+    PT.setXYZ(k, XW + e.x, e.y + f * 0.25, e.z);
+    cP.setHex(COUL.thermique).multiplyScalar(a);
+    CT.setXYZ(k, cP.r, cP.g, cP.b);
+  });
+  PT.needsUpdate = true; CT.needsUpdate = true;
+});
+
+maj();
+S.start();
+</script>
+</body>
+</html>
