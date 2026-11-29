@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Le canon de Newton</title>
+<meta name="description" content="Schéma 3D interactif du canon de Newton : une orbite est une chute permanente, vitesse orbitale (7,9 km/s) et vitesse de libération (11,2 km/s).">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, textures, axeX, mesh, halo, legende } from "../commun/schema.js";
+
+// ---------- Échelle : 1 unité = 2 124 km (rayon de la Terre = 3 unités) ----------
+// Le calcul se fait en rayons terrestres et en km/s : un tir horizontal depuis le haut de la montagne,
+// sans air, avec les vitesses d'un tir au ras du sol (7,91 km/s pour l'orbite circulaire).
+// La montagne est très exagérée (4 % du rayon) : le sol dessiné est donc un peu sous le point de tir.
+const KM = 6371;                       // rayon de la Terre (km)
+const RS = 3;                          // rayon de la Terre dans la scène
+const L = RS * 1.04;                   // rayon du point de tir (bouche du canon)
+const SOL = RS / L;                    // rayon du sol, en rayons du point de tir
+const MU = 3.986004e5 / KM;            // GM de la Terre en (km/s)² × rayon terrestre
+const VC = Math.sqrt(MU);              // vitesse orbitale au ras du sol : 7,91 km/s
+const VL = VC * Math.SQRT2;            // vitesse de libération : 11,19 km/s
+const T0 = 2 * Math.PI / VC;           // période au ras du sol, en unités de temps (6 371 s)
+const BASE = T0 / 8;                   // animation : un tour au ras du sol en 8 s
+const RMAX = 40;                       // trajectoire ouverte : on arrête le dessin à 40 rayons
+const N = 2400;                        // points par trajectoire
+
+const fmt = (v, d = 1) => v.toFixed(d).replace(".", ",");
+const km = (x) => Math.round(x).toLocaleString("fr-FR");
+function duree(s) {
+  if (s < 3600) return Math.max(1, Math.round(s / 60)) + " min";
+  if (s < 48 * 3600) { const h = Math.floor(s / 3600), m = Math.round((s - h * 3600) / 60); return h + " h " + String(m).padStart(2, "0"); }
+  return fmt(s / 86400, 1) + " jours";
+}
+
+const REGIMES = {
+  retombe: { couleur: COULEURS.etoile, nom: "retombe" },
+  cercle: { couleur: COULEURS.ambre, nom: "orbite circulaire" },
+  ellipse: { couleur: COULEURS.orange, nom: "ellipse" },
+  libre: { couleur: COULEURS.corail, nom: "libéré" },
+};
+
+// ---------- Calcul d'un tir (conique de foyer le centre de la Terre) ----------
+// Tir horizontal à r = 1 : r(θ) = q / (1 + (q − 1) cos θ), avec q = v² / GM.
+// q < 1 : le point de tir est l'apogée ; q > 1 : le périgée ; q ≥ 2 : trajectoire ouverte.
+function calculer(v) {
+  const q = v * v / MU, k = q - 1;
+  let fin = 2 * Math.PI, regime;
+  if (q < 1 && q / (2 - q) < SOL) {
+    fin = Math.acos((q / SOL - 1) / k); regime = "retombe";
+  } else if (q >= 2) {
+    fin = Math.acos((q / RMAX - 1) / k); regime = "libre";
+  } else regime = Math.abs(v - VC) < 0.06 ? "cercle" : "ellipse";
+  const th = new Float32Array(N + 1), r = new Float32Array(N + 1), t = new Float64Array(N + 1);
+  const pts = [];
+  for (let i = 0; i <= N; i++) {
+    th[i] = fin * i / N;
+    r[i] = q / (1 + k * Math.cos(th[i]));
+    if (i) t[i] = t[i - 1] + (r[i] * r[i] + r[i - 1] * r[i - 1]) / 2 / v * (th[i] - th[i - 1]); // dt = r² dθ / h
+    pts.push(new THREE.Vector3(r[i] * L * Math.sin(th[i]), r[i] * L * Math.cos(th[i]), 0));
+  }
+  const a = q < 2 ? 1 / (2 - q) : Infinity;
+  const T = t[N];
+  // vitesse de l'animation : un tour au ras du sol en 8 s, les grandes ellipses un peu plus vite,
+  // un tir libéré en 12 s ; l'horloge affiche toujours la durée réelle
+  const rate = regime === "libre" ? T / 12 : BASE * Math.pow(Math.max(1, a), 1.25);
+  return { v, q, k, a, fin, th, r, t, T, pts, regime, rate, ferme: regime === "cercle" || regime === "ellipse" };
+}
+
+function bilan(s) {
+  const v = fmt(s.v);
+  if (s.regime === "retombe") return `${v} km/s : il retombe à ${km(s.fin * KM)} km du canon, après ${duree(s.T * KM)} de chute.`;
+  if (s.regime === "cercle") return `${v} km/s : orbite circulaire au ras du sol, un tour en ${duree(s.T * KM)}.`;
+  if (s.regime === "ellipse") return `${v} km/s : ellipse. Il monte jusqu'à ${km((s.q / (2 - s.q) - 1) * KM)} km d'altitude et revient au canon après ${duree(s.T * KM)}.`;
+  return `${v} km/s : libéré. Il ne revient plus, et file encore à ${fmt(Math.sqrt(Math.max(0, s.v * s.v - VL * VL)))} km/s une fois loin de la Terre.`;
+}
+
+let tir = null;          // tir en cours
+let attente = null;      // tir différé pendant qu'on glisse le curseur
+const PRESETS = [
+  { id: "p-retombe", label: "Retombe", v: 6 },
+  { id: "p-cercle", label: "Orbite", v: 7.9 },
+  { id: "p-ellipse", label: "Ellipse", v: 10 },
+  { id: "p-libre", label: "Libération", v: 11.2 },
+];
+
+const S = createSchema({
+  surtitre: "Support de formation · Gravitation",
+  titre: "Le canon de Newton",
+  sousTitre: "Exemple : tir horizontal sans air · Terre",
+  distanceMin: 0.5,
+  distanceMax: 160,
+  commandes: [
+    { type: "curseur", id: "vitesse", label: "Vitesse du tir", min: 1, max: 12, pas: 0.1, valeur: 6,
+      format: (v) => fmt(v) + " km/s",
+      onInput: (v) => {
+        for (const p of PRESETS) document.getElementById("r-" + p.id)?.setAttribute("aria-pressed", String(Math.abs(p.v - v) < 1e-6));
+        clearTimeout(attente); attente = setTimeout(tirer, 350);
+      } },
+    { type: "raccourcis", id: "exemples", label: "Exemples", boutons: PRESETS.map((p) => ({ id: p.id, label: p.label, onClick: () => S.regler("vitesse", p.v) })) },
+    { type: "raccourcis", id: "tir", label: "Canon", boutons: [
+      { id: "tirer", label: "Tirer", onClick: () => { clearTimeout(attente); tirer(); } },
+      { id: "effacer", label: "Effacer les traces", onClick: effacerTraces },
+    ] },
+    { type: "bascule", id: "traces", label: "Traces", actif: true, onChange: (on) => { for (const x of traces) x.visible = on; } },
+    { type: "bascule", id: "gravite", label: "Gravité", actif: true },
+    { type: "bascule", id: "fvitesse", label: "Vitesse", actif: true },
+    { type: "bascule", id: "complete", label: "Ellipse complète", actif: false },
+    { type: "bascule", id: "station", label: "Station spatiale", actif: false, onChange: (on) => { pStation.group.visible = on; } },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [4.8, 3.4, 12.5], cible: [0.4, -0.3, 0] },
+    { id: "cote", label: "De côté", pos: [0.6, -1.2, 19.5], cible: [0, -1.2, 0] },
+    { id: "sommet", label: "Depuis le sommet", immersif: true, pos: [-0.95, L + 0.3, 0.42], cible: [2.6, L - 0.45, -0.2], fov: 60, fovMin: 25, fovMax: 100 },
+    { id: "large", label: "Vue large", pos: [7, -5, 50], cible: [0, -8, 0] },
+  ],
+  intro: () => `
+    <div class="eyebrow">Une orbite est une chute</div>
+    <p>Newton imagine un canon au sommet d'une montagne plus haute que l'air. Tiré à l'horizontale, le boulet tombe vers la Terre. Plus il part vite, plus il retombe loin… jusqu'à ne plus jamais toucher le sol.</p>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Moins de 7,9 km/s : il retombe, de plus en plus loin." },
+      { couleur: COULEURS.ambre, texte: "7,9 km/s : il tombe sans fin, car le sol s'incurve sous lui. Orbite circulaire, un tour en 84 min." },
+      { couleur: COULEURS.orange, texte: "De 7,9 à 11,2 km/s : une ellipse de plus en plus allongée, qui revient toujours au canon." },
+      { couleur: COULEURS.corail, texte: "11,2 km/s et plus : vitesse de libération, la trajectoire s'ouvre et il ne revient plus." },
+    ])}
+    ${tir ? `<p><strong>Dernier tir</strong> : ${bilan(tir)}</p>` : ""}
+    <p>Vitesse de libération ailleurs : Lune 2,4 · Mars 5,0 · Jupiter 59,5 · Soleil 618 km/s. Un trou noir est un astre si compact qu'elle dépasse la vitesse de la lumière, 300 000 km/s : rien n'en ressort. Pour en faire un avec la Terre, il faudrait la comprimer en une bille de 9 mm de rayon.</p>
+    <p>Les ellipses et leurs lois : voir le support <a class="voir" href="../kepler/">Lois de Kepler</a>.</p>
+    <p class="spec">Une orbite, c'est une chute qui rate toujours le sol.</p>`,
+});
+
+// ---------- Éclairage : le Soleil sur le côté, sans reflets d'environnement ----------
+S.scene.environment = null;
+S.lumieres.principale.position.set(5, 6, 9);
+S.lumieres.principale.intensity = 2.6;
+S.lumieres.contre.intensity = 0.4;
+S.lumieres.ambiance.intensity = 0.55;
+
+// ---------- Terre ----------
+const pTerre = S.part("terre", "Terre", {
+  ancre: [-RS * 0.72, -RS * 0.72, RS * 0.2],
+  texte: "Elle attire le boulet vers son centre, quelle que soit sa vitesse. Sa surface n'est pas plate : sur 7,9 km, elle s'abaisse de 4,9 m. Or en 1 s, tout objet lâché tombe justement de 4,9 m. Un boulet qui parcourt 7,9 km par seconde tombe donc exactement autant que le sol se dérobe : il ne l'atteint jamais.",
+  chiffres: "Rayon 6 371 km · masse 5,97 × 10²⁴ kg · pesanteur 9,81 m/s² · le sol tourne à 0,46 km/s à l'équateur",
+});
+const globe = S.add(pTerre, mesh(new THREE.SphereGeometry(RS, 96, 48), M.astre(textures.terre())));
+globe.rotation.y = -1.2;
+
+// ---------- Atmosphère (100 km, à l'échelle) ----------
+const pAir = S.part("air", "Atmosphère", {
+  ancre: [RS * 0.75, -RS * 0.7, RS * 0.2],
+  texte: "Newton place son canon plus haut que l'air, car le frottement freinerait le boulet et le ferait retomber. L'atmosphère est une pellicule très mince : à 100 km d'altitude, il n'en reste presque rien. Les satellites tournent au-dessus de 200 km : plus bas, l'air les freine et ils retombent vite.",
+  chiffres: "Limite de l'espace (ligne de Kármán) : 100 km · 99 % de l'air sous 30 km · épaisseur dessinée à l'échelle",
+});
+S.add(pAir, mesh(new THREE.SphereGeometry(RS * (1 + 100 / KM), 96, 48), M.air(0x9cc4ff, 0.16)));
+
+// ---------- Montagne ----------
+const pMont = S.part("montagne", "Montagne", {
+  ancre: [-0.3, L - 0.1, 0],
+  texte: "La montagne imaginée par Newton dans son Traité du système du monde (1728), pour tirer au-dessus de l'air. Elle est ici très exagérée : 250 km de haut à l'échelle du dessin. Les vitesses affichées sont celles d'un tir au ras du sol, sans air.",
+  chiffres: "Everest : 8,8 km · depuis 100 km d'altitude : orbite à 7,85 km/s, libération à 11,1 km/s",
+});
+const hM = L - 0.02 - (RS - 0.03);
+S.add(pMont, mesh(new THREE.CylinderGeometry(0.03, 0.26, hM, 28), M.sol(), 0, RS - 0.03 + hM / 2, 0));
+S.add(pMont, mesh(new THREE.CylinderGeometry(0.031, 0.09, hM * 0.32, 28), M.neige(), 0, L - 0.02 - hM * 0.16, 0));
+
+// ---------- Canon (exagéré lui aussi) ----------
+const pCanon = S.part("canon", "Canon", {
+  ancre: [-0.08, L + 0.08, 0],
+  texte: "Il tire à l'horizontale, à la vitesse choisie. Aucun canon n'en est capable : un obus sort à environ 1 km/s. Ce rôle est tenu aujourd'hui par les fusées : elles montent au-dessus de l'air, puis basculent pour accélérer presque à l'horizontale jusqu'à 7,8 km/s.",
+  chiffres: "Obus d'artillerie ≈ 1 km/s · balle de fusil ≈ 0,9 km/s · fusée vers l'orbite basse ≈ 7,8 km/s",
+});
+S.add(pCanon, mesh(axeX(new THREE.CylinderGeometry(0.016, 0.022, 0.15, 20)), M.noir(), -0.075, L, 0));
+S.add(pCanon, mesh(new THREE.BoxGeometry(0.07, 0.025, 0.05), M.bois(), -0.1, L - 0.03, 0));
+for (const z of [-0.03, 0.03]) S.add(pCanon, mesh(new THREE.CylinderGeometry(0.022, 0.022, 0.008, 18).rotateX(Math.PI / 2), M.bois(), -0.1, L - 0.03, z));
+
+// ---------- Boulet ----------
+const pBoulet = S.part("boulet", "Boulet", {
+  etiquette: false,
+  texte: "Une fois sorti du canon, plus rien ne le pousse : seule la gravité agit sur lui. Il tombe donc toujours vers le centre de la Terre, à toutes les vitesses. Ce qui change avec la vitesse, c'est seulement l'endroit où il retombe… ou le fait qu'il n'y arrive jamais.",
+  chiffres: "En 1 s, il tombe de 4,9 m par rapport à sa ligne droite, qu'il aille vite ou lentement",
+});
+const boulet = new THREE.Group();
+S.add(pBoulet, boulet.add(mesh(new THREE.SphereGeometry(0.035, 20, 12), M.noir())));
+const bouletHalo = halo(COULEURS.etoile, 0.32); boulet.add(bouletHalo);
+const lblBoulet = S.label("", () => boulet.position.clone().add(new THREE.Vector3(0, 0.12, 0)), { partId: "boulet", visible: () => !!tir });
+
+// ---------- Flèches : gravité et vitesse ----------
+const AXE = new THREE.Vector3(0, 1, 0);
+function fleche(p, couleur) {
+  const g = new THREE.Group(), mat = M.lumineux(couleur);
+  const tige = mesh(new THREE.CylinderGeometry(0.011, 0.011, 1, 10), mat);
+  const pointe = mesh(new THREE.ConeGeometry(0.035, 0.09, 16), mat);
+  g.add(tige, pointe);
+  g.poser = (origine, dir, long) => {
+    const l = Math.max(long - 0.09, 0.001);
+    tige.scale.y = l; tige.position.y = l / 2; pointe.position.y = l + 0.045;
+    g.position.copy(origine); g.quaternion.setFromUnitVectors(AXE, dir);
+  };
+  S.add(p, g);
+  return g;
+}
+const pGrav = S.part("gravite", "Gravité", {
+  etiquette: false,
+  texte: "La force qui attire le boulet, toujours dirigée vers le centre de la Terre. Elle faiblit avec la distance : deux fois plus loin du centre, elle est quatre fois plus faible. La flèche suit cette règle. À l'altitude de la Station spatiale, elle vaut encore 89 % de sa valeur au sol.",
+  chiffres: "9,81 m/s² au sol · 8,7 m/s² à 400 km · 0,0027 m/s² à la distance de la Lune",
+});
+const fGrav = fleche(pGrav, COULEURS.froid);
+const pVit = S.part("vitesse", "Vitesse", {
+  etiquette: false,
+  texte: "Elle montre où le boulet filerait si la gravité disparaissait : tout droit, le long de la flèche. Sur l'orbite circulaire, elle reste perpendiculaire à la gravité : la gravité courbe la trajectoire sans accélérer ni freiner le boulet. Sur une ellipse, il ralentit en s'éloignant et accélère en revenant.",
+  chiffres: "Orbite au ras du sol : 7,9 km/s · Station spatiale : 7,66 km/s · Lune : 1,02 km/s",
+});
+const fVit = fleche(pVit, COULEURS.vert);
+// étiquettes des flèches : seulement une fois le boulet éloigné du canon (pas d'empilement au départ)
+const loin = () => boulet.position.distanceTo(new THREE.Vector3(0, L, 0)) > 0.9;
+S.label("Gravité", () => fGrav.localToWorld(new THREE.Vector3(0, 0.5, 0)), { partId: "gravite", lumiere: true, visible: () => !!tir && fGrav.visible && loin() });
+S.label("Vitesse", () => fVit.localToWorld(new THREE.Vector3(0, 0.7, 0)), { partId: "vitesse", lumiere: true, visible: () => !!tir && fVit.visible && loin() });
+
+// ---------- Trajectoire (ligne fine, tracée derrière le boulet) ----------
+const TEXTES_TRAJ = {
+  retombe: "Trop lent : le boulet retombe. Sa trajectoire est déjà un morceau d'ellipse dont le centre de la Terre est un foyer, mais elle coupe le sol (« Ellipse complète » la montre en entier). Plus il part vite, plus il retombe loin, car la surface s'incurve sous lui pendant sa chute.",
+  cercle: "À 7,9 km/s, le boulet tombe de 4,9 m par seconde, exactement ce dont le sol s'abaisse sur les 7,9 km parcourus. Il tombe sans fin sans toucher le sol : c'est une orbite circulaire. Il revient au canon après un tour, comme Newton l'avait remarqué.",
+  ellipse: "Plus vite que 7,9 km/s, le boulet s'élève en s'éloignant, ralentit, puis retombe vers la Terre en accélérant et repasse par le canon : c'est une ellipse dont le centre de la Terre est un foyer. C'est la 1ʳᵉ loi de Kepler, qui vaut aussi pour les planètes, les comètes et les satellites.",
+  libre: "À 11,2 km/s ou plus, la gravité ralentit le boulet sans jamais réussir à l'arrêter : la trajectoire s'ouvre et il ne revient plus. C'est la vitesse de libération de la Terre. Pour quitter aussi le Soleil depuis l'orbite terrestre, il faudrait 42 km/s.",
+};
+const pTraj = S.part("trajectoire", "Trajectoire", { etiquette: false, texte: TEXTES_TRAJ.retombe });
+const lblTraj = { i: 0 };
+S.label("Trajectoire", () => tir ? tir.pts[lblTraj.i].clone().multiplyScalar(1.03) : new THREE.Vector3(), { partId: "trajectoire", lumiere: true, visible: () => !!tir && tir.vu > N * 0.25 });
+const matTrait = (couleur, op) => new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: op, depthWrite: false });
+const traces = [];
+let ligne = null, pointilles = null;
+function effacerTraces() { for (const x of traces) { S.scene.remove(x); x.geometry.dispose(); x.material.dispose(); } traces.length = 0; }
+
+// ellipse complète d'un tir qui retombe : la suite de la conique, à travers la Terre
+function ellipseComplete(s) {
+  const pts = [];
+  for (let i = 0; i <= 360; i++) {
+    const th = 2 * Math.PI * i / 360, r = s.q / (1 + s.k * Math.cos(th));
+    pts.push(new THREE.Vector3(r * L * Math.sin(th), r * L * Math.cos(th), 0));
+  }
+  const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineDashedMaterial({ color: REGIMES.retombe.couleur, dashSize: 0.07, gapSize: 0.06, transparent: true, opacity: 0.5, depthTest: false, depthWrite: false }));
+  l.computeLineDistances();
+  l.renderOrder = 2;
+  const foyer = mesh(new THREE.SphereGeometry(0.05, 16, 8), M.lumineux(COULEURS.etoile));
+  l.add(foyer);
+  foyer.material.depthTest = false; foyer.renderOrder = 3;
+  return l;
+}
+
+function tirer() {
+  const v = S.state.vitesse;
+  if (ligne) {
+    // le tir précédent devient une trace
+    ligne.material.opacity = 0.5;
+    ligne.geometry.setDrawRange(0, Infinity);
+    ligne.visible = S.state.traces;
+    traces.push(ligne);
+    while (traces.length > 10) { const x = traces.shift(); S.scene.remove(x); x.geometry.dispose(); x.material.dispose(); }
+  }
+  if (pointilles) { S.scene.remove(pointilles); pointilles = null; }
+  tir = calculer(v);
+  tir.debut = S.time; tir.vu = 0;
+  const c = REGIMES[tir.regime].couleur;
+  ligne = new THREE.Line(new THREE.BufferGeometry().setFromPoints(tir.pts), matTrait(c, 0.9));
+  ligne.geometry.setDrawRange(0, 0);
+  S.scene.add(ligne);
+  if (tir.regime === "retombe") { pointilles = ellipseComplete(tir); S.scene.add(pointilles); }
+  bouletHalo.material.color.set(c);
+  pTraj.texte = TEXTES_TRAJ[tir.regime];
+  pTraj.chiffres = "Dernier tir : " + bilan(tir);
+  lblTraj.i = tir.ferme ? Math.round(N * 0.62) : Math.round(N * 0.45);
+  S.refreshInfo();
+}
+
+// ---------- Station spatiale internationale (orbite à 400 km, à l'échelle) ----------
+const RISS = RS * (KM + 400) / KM;
+const pStation = S.part("station", "Station spatiale", {
+  etiquette: false,
+  texte: "Elle est en orbite exactement comme le boulet tiré à 7,9 km/s : elle tombe sans cesse autour de la Terre. Ses astronautes flottent non pas parce que la gravité a disparu (elle vaut encore 89 % de celle du sol), mais parce qu'ils tombent avec elle. Son orbite est dessinée à l'échelle : 400 km, c'est à peine au-dessus du sol.",
+  chiffres: "Altitude ≈ 400 km · 7,66 km/s · un tour en 92 min · 15,5 tours par jour · orbite inclinée de 51,6° sur l'équateur",
+});
+const planISS = new THREE.Group(); planISS.rotation.y = 51.6 * Math.PI / 180;
+planISS.add(mesh(new THREE.TorusGeometry(RISS, 0.006, 6, 200), M.lumineux(0xf6f9fd, 0.35)));
+const iss = new THREE.Group(); planISS.add(iss);
+iss.add(
+  mesh(new THREE.BoxGeometry(0.03, 0.03, 0.09), M.alu()),
+  mesh(new THREE.BoxGeometry(0.16, 0.004, 0.035), M.lumineux(0xc9a24a)),
+);
+S.add(pStation, planISS);
+S.label("Station spatiale", () => iss.localToWorld(new THREE.Vector3(0, 0.1, 0)), { partId: "station", visible: () => pStation.group.visible });
+const W_ISS = 2 * Math.PI / (8 * 92.4 / 84.3); // un tour en 8,8 s (92 min contre 84 min)
+
+// ---------- Animation ----------
+const _p = new THREE.Vector3(), _d = new THREE.Vector3();
+function chercher(t, tt) { let lo = 0, hi = t.length - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (t[m] <= tt) lo = m; else hi = m; } return lo; }
+S.onFrame(({ time }) => {
+  iss.position.set(RISS * Math.sin(time * W_ISS), RISS * Math.cos(time * W_ISS), 0);
+  iss.rotation.z = -time * W_ISS;
+
+  if (pointilles) pointilles.visible = S.state.complete;
+  if (!tir) { boulet.visible = fGrav.visible = fVit.visible = false; return; }
+  let tt = S.reduced ? 0 : (time - tir.debut) * tir.rate;
+  let tour = false;
+  if (tir.ferme && tt >= tir.T) { tour = true; tt %= tir.T; }
+  tt = Math.min(tt, tir.T);
+  const i = Math.min(chercher(tir.t, tt), N - 1);
+  const f = Math.min(1, (tt - tir.t[i]) / Math.max(1e-9, tir.t[i + 1] - tir.t[i]));
+  _p.lerpVectors(tir.pts[i], tir.pts[i + 1], f);
+  tir.vu = tour || S.reduced ? N + 1 : Math.max(tir.vu, i + 2);
+  ligne.geometry.setDrawRange(0, tir.vu);
+
+  // le boulet disparaît une fois sorti du cadre (trajectoire ouverte)
+  const fini = tir.regime === "libre" && tt >= tir.T;
+  boulet.visible = !fini;
+  boulet.position.copy(_p);
+
+  const r = _p.length() / L;                              // distance au centre, en rayons du point de tir
+  const v = Math.sqrt(tir.v * tir.v + 2 * MU * (1 / r - 1)); // conservation de l'énergie
+  fGrav.visible = S.state.gravite && !fini;
+  fVit.visible = S.state.fvitesse && !fini;
+  fGrav.poser(_p, _d.copy(_p).negate().normalize(), 0.7 / (r * r));
+  // direction de la vitesse : tangente à la trajectoire
+  _d.subVectors(tir.pts[Math.min(i + 1, N)], tir.pts[i]).normalize();
+  fVit.poser(_p, _d, 0.085 * v);
+  lblBoulet.el.textContent = `${fmt(v)} km/s · ${duree(tt * KM)}`;
+});
+
+S.start();
+</script>
+</body>
+</html>

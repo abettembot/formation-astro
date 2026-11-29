@@ -22,7 +22,7 @@ La charte reprend le modèle PowerPoint de l'association (`D:\astro\TemplatePowe
 
 ## Page d'accueil : à mettre à jour à chaque ajout
 **Chaque nouveau support doit être ajouté au catalogue de `index.html`, dans le même commit que le support lui-même.** Un support absent de l'accueil est considéré comme non terminé.
-Le catalogue est rangé en quatre rubriques (`section.rubrique`, avec un lien dans le sommaire `.sommaire`) : « Les instruments », « Utiliser son instrument », « Astrophotographie », « Le ciel et ses phénomènes ». Une nouvelle rubrique s'ajoute seulement si aucune ne convient.
+Le catalogue est rangé en cinq rubriques (`section.rubrique`, avec un lien dans le sommaire `.sommaire`) : « Les instruments », « Utiliser son instrument », « Astrophotographie », « Le ciel et ses phénomènes » (ce qu'on voit dans le ciel : étoiles, Soleil, Lune, éclipses, aurores, planètes, vie des étoiles), « Gravitation et cosmologie » (`#gravitation` : orbites, Kepler, marées, relativité, trous noirs, Univers). Une nouvelle rubrique s'ajoute seulement si aucune ne convient.
 Une carte `<a class="card">` par support, placée dans sa rubrique à sa place pédagogique (du plus simple au plus avancé), avec :
 - une vignette `img.vignette` (`commun/images/vignettes/<nom-du-schema>.webp`, 720 × 405, capture du rendu 3D sans panneau ni étiquettes) ;
 - une catégorie (`.cat`, « Thème · Sous-thème »), un titre `h3`, une phrase de description et 2 à 4 mots-clés (`.tags`) ;
