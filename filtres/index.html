@@ -1,0 +1,716 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Filtres d'astrophotographie</title>
+<meta name="description" content="Schéma 3D interactif des filtres d'astrophotographie : bande étroite (Hα, OIII, SII, Hβ), large bande, anti-pollution, multibande, UHC et passe-infrarouge, face aux raies d'une nébuleuse et à la pollution lumineuse.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, textureHalo, legende, alea } from "../commun/schema.js";
+
+// ---------- Échelle ----------
+// Axe X : longueur d'onde. La plage affichée (350–1000 nm au départ) occupe toujours 14 unités :
+// 1 unité ≈ 46 nm en vue « Complet », ≈ 2,5 nm en « Zone Hα ».
+// Axe Y : intensité, en unités arbitraires communes à toutes les sources (1 unité = un fond de ciel de banlieue).
+// Une raie de hauteur h porte un flux de h × 2,5 nm (convention d'affichage, la raie réelle fait moins de 0,1 nm).
+const W = 14;
+const YT = 2.4;     // base du spectre avant le filtre
+const YP = 1.35;    // lame du filtre
+const YB = -2.15;   // base du spectre après le filtre
+const YS = -2.85;   // capteur
+const YCIEL = 6.2;  // départ des particules de lumière
+const LARG_RAIE = 2.5;
+
+const ECHELLES = {
+  complet: { bouton: "Complet", lo: 350, hi: 1000 },
+  visible: { bouton: "Visible", lo: 380, hi: 720 },
+  ha: { bouton: "Zone Hα", lo: 645, hi: 680 },
+  o3: { bouton: "Zone OIII", lo: 478, hi: 512 },
+};
+
+// ---------- Physique : sources, capteur, filtres ----------
+const G = (l, c, s) => Math.exp(-0.5 * ((l - c) / s) ** 2);
+const sig = (x) => 1 / (1 + Math.exp(-x));
+function planck(l, T) { return 1 / (l ** 5 * (Math.exp(1.4388e7 / (l * T)) - 1)); }
+const planckN = (l, T, l0) => planck(l, T) / planck(l0, T);
+
+// rendement quantique d'un capteur monochrome IMX571 (ASI2600MM), courbe typique
+const QE_PTS = [[350, 0.25], [400, 0.6], [450, 0.82], [500, 0.9], [550, 0.88], [600, 0.8], [656, 0.7], [700, 0.62], [800, 0.38], [900, 0.18], [1000, 0.06]];
+function qe(l) {
+  if (l <= QE_PTS[0][0]) return QE_PTS[0][1];
+  for (let i = 1; i < QE_PTS.length; i++) if (l <= QE_PTS[i][0]) {
+    const [a, qa] = QE_PTS[i - 1], [b, qb] = QE_PTS[i];
+    return qa + (qb - qa) * (l - a) / (b - a);
+  }
+  return QE_PTS.at(-1)[1];
+}
+
+// fonds de ciel (intensité par nm, partie continue)
+const naturel = (l) => 0.05 + 0.03 * (l - 350) / 650;
+const CIELS = {
+  campagne: { bouton: "Campagne", nom: "ciel de campagne", cont: naturel,
+    texte: "Même loin des villes, le ciel n'est pas noir : l'air luit faiblement. Raie verte de l'oxygène à 557,7 nm, raies rouges à 630 nm, et surtout une forêt de raies dans l'infrarouge, émises par les molécules OH de la haute atmosphère.",
+    chiffres: "Ciel rural ≈ 21,5 mag/arcsec² · oxygène 557,7 et 630,0 nm · bandes OH au-delà de 700 nm" },
+  sodium: { bouton: "Banlieue (sodium)", nom: "banlieue, éclairage au sodium",
+    cont: (l) => naturel(l) + 1.45 * G(l, 577, 8) + 1.6 * G(l, 601, 11) + 0.55 * G(l, 589, 32) + 0.12 * G(l, 498, 5),
+    texte: "Éclairage public ancien : lampes au sodium haute pression, à la lumière orangée, et lampes au mercure. Leur lumière se concentre entre 560 et 620 nm et sur quelques raies. C'est facile à couper avec un filtre.",
+    chiffres: "Sodium 589,0 et 589,6 nm (élargi de 560 à 620 nm), 819 nm · mercure 435,8 et 546,1 nm · banlieue ≈ 19 mag/arcsec²" },
+  led: { bouton: "Banlieue (LED)", nom: "banlieue, éclairage LED",
+    cont: (l) => naturel(l) + 1.25 * G(l, 450, 11) + 0.95 * (l < 595 ? G(l, 595, 55) : G(l, 595, 80)),
+    texte: "Les LED blanches, qui remplacent le sodium, ont un pic bleu vers 450 nm et une large bosse de 500 à 700 nm. Leur lumière couvre tout le visible : seul un filtre étroit passe à côté.",
+    chiffres: "LED 4000 K : pic à 450 nm, bosse centrée vers 600 nm · banlieue ≈ 19 mag/arcsec²" },
+  lune: { bouton: "Pleine Lune", nom: "pleine Lune",
+    cont: (l) => naturel(l) + 0.85 * planckN(l, 5800, 500) * (500 / l) ** 4,
+    texte: "La Lune éclaire l'atmosphère, qui diffuse surtout le bleu, comme le ciel de jour. Le fond est fort dans le bleu et le vert, plus faible vers Hα et SII. Les filtres Hα et SII permettent donc de photographier même à la pleine Lune.",
+    chiffres: "Pleine Lune : fond ≈ 18 mag/arcsec² · lumière diffusée ∝ 1/λ⁴" },
+};
+// raies du fond de ciel : hauteur selon le ciel [campagne, sodium, led, lune]
+const RAIES_CIEL = [
+  [557.7, [0.55, 0.55, 0.55, 0.55]], [630.0, [0.22, 0.22, 0.22, 0.22]], [636.4, [0.07, 0.07, 0.07, 0.07]],
+  [589.3, [0.12, 0, 0.12, 0.12]],
+  [404.7, [0, 0.35, 0, 0]], [435.8, [0, 0.9, 0, 0]], [546.1, [0, 1.2, 0, 0]], [577.0, [0, 0.4, 0, 0]], [579.1, [0, 0.45, 0, 0]],
+  [568.8, [0, 0.5, 0, 0]], [615.4, [0, 0.45, 0, 0]], [819.0, [0, 0.9, 0, 0]],
+  ...[[731, 0.12], [740, 0.16], [751, 0.1], [772, 0.14], [779, 0.2], [791, 0.18], [799, 0.12], [828, 0.22], [835, 0.3], [846, 0.26],
+    [865, 0.2], [877, 0.32], [886, 0.36], [919, 0.22], [930, 0.3], [938, 0.38], [947, 0.3], [969, 0.26], [981, 0.36], [993, 0.3]]
+    .map(([l, h]) => [l, [h, h, h, h]]),
+];
+const ICIEL = { campagne: 0, sodium: 1, led: 2, lune: 3 };
+
+// raies de la nébuleuse de la Rosette (intensités relatives typiques d'une région HII)
+const RAIES_NEB = {
+  ha: [[656.28, 2.4]],
+  nii: [[654.80, 0.27], [658.35, 0.8]],
+  hb: [[486.13, 0.7]],
+  o3: [[495.89, 0.43], [500.68, 1.3]],
+  s2: [[671.64, 0.3], [673.08, 0.22]],
+};
+const OBJETS = {
+  rosette: { bouton: "Rosette (nébuleuse)", nom: "Rosette" },
+  m31: { bouton: "M31 (galaxie)", nom: "M31" },
+};
+const contM31 = (l) => 0.16 * planckN(l, 4500, 650);
+const contEtoiles = (l) => planckN(l, 6000, 480);
+
+// filtres : bandes [début, fin] en nm, ou centres de raies (bande étroite réglable)
+const ETROITS = ["ha", "hb", "o3", "s2", "bi"];
+const FILTRES = {
+  aucun: { bouton: "Aucun", nom: "sans filtre", groupe: "large",
+    texte: "Sans filtre, le capteur reçoit tout ce qu'il sait détecter, de l'ultraviolet proche à l'infrarouge. Avec une lunette, l'ultraviolet et l'infrarouge ne font pas leur mise au point au même endroit que le visible : les étoiles s'entourent d'un halo.",
+    chiffres: () => "Plage reçue : de 350 à 1000 nm environ, limitée par le capteur" },
+  uvir: { bouton: "UV/IR-cut", nom: "UV/IR-cut", groupe: "large", bandes: [[400, 690]],
+    texte: "Le filtre de base d'une caméra couleur ou d'un appareil photo défiltré. Il garde tout le visible et coupe l'ultraviolet et l'infrarouge, que le capteur voit mais que l'optique ne met pas au point : les étoiles restent fines. Il ne fait rien contre la pollution lumineuse.",
+    chiffres: () => "Bande 400–690 nm · transmission > 95 %" },
+  lum: { bouton: "Luminance", nom: "luminance (L)", groupe: "large", bandes: [[400, 700]],
+    texte: "Le filtre « L » d'une caméra monochrome : tout le visible en une seule image, pour le détail. On ajoute ensuite la couleur avec des poses plus courtes derrière les filtres rouge, vert et bleu : c'est la méthode LRVB (LRGB).",
+    chiffres: () => "Bande 400–700 nm · transmission > 95 %" },
+  r: { bouton: "Rouge", nom: "rouge (R)", groupe: "large", bandes: [[590, 700]],
+    texte: "L'une des trois couleurs de la méthode RVB en caméra monochrome. Les jeux récents laissent un trou entre le vert et le rouge, vers 580 nm, qui coupe la raie du sodium.",
+    chiffres: () => "Bande ≈ 590–700 nm · laisse passer Hα et SII" },
+  v: { bouton: "Vert", nom: "vert (V)", groupe: "large", bandes: [[495, 575]],
+    texte: "La couche verte de la méthode RVB. Le vert et le bleu se recouvrent vers 500 nm, pour que la raie OIII apparaisse dans les deux couches : elle sort alors bleu-vert, sa vraie couleur.",
+    chiffres: () => "Bande ≈ 495–575 nm · laisse passer OIII" },
+  b: { bouton: "Bleu", nom: "bleu (B)", groupe: "large", bandes: [[400, 505]],
+    texte: "La couche bleue de la méthode RVB. C'est la plus touchée par la Lune, dont la lumière diffusée par l'air est surtout bleue.",
+    chiffres: () => "Bande ≈ 400–505 nm · laisse passer Hβ et OIII" },
+  lpr: { bouton: "Anti-pollution", nom: "anti-pollution", groupe: "large", bandes: [[430, 540], [635, 700]],
+    texte: "Filtre large bande « anti-pollution » (type CLS, L-Pro ou IDAS LPS). Il coupe les zones où se concentrent les lampes au sodium et au mercure, et garde le reste du visible, Hα et OIII compris. Très efficace contre l'ancien éclairage orange, il ne gagne presque rien contre les LED.",
+    chiffres: () => "Profil typique : bandes ≈ 430–540 nm et 635–700 nm · coupe le mercure (546 nm) et le sodium (560–630 nm)" },
+  ha: { bouton: "Hα", nom: "Hα", groupe: "etroit", raies: [656.3],
+    texte: "Filtre étroit centré sur la raie rouge de l'hydrogène. Il garde plus de 90 % de la raie et coupe presque tout le reste : il marche en ville et sous la pleine Lune. C'est le premier filtre étroit à acheter.",
+    chiffres: (bw) => `Centré sur 656,3 nm · bande de ${bw} nm (courant : 3, 5, 6,5 ou 7 nm) · transmission ≈ 90 %` },
+  hb: { bouton: "Hβ", nom: "Hβ", groupe: "etroit", raies: [486.1],
+    texte: "Filtre étroit sur la raie bleu-vert de l'hydrogène. Rare en photo, il sert surtout en visuel, sur quelques nébuleuses très riches en hydrogène comme la Tête de Cheval ou la nébuleuse California.",
+    chiffres: (bw) => `Centré sur 486,1 nm · bande de ${bw} nm` },
+  o3: { bouton: "OIII", nom: "OIII", groupe: "etroit", raies: [500.7],
+    texte: "Filtre étroit sur la raie de l'oxygène deux fois ionisé. Il révèle les nébuleuses planétaires et le cœur des nébuleuses. La raie est dans le vert, où la Lune éclaire beaucoup. En visuel, le « filtre OIII » est plus large (≈ 12 nm) et garde les deux raies.",
+    chiffres: (bw) => `Centré sur 500,7 nm · bande de ${bw} nm` },
+  s2: { bouton: "SII", nom: "SII", groupe: "etroit", raies: [672.4],
+    texte: "Filtre étroit sur le doublet du soufre, la troisième couleur de la palette Hubble (SHO). Le signal est faible : il faut souvent deux fois plus de poses qu'en Hα.",
+    chiffres: (bw) => `Centré sur 672 nm · bande de ${bw} nm` },
+  bi: { bouton: "Bibande", nom: "bibande Hα + OIII", groupe: "multi", raies: [656.3, 500.7],
+    texte: "Deux bandes étroites, Hα et OIII, dans un seul filtre, pour les caméras couleur et les appareils défiltrés : les pixels rouges reçoivent Hα, les verts et les bleus reçoivent OIII. Une seule série de poses donne une image en couleurs (palette HOO). Avec une caméra monochrome, on préfère deux filtres séparés.",
+    chiffres: (bw) => `Hα + OIII, ${bw} nm chacune · type L-eXtreme (7 nm) ou L-Ultimate (3 nm)` },
+  tri: { bouton: "Tribande", nom: "tribande Hα + Hβ + OIII", groupe: "multi", bandes: [[483, 507], [651, 661]],
+    texte: "Filtre multibande plus large : Hα dans une bande de 10 nm, Hβ et OIII ensemble dans une bande d'environ 24 nm. Il laisse passer plus de fond qu'un bibande, mais garde des couleurs plus naturelles. Il convient aux ciels moyennement pollués.",
+    chiffres: () => "Hα 10 nm · Hβ + OIII ≈ 24 nm · type L-eNhance" },
+  uhc: { bouton: "UHC (visuel)", nom: "UHC", groupe: "multi", bandes: [[480, 510], [640, 700]],
+    texte: "Filtre « ultra haut contraste », conçu pour l'observation à l'oculaire. Il garde Hβ et OIII dans une bande d'environ 30 nm, et le rouge au-delà de 640 nm. Les nébuleuses en émission et les planétaires se détachent nettement du fond. Il sert aussi en photo, comme anti-pollution assez sélectif.",
+    chiffres: () => "Bandes ≈ 480–510 nm et 640–700 nm · coulant 31,75 ou 50,8 mm" },
+  ir: { bouton: "Passe-IR 685", nom: "passe-infrarouge 685 nm", groupe: "plan",
+    texte: "Il bloque tout le visible et ne laisse passer que l'infrarouge, au-delà de 685 nm. On l'utilise en planétaire et sur la Lune : la turbulence dévie moins l'infrarouge, l'image est plus stable et plus fine. Pour Jupiter et Saturne, il existe aussi un filtre méthane, centré sur une bande d'absorption à 889 nm.",
+    chiffres: () => "Coupe sous 685 nm · utile jusqu'à ≈ 1000 nm, limite du capteur" },
+};
+const st = { filtre: "ha", ciel: "led", objet: "rosette", echelle: "complet" };
+
+function transmission(l, f = st.filtre, bw = S.state.bande) {
+  const F = FILTRES[f];
+  if (f === "aucun") return 1;
+  if (f === "ir") return 0.95 * sig((l - 685) / 4);
+  if (F.raies) {
+    const tmax = bw < 5 ? 0.88 : 0.92;
+    let t = 0;
+    for (const c of F.raies) t = Math.max(t, tmax * sig((l - c + bw / 2) / 0.25) * sig((c + bw / 2 - l) / 0.25));
+    return t;
+  }
+  let t = 0;
+  for (const [a, b] of F.bandes) t = Math.max(t, 0.96 * sig((l - a) / 2.5) * sig((b - l) / 2.5));
+  return t;
+}
+const fondCiel = (l) => CIELS[st.ciel].cont(l);
+const contObjet = (l) => (st.objet === "m31" ? contM31(l) : 0);
+
+// ---------- Couleur d'une longueur d'onde ----------
+const C_UV = [0.36, 0.26, 0.62], C_IR = [0.5, 0.12, 0.24];
+function rvbLambda(l) {
+  let r = 0, g = 0, b = 0;
+  const v = Math.min(Math.max(l, 380), 700);
+  if (v < 440) { r = (440 - v) / 60; b = 1; }
+  else if (v < 490) { g = (v - 440) / 50; b = 1; }
+  else if (v < 510) { g = 1; b = (510 - v) / 20; }
+  else if (v < 580) { r = (v - 510) / 70; g = 1; }
+  else if (v < 645) { r = 1; g = (645 - v) / 65; }
+  else r = 1;
+  let c = [r, g, b];
+  const mix = (a, k) => c.map((x, i) => x * (1 - k) + a[i] * k);
+  if (l < 410) c = mix(C_UV, Math.min(1, (410 - l) / 30));
+  if (l > 690) c = mix(C_IR, Math.min(1, (l - 690) / 50));
+  return c;
+}
+const couleurLambda = (l, k = 1) => { const [r, g, b] = rvbLambda(l); return new THREE.Color().setRGB(r * k, g * k, b * k, THREE.SRGBColorSpace); };
+const cssLambda = (l, a = 1) => { const [r, g, b] = rvbLambda(l); return `rgba(${r * 255 | 0},${g * 255 | 0},${b * 255 | 0},${a})`; };
+
+// ---------- Plage affichée (zoom animé) ----------
+const plage = { lo: 350, hi: 1000 };
+let zoom = null;
+const X = (l) => -W / 2 + (l - plage.lo) / (plage.hi - plage.lo) * W;
+const dansPlage = (l) => l >= plage.lo - 0.01 && l <= plage.hi + 0.01;
+const unitesParNm = () => W / (plage.hi - plage.lo);
+
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+const nmTxt = (bw) => `${bw} nm`;
+const boutons = (obj, prefixe, fn, filtreGroupe) => Object.entries(obj).filter(([, o]) => !filtreGroupe || o.groupe === filtreGroupe)
+  .map(([id, o]) => ({ id: prefixe + id, label: o.bouton, onClick: () => fn(id) }));
+const choisirFiltre = (id) => { st.filtre = id; maj(); };
+const choisirCiel = (id) => { st.ciel = id; maj(); };
+const choisirObjet = (id) => { st.objet = id; maj(); };
+function choisirEchelle(id) {
+  st.echelle = id;
+  const E = ECHELLES[id];
+  zoom = { from: { ...plage }, to: { lo: E.lo, hi: E.hi }, debut: performance.now(), t: 0 };
+  majBoutons();
+}
+
+// sur téléphone (écran étroit), le spectre de 14 unités demande plus de recul, centré sur l'axe
+const etroit = () => innerWidth < 700;
+const vueCible = (c) => (etroit() ? [0, c[1] + 1.5, c[2]] : c);
+function vuePos(p, c) {
+  if (!etroit()) return p;
+  const cc = vueCible(c);
+  return p.map((v, i) => cc[i] + (v - c[i]) * 2.2);
+}
+
+const S = createSchema({
+  surtitre: "Support de formation · Astrophotographie",
+  titre: "Filtres",
+  sousTitre: "Exemple : Rosette (NGC 2237) · ciel de banlieue · filtres 7 nm",
+  commandes: [
+    { type: "curseur", id: "bande", label: "Bande passante", min: 3, max: 12, pas: 1, valeur: 7, format: nmTxt, onInput: () => maj() },
+    { type: "raccourcis", id: "f-large", label: "Large bande", boutons: boutons(FILTRES, "f-", choisirFiltre, "large") },
+    { type: "raccourcis", id: "f-etroit", label: "Bande étroite", boutons: boutons(FILTRES, "f-", choisirFiltre, "etroit") },
+    { type: "raccourcis", id: "f-multi", label: "Multibande et visuel", boutons: boutons(FILTRES, "f-", choisirFiltre, "multi") },
+    { type: "raccourcis", id: "f-plan", label: "Planétaire", boutons: boutons(FILTRES, "f-", choisirFiltre, "plan") },
+    { type: "raccourcis", id: "ciels", label: "Ciel", boutons: boutons(CIELS, "c-", choisirCiel) },
+    { type: "raccourcis", id: "objets", label: "Objet", boutons: boutons(OBJETS, "o-", choisirObjet) },
+    { type: "raccourcis", id: "echelles", label: "Spectre affiché", boutons: boutons(ECHELLES, "e-", choisirEchelle) },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => vuePos([7.4, 6.6, 17.5], [1.3, 1.3, 0]), cible: () => vueCible([1.3, 1.3, 0]) },
+    { id: "face", label: "Face au spectre", pos: () => vuePos([2.1, 1.4, 20], [2.1, 1.4, 0]), cible: () => vueCible([2.1, 1.4, 0]) },
+    { id: "plongee", label: "Plongée", pos: () => vuePos([2.4, 11.5, 7.5], [1.4, 1.2, 0]), cible: () => vueCible([1.4, 1.2, 0]) },
+  ],
+  apercu: { titre: "Image simulée" },
+  intro: () => `
+    <div class="eyebrow">Ce que fait un filtre</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La lumière du ciel mélange deux choses : le fond de ciel (pollution lumineuse, Lune, lueur de l'air), étalé sur tout le spectre, et la lumière de la nébuleuse, concentrée sur quelques raies fines." },
+      { couleur: SEG[1], texte: "Le filtre est une lame de verre couverte de dizaines de couches minces. Il ne laisse passer que certaines longueurs d'onde : ses bandes passantes." },
+      { couleur: SEG[2], texte: "Tout le reste est renvoyé vers le ciel, comme par un miroir." },
+      { couleur: SEG[3], texte: "Le capteur reçoit la raie presque intacte et très peu de fond : la nébuleuse ressort." },
+    ])}
+    <p class="spec">Plus la bande est étroite, plus le fond est coupé. Mais un filtre étroit n'aide que les objets qui émettent sur des raies (nébuleuses en émission, nébuleuses planétaires, rémanents de supernova), pas les galaxies ni les amas d'étoiles.</p>`,
+});
+
+// ---------- Rideaux de spectre (surface lumineuse colorée par longueur d'onde) ----------
+const NR = 1300;
+function rideau() {
+  const pos = new Float32Array(NR * 2 * 3), col = new Float32Array(NR * 2 * 3), idx = [];
+  for (let i = 0; i < NR - 1; i++) { const a = 2 * i; idx.push(a, a + 2, a + 1, a + 1, a + 2, a + 3); }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("color", new THREE.BufferAttribute(col, 3));
+  g.setIndex(idx);
+  const surface = new THREE.Mesh(g, M.voile(0.85));
+  surface.frustumCulled = false;
+  const lp = new Float32Array(NR * 3), gl = new THREE.BufferGeometry();
+  gl.setAttribute("position", new THREE.BufferAttribute(lp, 3));
+  const ligne = new THREE.Line(gl, new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.45, depthWrite: false }));
+  ligne.frustumCulled = false;
+  return {
+    surface, ligne,
+    // bas(l), haut(l) : hauteurs au-dessus de la base ; couleur(l) → [r,g,b] linéaire
+    poser(base, bas, haut, couleur) {
+      const c = new THREE.Color();
+      for (let i = 0; i < NR; i++) {
+        const l = plage.lo + (plage.hi - plage.lo) * i / (NR - 1), x = X(l);
+        const yb = base + bas(l), yh = base + haut(l);
+        pos.set([x, yb, 0, x, yh, 0], i * 6);
+        couleur(l, c);
+        col.set([c.r * 0.22, c.g * 0.22, c.b * 0.22, c.r * 0.9, c.g * 0.9, c.b * 0.9], i * 6);
+        lp.set([x, yh, 0.004], i * 3);
+      }
+      g.attributes.position.needsUpdate = true; g.attributes.color.needsUpdate = true;
+      gl.attributes.position.needsUpdate = true;
+    },
+  };
+}
+const coulSpectre = (l, c) => c.copy(couleurLambda(l));
+const AMBRE = new THREE.Color(COULEURS.ambre);
+const coulAmbre = (l, c) => c.copy(AMBRE);
+
+// ---------- Fond de ciel ----------
+const ciel = S.part("ciel", "Fond de ciel", { ancre: [0, 0, 0] });
+const rCielHaut = rideau(), rCielBas = rideau();
+S.add(ciel, rCielHaut.surface); ciel.group.add(rCielHaut.ligne);
+S.scene.add(rCielBas.surface, rCielBas.ligne);
+
+// barres de raies (raie fine posée sur le continu)
+const geoBarre = new THREE.BoxGeometry(1, 1, 0.05);
+function barre(l, couleur, opacite = 0.95) {
+  return mesh(geoBarre, M.lumineux(couleur ?? couleurLambda(l).getHex(), opacite));
+}
+const barresCiel = RAIES_CIEL.map(([l, hs]) => {
+  const haut = S.add(ciel, barre(l, null, 0.8)), bas = barre(l, null, 0.8);
+  S.scene.add(bas);
+  return { l, hs, haut, bas };
+});
+
+// ---------- Raies de la nébuleuse ----------
+const INFOS_RAIES = {
+  ha: { nom: "Raie Hα", texte: "Raie rouge de l'hydrogène, émise quand l'électron d'un atome retombe du niveau 3 au niveau 2. L'hydrogène, ionisé par les étoiles chaudes voisines, est le gaz le plus abondant : Hα est la raie la plus intense de presque toutes les nébuleuses en émission.", chiffres: "656,3 nm · palette SHO : vert · palette HOO : rouge" },
+  nii: { nom: "Raies NII", texte: "Doublet de l'azote ionisé, de part et d'autre de Hα, à moins de 2 nm. Un filtre Hα de 7 nm le laisse passer avec Hα, un filtre de 3 nm le coupe en grande partie. En photo, ce n'est pas gênant : l'image est juste un peu plus lumineuse.", chiffres: "654,8 nm et 658,4 nm · rapport 1 à 3" },
+  hb: { nom: "Raie Hβ", texte: "Autre raie de l'hydrogène (du niveau 4 au niveau 2), bleu-vert. Environ trois fois plus faible que Hα, souvent plus encore car la poussière atténue le bleu.", chiffres: "486,1 nm · environ 1/3 de Hα" },
+  o3: { nom: "Raies OIII", texte: "Raies de l'oxygène deux fois ionisé, qui demandent des étoiles très chaudes. Elles dominent dans les nébuleuses planétaires (Dumbbell, Anneau) et au cœur des grandes nébuleuses. Les deux raies ont un rapport fixe de 3 à 1 : un filtre de 7 nm ne garde que la plus forte.", chiffres: "500,7 nm et 495,9 nm (3 à 1) · palette SHO : bleu" },
+  s2: { nom: "Raies SII", texte: "Doublet du soufre ionisé, dans le rouge, tout près de Hα. Il marque le gaz moins ionisé : bords des nébuleuses, ondes de choc des rémanents de supernova. Il est souvent dix fois plus faible que Hα.", chiffres: "671,6 nm et 673,1 nm · palette SHO : rouge" },
+};
+const raiesNeb = [];
+const partsNeb = {};
+for (const [id, liste] of Object.entries(RAIES_NEB)) {
+  const I = INFOS_RAIES[id];
+  const p = partsNeb[id] = S.part("r-" + id, I.nom, { texte: I.texte, chiffres: I.chiffres, etiquette: false });
+  for (const [l, h] of liste) {
+    const r = { id, l, h, haut: S.add(p, barre(l)), bas: S.add(p, barre(l)), halo: new THREE.Sprite(new THREE.SpriteMaterial({ map: textureHalo(), color: couleurLambda(l), transparent: true, depthWrite: false, blending: THREE.AdditiveBlending })) };
+    r.halo.scale.setScalar(0.45);
+    p.group.add(r.halo);
+    raiesNeb.push(r);
+  }
+  // étiquette sur la raie la plus forte ; NII seulement en zoom (trop près de Hα sinon)
+  const lmax = liste.reduce((a, b) => (b[1] > a[1] ? b : a));
+  const r = raiesNeb.find((x) => x.l === lmax[0]);
+  S.label(I.nom.replace("Raies ", "").replace("Raie ", ""), () => new THREE.Vector3(X(r.l), r.haut.position.y + r.haut.scale.y / 2 + 0.12, 0), {
+    partId: p.id, visible: () => p.group.visible && dansPlage(r.l) && (id !== "nii" || unitesParNm() > 0.12),
+  });
+}
+
+// ---------- Galaxie M31 (continu stellaire) ----------
+const galaxie = S.part("galaxie", "Lumière de la galaxie", {
+  texte: "La lumière d'une galaxie vient de centaines de milliards d'étoiles : un spectre continu, sans raie dominante, un peu plus rouge que celui du Soleil. Un filtre étroit lui retire donc autant de lumière qu'au fond de ciel : rien à gagner. Seules ses régions de formation d'étoiles, de petits nœuds de gaz ionisé, ressortent en Hα.",
+  chiffres: "M31 : magnitude 3,4 · 3° × 1° · à 2,5 millions d'années-lumière",
+});
+const rGalHaut = rideau(), rGalBas = rideau();
+S.add(galaxie, rGalHaut.surface); S.add(galaxie, rGalBas.surface);
+rGalHaut.ligne.visible = rGalBas.ligne.visible = false;
+const barreGal = { l: 656.3, h: 0.14, haut: S.add(galaxie, barre(656.3)), bas: S.add(galaxie, barre(656.3)) };
+
+// ---------- Règles graduées ----------
+function regle(y) {
+  const cv = document.createElement("canvas"); cv.width = 2800; cv.height = 140;
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace; tex.anisotropy = 4;
+  const mat = M.lumineux(0xffffff, 0.999); mat.map = tex;
+  const m = mesh(new THREE.PlaneGeometry(W, 0.7), mat, 0, y, 0.01);
+  S.scene.add(m);
+  return { cv, tex, m };
+}
+const regles = [regle(YT - 0.38), regle(YB - 0.38)];
+function dessinerRegles() {
+  const { lo, hi } = plage, span = hi - lo;
+  const pas = span > 300 ? 50 : span > 100 ? 10 : 5, pasTexte = span > 300 ? 100 : span > 100 ? 50 : 10;
+  for (const { cv, tex } of regles) {
+    const c = cv.getContext("2d"), w = cv.width, px = (l) => (l - lo) / span * w;
+    c.clearRect(0, 0, w, cv.height);
+    for (let x = 0; x < w; x += 2) { c.fillStyle = cssLambda(lo + span * x / w, 0.75); c.fillRect(x, 0, 2, 36); }
+    c.font = "bold 28px Arial"; c.textAlign = "center"; c.textBaseline = "middle";
+    const zone = (a, b, t) => { const xa = px(Math.max(a, lo)), xb = px(Math.min(b, hi)); if (xb - xa > 90) { c.fillStyle = "rgba(255,255,255,0.92)"; c.fillText(t, (xa + xb) / 2, 19); } };
+    zone(lo, 400, "UV"); zone(400, 700, "Visible"); zone(700, hi, "Infrarouge");
+    c.fillStyle = "#c4d0e0"; c.strokeStyle = "rgba(196,208,224,0.8)"; c.lineWidth = 2;
+    c.font = "40px Arial";
+    for (let l = Math.ceil(lo / pas) * pas; l <= hi; l += pas) {
+      const x = px(l), maj = l % pasTexte === 0;
+      c.beginPath(); c.moveTo(x, 36); c.lineTo(x, maj ? 64 : 50); c.stroke();
+      if (maj && x > 40 && x < w - 90) c.fillText(String(l), x, 100);
+    }
+    c.textAlign = "right"; c.fillText("nm", w - 8, 100);
+    tex.needsUpdate = true;
+  }
+}
+
+// ---------- Filtre (lame interférentielle) ----------
+const filtre = S.part("filtre", "Filtre", {
+  ancre: [W / 2 - 1.2, YP + 0.05, 1.15],
+  extra: () => `<p>Ces filtres sont interférentiels : des dizaines de couches minces font interférer la lumière, si bien que les longueurs d'onde hors bande sont réfléchies, pas absorbées. Sous un faisceau très ouvert (en dessous de f/3), les bandes glissent de quelques nm vers le bleu : on choisit alors des filtres « haute vitesse ».</p>
+    <p class="spec">Diamètres courants : 31,75 mm, 36 mm (roue 7 × 36), 50,8 mm · épaisseur 1 à 2 mm. Aucun de ces filtres ne protège du Soleil.</p>`,
+});
+const TEXW = 2048;
+const dataC = new Uint8Array(TEXW * 4), dataMR = new Uint8Array(TEXW * 4);
+const texC = new THREE.DataTexture(dataC, TEXW, 1); texC.colorSpace = THREE.SRGBColorSpace; texC.magFilter = THREE.LinearFilter;
+const texMR = new THREE.DataTexture(dataMR, TEXW, 1); texMR.magFilter = THREE.LinearFilter;
+{
+  const mat = M.filtre(0xffffff);
+  Object.assign(mat, { map: texC, metalnessMap: texMR, roughnessMap: texMR, metalness: 1, roughness: 1, opacity: 1, side: THREE.DoubleSide, depthWrite: false });
+  const lame = S.add(filtre, mesh(new THREE.PlaneGeometry(W, 2.2).rotateX(-Math.PI / 2), mat, 0, YP, 0));
+  lame.renderOrder = 2;
+  for (const z of [-1.15, 1.15]) S.add(filtre, mesh(new THREE.BoxGeometry(W + 0.3, 0.12, 0.1), M.alu(), 0, YP, z));
+  for (const x of [-W / 2 - 0.1, W / 2 + 0.1]) S.add(filtre, mesh(new THREE.BoxGeometry(0.1, 0.12, 2.4), M.alu(), x, YP, 0));
+}
+function dessinerFiltre() {
+  const argent = [205, 212, 222];
+  for (let i = 0; i < TEXW; i++) {
+    const l = plage.lo + (plage.hi - plage.lo) * (i + 0.5) / TEXW, t = transmission(l), [r, g, b] = rvbLambda(l);
+    dataC.set([argent[0] * (1 - t) + r * 255 * t, argent[1] * (1 - t) + g * 255 * t, argent[2] * (1 - t) + b * 255 * t, 255 * (0.72 - 0.5 * t)], i * 4);
+    dataMR.set([0, 255 * (0.14 + 0.3 * t), 255 * 0.95 * (1 - t), 255], i * 4);
+  }
+  texC.needsUpdate = true; texMR.needsUpdate = true;
+}
+
+// ---------- Capteur ----------
+const capteur = S.part("capteur", "Capteur", {
+  ancre: [W / 2 - 1.2, YS + 0.08, 1.2],
+  texte: "Capteur monochrome : sans matrice de Bayer, chaque pixel reçoit toute la lumière qui traverse le filtre. Il voit de l'ultraviolet proche jusqu'à l'infrarouge vers 1000 nm, bien au-delà de l'œil (400 à 700 nm). Avec un capteur couleur, une raie Hα n'éclaire que les pixels rouges, un sur quatre : d'où les filtres bibande, pensés pour ces caméras.",
+  chiffres: "ASI2600MM : 6248 × 4176 pixels de 3,76 µm · rendement ≈ 90 % au maximum, vers 500 nm, ≈ 70 % à 656 nm",
+});
+S.add(capteur, mesh(new THREE.BoxGeometry(W + 0.3, 0.1, 2.4), M.silicium(), 0, YS, 0));
+S.add(capteur, mesh(new THREE.BoxGeometry(W + 0.5, 0.16, 2.6), M.noir(), 0, YS - 0.14, 0));
+
+// étiquettes libres
+const lumVis = () => true;
+S.label("Avant le filtre", () => new THREE.Vector3(-W / 2 + 0.9, YT + 0.95, 0), { lumiere: true, visible: lumVis });
+S.label("Après le filtre", () => new THREE.Vector3(-W / 2 + 0.9, YB + 0.95, 0), { lumiere: true, visible: lumVis });
+
+// ---------- Mise à jour du spectre 3D ----------
+function placerBarre(b, base, cont, h, w) {
+  b.scale.set(w, Math.max(h, 0.0001), 1);
+  b.position.set(b.userData.x, base + cont + h / 2, 0.02);
+  b.visible = h > 0.004;
+}
+function majSpectre() {
+  const T = (l) => transmission(l), ic = ICIEL[st.ciel], m31 = st.objet === "m31";
+  rCielHaut.poser(YT, () => 0, fondCiel, coulSpectre);
+  rCielBas.poser(YB, () => 0, (l) => fondCiel(l) * T(l), coulSpectre);
+  if (m31) {
+    rGalHaut.poser(YT, fondCiel, (l) => fondCiel(l) + contM31(l), coulAmbre);
+    rGalBas.poser(YB, (l) => fondCiel(l) * T(l), (l) => (fondCiel(l) + contM31(l)) * T(l), coulAmbre);
+  }
+  const w = Math.max(0.045, 0.5 * unitesParNm());
+  const contTot = (l) => fondCiel(l) + contObjet(l);
+  for (const b of barresCiel) {
+    const h = b.hs[ic], vis = dansPlage(b.l), t = T(b.l), x = X(b.l);
+    b.haut.userData.x = b.bas.userData.x = x;
+    placerBarre(b.haut, YT, contTot(b.l), vis ? h : 0, w);
+    placerBarre(b.bas, YB, contTot(b.l) * t, vis ? h * t : 0, w);
+  }
+  for (const r of raiesNeb) {
+    const vis = dansPlage(r.l), t = T(r.l), x = X(r.l);
+    r.haut.userData.x = r.bas.userData.x = x;
+    placerBarre(r.haut, YT, fondCiel(r.l), vis ? r.h : 0, w);
+    placerBarre(r.bas, YB, fondCiel(r.l) * t, vis ? r.h * t : 0, w);
+    r.halo.position.set(x, YT + fondCiel(r.l) + r.h, 0.03);
+    r.halo.visible = vis;
+  }
+  for (const [id, p] of Object.entries(partsNeb)) p.group.visible = !m31 && RAIES_NEB[id].some(([l]) => dansPlage(l));
+  galaxie.group.visible = m31;
+  {
+    const b = barreGal, vis = dansPlage(b.l), t = T(b.l);
+    b.haut.userData.x = b.bas.userData.x = X(b.l);
+    placerBarre(b.haut, YT, contTot(b.l), vis ? b.h : 0, w);
+    placerBarre(b.bas, YB, contTot(b.l) * t, vis ? b.h * t : 0, w);
+  }
+  // ancres des étiquettes
+  const la = plage.lo + 0.3 * (plage.hi - plage.lo);
+  ciel.ancre.set(X(la), YT + fondCiel(la) + 0.1, 0);
+  const lg = Math.min(Math.max(600, plage.lo), plage.hi);
+  galaxie.ancre.set(X(lg), YT + contTot(lg) + 0.12, 0);
+  dessinerFiltre();
+  dessinerRegles();
+}
+
+// ---------- Particules de lumière ----------
+const NPH = 220;
+const rnd = alea(20261129);
+const phGeo = new THREE.BufferGeometry();
+phGeo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(NPH * 3), 3));
+phGeo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(NPH * 3), 3));
+const photons = new THREE.Points(phGeo, new THREE.PointsMaterial({ size: 0.26, map: textureHalo(), vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+photons.frustumCulled = false;
+S.scene.add(photons);
+const PH = Array.from({ length: NPH }, (_, i) => ({ dec: rnd(), z: -0.3 + 0.9 * rnd(), cycle: -1, l: 500, passe: true, c: new THREE.Color() }));
+let tirage = null;
+function preparerTirage() {
+  // continu du fond (et de la galaxie) dans la plage affichée, plus les raies, tirées selon leur flux
+  const N = 400, cum = [], ls = [];
+  let tot = 0;
+  for (let i = 0; i < N; i++) {
+    const l = plage.lo + (plage.hi - plage.lo) * (i + 0.5) / N;
+    tot += (fondCiel(l) + contObjet(l) * 3) * (plage.hi - plage.lo) / N;
+    cum.push(tot); ls.push(l);
+  }
+  const discretes = [];
+  for (const b of barresCiel) if (dansPlage(b.l) && b.hs[ICIEL[st.ciel]] > 0) { tot += b.hs[ICIEL[st.ciel]] * LARG_RAIE; discretes.push([tot, b.l]); }
+  const neb = st.objet === "rosette" ? raiesNeb.filter((r) => dansPlage(r.l)) : [];
+  const totNeb = neb.reduce((s, r) => s + r.h, 0);
+  tirage = { cum, ls, discretes, tot, neb, totNeb, pas: (plage.hi - plage.lo) / N };
+}
+function tirerLambda() {
+  const t = tirage;
+  if (t.neb.length && rnd() < 0.35) {
+    let u = rnd() * t.totNeb;
+    for (const r of t.neb) { u -= r.h; if (u <= 0) return r.l; }
+    return t.neb.at(-1).l;
+  }
+  const u = rnd() * t.tot;
+  if (u > t.cum.at(-1)) { for (const [c, l] of t.discretes) if (u <= c) return l; return t.discretes.at(-1)?.[1] ?? t.ls[0]; }
+  let a = 0, b = t.cum.length - 1;
+  while (a < b) { const m = (a + b) >> 1; if (t.cum[m] < u) a = m + 1; else b = m; }
+  return t.ls[a] + (rnd() - 0.5) * t.pas;
+}
+const PERIODE = 2.6, L1 = YCIEL - YP, L2 = YP - YS, LR = 2.6;
+function majPhotons(time) {
+  const P = phGeo.attributes.position, C = phGeo.attributes.color;
+  for (let i = 0; i < NPH; i++) {
+    const p = PH[i], u = time / PERIODE + p.dec, cyc = Math.floor(u);
+    if (cyc !== p.cycle) {
+      p.cycle = cyc; p.l = tirerLambda(); p.passe = rnd() < transmission(p.l);
+      p.c.copy(couleurLambda(p.l));
+    }
+    const f = u - cyc, total = L1 + (p.passe ? L2 : LR), s = f * total, x = X(p.l);
+    let y, z, k = 1;
+    if (s < L1) { y = YCIEL - s; z = p.z + 0.9 * (1 - s / L1); }
+    else if (p.passe) { const q = s - L1; y = YP - q; z = p.z - 0.9 * q / L1; }
+    else { const q = s - L1; y = YP + q; z = p.z - 0.9 * q / L1; k = 0.7 * (1 - q / LR); }
+    if (!dansPlage(p.l)) k = 0;
+    P.setXYZ(i, x, y, z);
+    C.setXYZ(i, p.c.r * k, p.c.g * k, p.c.b * k);
+  }
+  P.needsUpdate = true; C.needsUpdate = true;
+}
+
+// ---------- Image simulée (encart) ----------
+const IW = 192, IH = 128;
+function bruitFbm(graine) {
+  const h = (x, y) => { const s = Math.sin(x * 127.1 + y * 311.7 + graine * 74.7) * 43758.5453; return s - Math.floor(s); };
+  const lisse = (x, y) => {
+    const ix = Math.floor(x), iy = Math.floor(y), fx = x - ix, fy = y - iy, ux = fx * fx * (3 - 2 * fx), uy = fy * fy * (3 - 2 * fy);
+    const a = h(ix, iy), b = h(ix + 1, iy), c = h(ix, iy + 1), d = h(ix + 1, iy + 1);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
+  };
+  return (x, y) => { let v = 0, amp = 0.5, f = 1; for (let o = 0; o < 4; o++) { v += amp * lisse(x * f, y * f); amp *= 0.5; f *= 2; } return v; };
+}
+function etoiles(map, liste) {
+  for (const [ex, ey, a] of liste) {
+    const s = 0.7 + 0.9 * a, r = Math.ceil(s * 3);
+    for (let y = Math.max(0, Math.floor(ey) - r); y <= Math.min(IH - 1, Math.floor(ey) + r); y++)
+      for (let x = Math.max(0, Math.floor(ex) - r); x <= Math.min(IW - 1, Math.floor(ex) + r); x++)
+        map[y * IW + x] += a * Math.exp(-((x - ex) ** 2 + (y - ey) ** 2) / (2 * s * s));
+  }
+}
+function normaliser(map) { let m = 0; for (const v of map) m = Math.max(m, v); for (let i = 0; i < map.length; i++) map[i] /= m; return map; }
+const CARTES = (() => {
+  const r = alea(42), n1 = bruitFbm(1), n2 = bruitFbm(2), n3 = bruitFbm(3);
+  // Rosette : anneau de gaz autour d'une cavité creusée par l'amas NGC 2244
+  const ha = new Float32Array(IW * IH), o3 = new Float32Array(IW * IH), s2 = new Float32Array(IW * IH), etR = new Float32Array(IW * IH);
+  const globules = Array.from({ length: 12 }, () => { const a = r() * 6.283, d = 0.4 + 0.16 * r(); return [96 + Math.cos(a) * d * 48, 64 + Math.sin(a) * d * 48, 0.9 + 1.3 * r()]; });
+  for (let y = 0; y < IH; y++) for (let x = 0; x < IW; x++) {
+    const dx = (x - 96) / 48, dy = (y - 64) / 48, rr = Math.hypot(dx, dy), i = y * IW + x;
+    let vh = Math.exp(-(((rr - 0.62) / 0.3) ** 2)) * (0.35 + 1.0 * n1(x / 13, y / 13)) + 0.15 * Math.exp(-(((rr - 1.0) / 0.4) ** 2)) * n2(x / 20, y / 20);
+    for (const [gx, gy, gs] of globules) vh *= 1 - 0.6 * Math.exp(-((x - gx) ** 2 + (y - gy) ** 2) / (2 * gs * gs));
+    ha[i] = Math.max(0, vh);
+    o3[i] = Math.max(0, Math.exp(-(((rr - 0.42) / 0.24) ** 2)) * (0.3 + 0.9 * n2(x / 10, y / 10)));
+    s2[i] = Math.max(0, Math.exp(-(((rr - 0.78) / 0.26) ** 2)) * (0.1 + 1.6 * n3(x / 9, y / 9) ** 2));
+  }
+  const champ = (n) => Array.from({ length: n }, () => [r() * IW, r() * IH, 0.015 + 0.5 * r() ** 7]);
+  etoiles(etR, [...champ(170), ...Array.from({ length: 14 }, () => { const a = r() * 6.283, d = r() * 0.25 * 48; return [96 + Math.cos(a) * d, 64 + Math.sin(a) * d, 0.25 + 0.6 * r()]; })]);
+  // M31 : disque incliné, bulbe, bandes de poussière, anneau de régions HII, M32 et M110
+  const m31 = new Float32Array(IW * IH), hii = new Float32Array(IW * IH), etM = new Float32Array(IW * IH);
+  const ca = Math.cos(-0.62), sa = Math.sin(-0.62);
+  const ell = (x, y) => { const u = (x - 96) * ca - (y - 64) * sa, v = (x - 96) * sa + (y - 64) * ca; return [u, v]; };
+  for (let y = 0; y < IH; y++) for (let x = 0; x < IW; x++) {
+    const [u, v] = ell(x, y), re = Math.hypot(u / 92, v / 24), rb = Math.hypot(u, v) / 92, i = y * IW + x;
+    let val = 0.5 * Math.exp(-re / 0.3) + 3 * Math.exp(-rb / 0.035);
+    val *= 1 - 0.55 * Math.exp(-(((re - 0.52) / 0.05) ** 2)) * (v < 0 ? 1 : 0.4) - 0.35 * Math.exp(-(((re - 0.75) / 0.05) ** 2)) * (v < 0 ? 1 : 0.3);
+    val *= 0.85 + 0.3 * n1(x / 6, y / 6);
+    val += 0.9 * Math.exp(-(((x - 112) ** 2 + (y - 79) ** 2) / 8)) + 0.35 * Math.exp(-Math.hypot((x - 58) / 9, (y - 28) / 5.5));
+    m31[i] = Math.max(0, val);
+  }
+  const noeuds = [];
+  for (let k = 0; k < 46; k++) {
+    const a = r() * 6.283, d = 0.6 + 0.12 * (r() - 0.5), u = Math.cos(a) * d * 92, v = Math.sin(a) * d * 24;
+    noeuds.push([96 + u * ca + v * sa, 64 - u * sa + v * ca, 0.4 + 0.8 * r()]);
+  }
+  etoiles(hii, noeuds);
+  etoiles(etM, champ(190));
+  return { rosette: { ha: normaliser(ha), o3: normaliser(o3), s2: normaliser(s2), et: etR }, m31: { cont: m31, hii, et: etM } };
+})();
+const BRUIT = (() => { const r = alea(7), b = new Float32Array(IW * IH); for (let i = 0; i < b.length; i++) b[i] = Math.sqrt(-2 * Math.log(r() + 1e-9)) * Math.cos(6.283 * r()); return b; })();
+
+// flux reçus par le capteur à travers un filtre (intégrales sur 350–1000 nm)
+function integrer(fn, f, bw) { let s = 0; for (let l = 350; l <= 1000; l += 0.5) s += fn(l) * transmission(l, f, bw) * qe(l) * 0.5; return s; }
+const fluxRaies = (liste, f, bw) => liste.reduce((s, [l, h]) => s + h * LARG_RAIE * transmission(l, f, bw) * qe(l), 0);
+function bilan(f = st.filtre, bw = S.state.bande, ciel = st.ciel) {
+  const ic = ICIEL[ciel];
+  const B = integrer(CIELS[ciel].cont, f, bw) + fluxRaies(RAIES_CIEL.map(([l, hs]) => [l, hs[ic]]), f, bw);
+  const ha = fluxRaies([...RAIES_NEB.ha, ...RAIES_NEB.nii, ...RAIES_NEB.hb], f, bw);
+  const o3 = fluxRaies(RAIES_NEB.o3, f, bw), s2 = fluxRaies(RAIES_NEB.s2, f, bw);
+  const et = integrer(contEtoiles, f, bw) * 0.01;
+  const cont = integrer(contM31, f, bw), hii = fluxRaies([[656.28, 0.5], [658.35, 0.17], [654.8, 0.06]], f, bw);
+  return { B, ha, o3, s2, et, cont, hii, neb: ha + o3 + s2, gal: cont + 0.05 * hii };
+}
+let REF = null;
+const imgCv = document.createElement("canvas"); imgCv.width = IW; imgCv.height = IH;
+function calculerImage() {
+  if (!REF) {
+    const r = bilan("lum", 7, "led");
+    REF = { K: (4 * Math.sqrt(r.B) / r.ha) ** 2, B: r.B };
+  }
+  const b = bilan(), K = REF.K, R2 = 0.01 * K * REF.B;
+  const sigFond = Math.sqrt(K * b.B + R2);
+  const ctx = imgCv.getContext("2d"), img = ctx.createImageData(IW, IH), d = img.data;
+  const C = CARTES[st.objet];
+  for (let i = 0; i < IW * IH; i++) {
+    const S0 = st.objet === "rosette" ? b.ha * C.ha[i] + b.o3 * C.o3[i] * 0.9 + b.s2 * C.s2[i] * 0.8 + b.et * C.et[i] * 30
+      : b.cont * C.cont[i] + b.hii * C.hii[i] + b.et * C.et[i] * 30;
+    const e = K * S0, val = e / sigFond + BRUIT[i] * Math.sqrt(K * (b.B + S0) + R2) / sigFond;
+    const v = Math.min(1, Math.max(0, 0.13 + 0.87 * Math.tanh(val / 14)));
+    d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = v * 255; d[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return b;
+}
+const fr = (x, n = 0) => x.toLocaleString("fr-FR", { maximumFractionDigits: n, minimumFractionDigits: n });
+const pct = (x) => (x >= 0.1 ? fr(x * 100) : x >= 0.01 ? fr(x * 100, 1) : fr(x * 100, 2)) + " %";
+function remarque() {
+  const f = st.filtre, c = st.ciel;
+  if (st.objet === "m31") {
+    if (["ha", "bi", "tri"].includes(f)) return "Une galaxie brille sur tout le spectre : le filtre lui retire presque toute sa lumière. Seules ressortent ses régions de formation d'étoiles, de petits nœuds de gaz qui émettent en Hα.";
+    if (["hb", "o3", "s2", "uhc", "ir"].includes(f)) return "Une galaxie brille sur tout le spectre : ce filtre lui retire presque toute sa lumière, sans améliorer le contraste. Sur une galaxie, on reste en large bande.";
+    if (f === "lpr") return c === "sodium" ? "Contre le sodium, le filtre anti-pollution aide aussi les galaxies : il coupe surtout le fond, peu la galaxie." : "Contre ce fond continu, le filtre coupe autant la galaxie que le fond : peu de gain.";
+    return "Une galaxie se photographie en large bande (luminance et couleurs), sous le ciel le plus noir possible.";
+  }
+  const etroit3 = S.state.bande <= 4 && ["ha", "bi"].includes(f) ? " Avec une bande aussi étroite, les raies NII voisines sont en partie coupées." : "";
+  switch (f) {
+    case "aucun": return "Sans filtre, l'infrarouge et l'ultraviolet arrivent aussi sur le capteur : avec une lunette, ils ne font pas leur mise au point au même endroit, et les étoiles gonflent.";
+    case "uvir": case "lum": return c === "campagne" ? "Sous un ciel de campagne, la nébuleuse sort déjà en large bande." : "En large bande, le fond de ciel noie la nébuleuse : il faudrait des heures de pose pour la sortir du bruit.";
+    case "r": return "La couche rouge garde Hα et SII, mais aussi une bonne part du fond de ciel.";
+    case "v": return "La couche verte ne garde presque rien de la nébuleuse, à part un peu d'OIII.";
+    case "b": return "La couche bleue garde Hβ et OIII. C'est la plus touchée par la Lune.";
+    case "lpr": return c === "sodium" ? "Les lampes au sodium et au mercure émettent dans des zones étroites : le filtre les coupe, le fond chute." : c === "led" ? "Les LED émettent sur tout le spectre : le filtre anti-pollution ne trouve presque rien à couper." : "Ce filtre est fait contre l'éclairage au sodium : ici, il gagne peu.";
+    case "ha": return (c === "lune" ? "En Hα, on photographie même à la pleine Lune : la lumière qu'elle diffuse, surtout bleue, est faible à 656 nm." : "Le filtre garde la raie et coupe presque tout le fond : la nébuleuse ressort nettement, même en ville.") + etroit3;
+    case "hb": return "La raie Hβ est trois fois plus faible que Hα : l'image est plus pâle, pour un fond équivalent.";
+    case "o3": return c === "lune" ? "Sous la Lune, la raie OIII, dans le vert, subit un fond bien plus fort qu'en Hα." : "L'oxygène brille surtout au cœur de la nébuleuse, près des étoiles chaudes de l'amas central.";
+    case "s2": return "Le soufre est faible et se trouve surtout sur les bords : ce sont les poses les plus longues d'une image SHO.";
+    case "bi": return "Deux bandes, donc deux fois plus de fond qu'un filtre simple. Idéal avec une caméra couleur, qui sépare Hα (pixels rouges) et OIII (pixels verts et bleus)." + etroit3;
+    case "tri": return "Bandes plus larges : plus de fond qu'un bibande, mais Hβ en plus et des couleurs plus naturelles.";
+    case "uhc": return "À l'oculaire, ce filtre fonce le fond et fait ressortir la nébuleuse.";
+    case "ir": return "Le passe-infrarouge ne garde presque rien d'une nébuleuse : il sert en planétaire, contre la turbulence.";
+  }
+  return "";
+}
+function nomFiltre() {
+  const F = FILTRES[st.filtre];
+  return (st.filtre === "aucun" ? "Sans filtre" : "Filtre " + F.nom) + (ETROITS.includes(st.filtre) ? " " + S.state.bande + " nm" : "");
+}
+let bilanCourant = null;
+function dessinerApercu() {
+  const ap = S.apercu, cv = ap.canvas, W0 = cv.clientWidth;
+  if (W0) {
+    const dpr = Math.min(devicePixelRatio, 2), H0 = Math.round(W0 / 1.5);
+    cv.width = Math.round(W0 * dpr); cv.height = Math.round(H0 * dpr); cv.style.height = H0 + "px";
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(imgCv, 0, 0, W0, H0);
+  }
+  const b = bilanCourant, z = bilan("aucun");
+  const sObj = st.objet === "rosette" ? b.neb / z.neb : b.gal / z.gal, sFond = b.B / z.B, gain = sObj / sFond;
+  const objNom = st.objet === "rosette" ? "Nébuleuse gardée" : "Galaxie gardée";
+  ap.legende.innerHTML = `<h2>${nomFiltre()} · ${OBJETS[st.objet].nom}</h2>
+    <p class="spec">${objNom} ${pct(sObj)} · fond de ciel gardé ${pct(sFond)} · contraste × ${fr(gain, gain < 10 ? 1 : 0)} (par rapport à sans filtre)</p>
+    <p>${remarque()}</p>
+    <p>Image simulée : caméra monochrome, ${CIELS[st.ciel].nom}, même temps de pose pour tous les filtres.</p>`;
+}
+let largeur = 0;
+S.onFrame(() => { const w = S.apercu.canvas.clientWidth; if (w !== largeur) { largeur = w; dessinerApercu(); } });
+
+// ---------- Mise à jour générale ----------
+function majBoutons() {
+  for (const k in FILTRES) document.getElementById(`r-f-${k}`).setAttribute("aria-pressed", String(k === st.filtre));
+  for (const k in CIELS) document.getElementById(`r-c-${k}`).setAttribute("aria-pressed", String(k === st.ciel));
+  for (const k in OBJETS) document.getElementById(`r-o-${k}`).setAttribute("aria-pressed", String(k === st.objet));
+  for (const k in ECHELLES) document.getElementById(`r-e-${k}`).setAttribute("aria-pressed", String(k === st.echelle));
+}
+function maj() {
+  const F = FILTRES[st.filtre], C = CIELS[st.ciel];
+  filtre.nom = nomFiltre();
+  filtre.texte = F.texte;
+  filtre.chiffres = F.chiffres(S.state.bande) + (ETROITS.includes(st.filtre) ? "" : " · curseur « Bande passante » sans effet sur ce filtre");
+  ciel.nom = "Fond de ciel : " + C.nom;
+  ciel.texte = C.texte; ciel.chiffres = C.chiffres;
+  majBoutons();
+  majSpectre();
+  preparerTirage();
+  for (const p of PH) p.cycle = -1;
+  bilanCourant = calculerImage();
+  dessinerApercu();
+  S.refreshInfo();
+}
+
+S.onFrame(({ time }) => {
+  if (zoom) {
+    zoom.t = S.reduced ? 1 : Math.min(1, (performance.now() - zoom.debut) / 900);
+    const k = zoom.t < 0.5 ? 2 * zoom.t * zoom.t : 1 - (-2 * zoom.t + 2) ** 2 / 2;
+    // interpolation logarithmique de la largeur : le zoom paraît régulier
+    const wa = zoom.from.hi - zoom.from.lo, wb = zoom.to.hi - zoom.to.lo, wk = wa * (wb / wa) ** k;
+    const ca = (zoom.from.lo + zoom.from.hi) / 2, cb = (zoom.to.lo + zoom.to.hi) / 2;
+    const ck = wa === wb ? ca + (cb - ca) * k : ca + (cb - ca) * (wa - wk) / (wa - wb);
+    plage.lo = ck - wk / 2; plage.hi = ck + wk / 2;
+    majSpectre();
+    if (zoom.t >= 1) { zoom = null; preparerTirage(); }
+  }
+  photons.visible = S.state.lumiere;
+  if (photons.visible && tirage) majPhotons(time);
+});
+
+maj();
+S.start();
+</script>
+</body>
+</html>
