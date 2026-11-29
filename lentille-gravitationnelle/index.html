@@ -361,7 +361,7 @@ etoileSource.add(haloSource, mesh(new THREE.SphereGeometry(0.22, 24, 16), M.lumi
 etoileSource.position.set(-D, 0, 0);
 S.add(etoileSourcePart, etoileSource);
 const enMicro = () => mode === "micro";
-S.label("Étoile lointaine", () => new THREE.Vector3(-D, 0.95, 0), { partId: "etoileSource", visible: enMicro });
+S.label("Étoile lointaine", () => new THREE.Vector3(-D, 0.95, 0), { partId: "etoileSource", visible: () => enMicro() && etoileSourcePart.group.visible });
 
 const lentilleEtoilePart = S.part("etoileLentille", "Étoile-lentille", { etiquette: false, parent: groupeMicro,
   texte: "Une étoile plus proche, souvent une naine rouge trop faible pour être vue. Sa masse forme un anneau d'Einstein minuscule : les deux images de l'étoile lointaine sont trop proches pour être séparées, on ne voit qu'un point qui s'éclaire puis s'éteint. La durée de l'événement renseigne sur sa masse.",
@@ -388,6 +388,20 @@ const anneauMicro = new THREE.Group();
 for (let i = 0; i < 36; i++) anneauMicro.add(mesh(new THREE.TorusGeometry(R3M, 0.025, 6, 6, Math.PI / 36).rotateZ(i * Math.PI / 18).rotateY(Math.PI / 2), M.lumineux(COULEURS.orange, 0.55)));
 S.add(anneauMicroPart, anneauMicro);
 S.label("Anneau d'Einstein", () => anneauMicro.position.clone().add(new THREE.Vector3(0, R3M * 0.71, R3M * 0.71)), { partId: "anneauMicro", visible: () => mode === "micro" });
+
+// les deux images de l'étoile lointaine, posées là où l'observateur croit la voir (comme les mirages de la lentille forte)
+const imagesMicroPart = S.part("imagesMicro", "Les deux images", { etiquette: false, parent: groupeMicro,
+  texte: "La lumière de l'étoile lointaine arrive par deux chemins, de part et d'autre de l'étoile-lentille : il y a donc deux images. L'une, brillante, reste à l'extérieur de l'anneau ; l'autre, faible, à l'intérieur. Les deux grossissent quand l'alignement se resserre, d'où l'éclat supplémentaire. Elles sont bien réelles, mais séparées d'environ une milliseconde d'arc : aucun télescope ne les sépare, on ne mesure que leur éclat total.",
+  chiffres: "Éclat de chaque image = (u² + 2) / (2u √(u² + 4)) ± 1/2 · séparation ≈ 2 rayons d'anneau ≈ 1 milliseconde d'arc · plus fin détail visible ≈ 1″, 1 000 fois plus",
+});
+const matImageMicro = () => new THREE.SpriteMaterial({ map: textureHalo(), color: COULEURS.etoile, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending });
+const imagesMicro = [new THREE.Sprite(matImageMicro()), new THREE.Sprite(matImageMicro())];
+for (const sp of imagesMicro) S.add(imagesMicroPart, sp);
+const prolongMicro = new THREE.LineSegments(new THREE.BufferGeometry(),
+  new THREE.LineDashedMaterial({ color: COULEURS.etoile, transparent: true, opacity: 0.4, dashSize: 0.35, gapSize: 0.3, depthWrite: false }));
+groupeMicro.add(prolongMicro);
+S.label("Images réelles, mais séparées de ≈ 1 milliseconde d'arc : invisibles au télescope", () => imagesMicro[0].position.clone().add(new THREE.Vector3(0, 1.1, 0)),
+  { partId: "imagesMicro", visible: () => S.state.mirages && mode === "micro" });
 
 // trajectoire de l'étoile-lentille et orbite (projetée) de la planète
 const matTirets = () => new THREE.LineDashedMaterial({ color: COULEURS.etoile, transparent: true, opacity: 0.3, dashSize: 0.3, gapSize: 0.25, depthWrite: false });
@@ -573,7 +587,7 @@ function appliquerMode() {
   const f = mode === "forte";
   groupeForte.visible = f; groupeMicro.visible = !f;
   afficher("#c-masse", f);
-  for (const id of ["allongee", "matiere", "mirages"]) afficher(`#t-${id}`, f);
+  for (const id of ["allongee", "matiere"]) afficher(`#t-${id}`, f);
   afficher("#t-planete", !f);
   const titre = S.apercu?.el.querySelector(".eyebrow");
   if (titre) titre.textContent = f ? "Vu depuis la Terre" : "Courbe de lumière";
@@ -635,6 +649,17 @@ function majMicro(t) {
   const pu = tau / u, pv = u0 / u, la = -tau, lb = -u0;
   const r = Math.sqrt(u * u + 4), th = [(u + r) / 2, (u - r) / 2];
   rayons.poser(th.map((k) => ({ pts: [etoileSource.position, versPlan(la + pu * k, lb + pv * k, 0, R3M), FIN], cols: [COULEURS.etoile, COULEURS.ambre] })));
+  // images apparentes, prolongées jusqu'à la distance de la source ; taille selon l'éclat de chacune
+  const mu = (u * u + 2) / (2 * u * r), seg = [];
+  th.forEach((k, i) => {
+    const a = la + pu * k, b = lb + pv * k;
+    imagesMicro[i].position.copy(versPlan(a, b, -D + 0.3, 2 * R3M));
+    imagesMicro[i].scale.setScalar(1.1 * Math.sqrt(i === 0 ? mu + 0.5 : Math.max(mu - 0.5, 0.02)));
+    seg.push(versPlan(a, b, 0, R3M), imagesMicro[i].position);
+  });
+  prolongMicro.geometry.dispose();
+  prolongMicro.geometry = new THREE.BufferGeometry().setFromPoints(seg);
+  prolongMicro.computeLineDistances();
 }
 function majTrajectoire() {
   const y = -alignMicro * R3M;
@@ -756,14 +781,18 @@ S.onFrame(({ time }) => {
   haloPart.group.visible = st.matiere;
   miragesPart.group.visible = st.mirages;
   prolongements.visible = st.mirages && st.trajets;
+  imagesMicroPart.group.visible = st.mirages;
+  prolongMicro.visible = st.mirages && st.trajets;
   rayons.group.visible = st.trajets;
-  rayons.photons.visible = st.anim || S.reduced;
+  // près de la Terre, les photons passeraient devant l'objectif en grosses taches
+  rayons.photons.visible = (st.anim || S.reduced) && pres > 0.5;
 
   if (forte) dessinerEncartForte();
   else {
     const t = S.reduced ? 5 : ((time * 6) % (2 * T_MAX)) - T_MAX;
     majMicro(t);
-    // vu depuis la Terre, l'étoile lointaine s'éclaire avec l'amplification
+    // vu depuis la Terre : on voit les deux images (Mirages), ou à défaut l'étoile lointaine qui s'éclaire
+    etoileSourcePart.group.visible = !st.mirages || pres > 0.02;
     haloSource.scale.setScalar(1.3 * (1 + (Math.sqrt(etatMicro(t).A) - 1) * (1 - pres)));
     dessinerCourbe(t);
   }
