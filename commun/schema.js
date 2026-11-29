@@ -62,6 +62,8 @@ export const materiaux = {
   // astre éclairé par une seule source (planète, Lune) : mat. Pour une face de nuit vraiment sombre,
   // le schéma met aussi scene.environment à null (l'environnement éclaire sinon tout l'objet).
   astre: (map) => new THREE.MeshStandardMaterial({ map, roughness: 1, metalness: 0, envMapIntensity: 0 }),
+  // noir absolu qui ne renvoie aucune lumière (horizon d'un trou noir) : seule la surbrillance de sélection le révèle
+  vide: () => new THREE.MeshStandardMaterial({ color: 0x000000, roughness: 1, metalness: 0, envMapIntensity: 0 }),
   // objet lumineux par lui-même (Soleil, repère toujours visible) : insensible à l'éclairage
   lumineux: (couleur, opacite = 1) => new THREE.MeshBasicMaterial({ color: couleur, transparent: opacite < 1, opacity: opacite, side: THREE.DoubleSide, toneMapped: false, depthWrite: opacite >= 1 }),
   // voile de lumière émis par un gaz (aurore, lueur de l'air) : couleur donnée par sommet (attribut color),

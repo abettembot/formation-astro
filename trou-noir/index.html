@@ -1,0 +1,705 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Anatomie d'un trou noir</title>
+<meta name="description" content="Schéma 3D interactif d'un trou noir : horizon des événements, sphère de photons, dernière orbite stable, disque d'accrétion, jets, ombre et lumière déviée, effet spaghetti. Exemples : Sgr A*, M87*, Cygnus X-1.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, textureHalo, legende, faisceau, alea } from "../commun/schema.js";
+
+// ---------- Échelle : 1 unité = 1 rayon de Schwarzschild Rs (≈ 2,95 km par masse solaire) ----------
+// Trou noir sans rotation (Schwarzschild). Toutes les tailles du schéma sont en Rs :
+// la masse ne change que les valeurs réelles affichées et l'effet spaghetti.
+const R_PHOTONS = 1.5, R_ISCO = 3, R_DISQUE = 12, R_OMBRE = 1.5 * Math.sqrt(3); // ombre : 3√3/2 Rs ≈ 2,60 Rs
+const RB = 30;            // bulle dans laquelle on suit la lumière rayon par rayon
+
+// constantes physiques (SI)
+const G = 6.674e-11, C = 2.998e8, MSOL = 1.989e30, RSOL = 6.957e8, UA = 1.496e11, AL = 9.461e15;
+const RS_KM = 2 * G * MSOL / C ** 2 / 1000; // ≈ 2,95 km par masse solaire
+
+const EXEMPLES = {
+  cyg: { masse: 21, nom: "Cygnus X-1", sousTitre: "Exemple : Cygnus X-1, dans le Cygne" },
+  sgr: { masse: 4.3e6, nom: "Sgr A*", sousTitre: "Exemple : Sgr A*, au centre de la Voie lactée",
+         image: "anneau de ≈ 52 µas photographié par l'EHT en mai 2022, la taille d'un beignet posé sur la Lune, vu depuis la Terre" },
+  m87: { masse: 6.5e9, nom: "M87*", sousTitre: "Exemple : M87*, au cœur de la galaxie M87",
+         image: "anneau de ≈ 42 µas, la première image d'un trou noir, publiée par l'EHT en avril 2019" },
+};
+let masse = EXEMPLES.sgr.masse;
+let objet = "astronaute";
+
+// ---------- Mise en forme des nombres ----------
+const nb = (x, chiffres = 2) => x.toLocaleString("fr-FR", { maximumSignificantDigits: chiffres });
+// très grands ou très petits nombres : « 2,1 × 10⁷ »
+function sci(x) {
+  if (x >= 0.01 && x < 1e6) return nb(x);
+  let e = Math.floor(Math.log10(x)), m = Math.round(x / 10 ** e * 10) / 10;
+  if (m >= 10) { m /= 10; e++; }
+  const exp = String(e).replace(/[-0-9]/g, (c) => "⁻⁰¹²³⁴⁵⁶⁷⁸⁹"["-0123456789".indexOf(c)]);
+  return `${nb(m)} × 10${exp}`;
+}
+function fmtMasse(m) {
+  if (m >= 1e9) return `${nb(m / 1e9)} milliards de M☉`;
+  if (m >= 1e6) return `${nb(m / 1e6)} millions de M☉`;
+  return `${nb(m)} M☉`;
+}
+function fmtLongueur(km) {
+  if (km < 1e6) return `${nb(km, km < 100 ? 3 : 2)} km`;
+  if (km < 0.5 * UA / 1000) return `${nb(km / 1e6, 3)} ${km < 2e6 ? "million" : "millions"} de km`;
+  return `${nb(km * 1000 / UA)} UA`;
+}
+function fmtDuree(s) {
+  if (s < 1) return `${nb(s * 1000)} ms`;
+  if (s < 120) return `${nb(s)} s`;
+  if (s < 7200) return `${nb(s / 60)} min`;
+  if (s < 2 * 86400) return `${nb(s / 3600)} h`;
+  if (s < 2 * 365.25 * 86400) return `${nb(s / 86400)} jours`;
+  return `${nb(s / 365.25 / 86400)} ans`;
+}
+const exempleCourant = () => Object.values(EXEMPLES).find((e) => Math.abs(Math.log10(masse / e.masse)) < 0.01);
+const rsKm = () => masse * RS_KM;
+const rsM = () => rsKm() * 1000;
+// durée d'un tour (en secondes) à r (en Rs) : matière en orbite (Kepler) ou lumière (sphère de photons)
+const periodeOrbite = (r) => 2 * Math.PI * Math.sqrt((r * rsM()) ** 3 / (G * masse * MSOL));
+const tourLumiere = () => 2 * Math.PI * R_PHOTONS * rsM() / C;
+function comparaison(km) {
+  if (km > 20 * UA / 1000) return ` (≈ ${nb(km * 1000 / (39.5 * UA))} fois la distance Soleil-Pluton)`;
+  if (km > 2 * RSOL / 1000) return ` (≈ ${nb(km * 1000 / RSOL)} fois le rayon du Soleil)`;
+  return "";
+}
+
+// ---------- Effet spaghetti (force de marée) ----------
+// Astronaute de 2 m : déchiré quand l'écart d'attraction entre pieds et tête dépasse ≈ 100 g (1 000 m/s²).
+// Étoile comme le Soleil : déchirée quand la marée l'emporte sur sa propre gravité, à r ≈ R☉ (M / M☉)^(1/3).
+const L_ASTRO = 2, A_LIMITE = 1000;
+function rayonDechirure() { // en mètres
+  const GM = G * masse * MSOL;
+  return objet === "astronaute" ? Math.cbrt(2 * GM * L_ASTRO / A_LIMITE) : RSOL * Math.cbrt(masse);
+}
+const ecartHorizonG = () => 2 * G * masse * MSOL * L_ASTRO / rsM() ** 3 / 9.81;
+
+// ---------- Schéma ----------
+const SOUS_TITRE = () => exempleCourant()?.sousTitre ?? `Trou noir de ${fmtMasse(masse)}`;
+
+const S = createSchema({
+  surtitre: "Support de formation · Gravitation",
+  titre: "Anatomie d'un trou noir",
+  sousTitre: SOUS_TITRE(),
+  distanceMin: 5, distanceMax: 70,
+  apercu: { titre: "Effet spaghetti, vu de près" },
+  commandes: [
+    { type: "curseur", id: "masse", label: "Masse", min: 0.5, max: 10, pas: 0.01, valeur: Math.log10(masse),
+      format: (v) => fmtMasse(10 ** v), onInput: (v) => changerMasse(10 ** v) },
+    { type: "raccourcis", id: "exemples", label: "Exemples", boutons: [
+      { id: "cyg", label: "Cygnus X-1", onClick: () => S.regler("masse", Math.log10(EXEMPLES.cyg.masse)) },
+      { id: "sgr", label: "Sgr A*", onClick: () => S.regler("masse", Math.log10(EXEMPLES.sgr.masse)) },
+      { id: "m87", label: "M87*", onClick: () => S.regler("masse", Math.log10(EXEMPLES.m87.masse)) },
+    ] },
+    { type: "bascule", id: "disque", label: "Disque", actif: true },
+    { type: "bascule", id: "jets", label: "Jets", actif: true },
+    { type: "bascule", id: "deviation", label: "Lumière déviée", actif: true },
+    { type: "bascule", id: "trajets", label: "Trajets lumière", actif: false },
+    { type: "bascule", id: "echelle", label: "Échelle", actif: true },
+    { type: "bascule", id: "spaghetti", label: "Effet spaghetti", actif: false,
+      onChange: (v) => { tChute = 0; if (ap) ap.el.hidden = !v; if (v && S.state.selected !== "objet") S.select("objet"); if (!v && S.state.selected === "objet") S.select(null); } },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [24, 11, 22], cible: [0, 0, 0] },
+    { id: "tranche", label: "Par la tranche", pos: [0, 1.6, 34], cible: [0, 0, 0] },
+    { id: "eht", label: "Comme l'EHT", pos: [0, 46, 14], cible: [0, 0, 0] },
+  ],
+  intro: () => `
+    <div class="eyebrow">Du centre vers l'extérieur</div>
+    ${legende([
+      { couleur: COULEURS.corail, texte: "L'horizon des événements, à 1 Rs : ce qui le franchit ne ressort plus, pas même la lumière." },
+      { couleur: COULEURS.orange, texte: "La sphère de photons, à 1,5 Rs : la lumière peut y tourner en rond autour du trou noir." },
+      { couleur: COULEURS.ambre, texte: "La dernière orbite stable, à 3 Rs : plus près, la matière plonge. Le disque s'arrête là." },
+      { couleur: COULEURS.etoile, texte: "Le disque d'accrétion et les jets : le gaz qui tombe chauffe et brille, une partie est projetée le long de l'axe." },
+    ])}
+    <p>Rs, le rayon de l'horizon, vaut ≈ 3 km par masse solaire. Pour ${exempleCourant()?.nom ?? "cette masse"} (${fmtMasse(masse)}) : Rs ≈ ${fmtLongueur(rsKm())}${comparaison(rsKm())}.</p>
+    <p>Un trou noir naît de l'effondrement d'une étoile très massive (voir <a class="voir" href="../cycle-etoiles/">Cycle de vie des étoiles</a>), ou grossit lentement au centre d'une galaxie.</p>
+    <p class="spec">La lumière courbée dessine une ombre 2,6 fois plus large que l'horizon : c'est elle que l'Event Horizon Telescope a photographiée. Schéma d'un trou noir sans rotation : les vrais tournent, ce qui rapproche le disque et aplatit un peu l'ombre.</p>`,
+});
+
+// ---------- Horizon des événements ----------
+const horizon = S.part("horizon", "Horizon des événements", {
+  ancre: [0, -1, 0],
+  texte: "La « surface » du trou noir n'est faite de rien : c'est une frontière. Ce qui la franchit ne peut plus ressortir, pas même la lumière. Son rayon, le rayon de Schwarzschild Rs, est proportionnel à la masse. Un trou noir n'aspire pas tout : à bonne distance, il attire comme n'importe quel astre de même masse.",
+});
+// l'image du trou noir est peinte par la bulle de lumière ; la sphère ne s'affiche qu'en surbrillance
+// (elle montre alors la taille réelle de l'horizon, bien plus petite que l'ombre) mais cache l'arrière des repères
+const matHorizon = M.vide();
+matHorizon.colorWrite = false;
+S.add(horizon, mesh(new THREE.SphereGeometry(1, 64, 32), matHorizon));
+
+// ---------- Sphère de photons ----------
+const photons = S.part("photons", "Sphère de photons", {
+  ancre: [0, R_PHOTONS + 0.05, 0],
+  texte: "À 1,5 Rs, la gravité courbe assez la lumière pour qu'elle tourne en rond autour du trou noir. Cette orbite est instable : un photon finit par tomber ou par repartir. Ceux qui repartent vers nous dessinent le fin anneau brillant au bord de l'ombre.",
+});
+const ORIENT_CERCLES = [[Math.PI / 2, 0], [Math.PI / 2 - Math.PI / 3, 0.6], [Math.PI / 2 + Math.PI / 3, -0.6]];
+for (const [rx, ry] of ORIENT_CERCLES) {
+  const g = new THREE.TorusGeometry(R_PHOTONS, 0.018, 6, 120).rotateX(rx).rotateY(ry);
+  S.add(photons, mesh(g, M.air(COULEURS.orange, 0.55)));
+}
+{
+  const voile = S.add(photons, mesh(new THREE.SphereGeometry(R_PHOTONS, 48, 24), M.air(COULEURS.orange, 0.05)));
+  voile.raycast = () => {}; // le voile laisse cliquer l'horizon
+}
+// photons qui tournent sur la sphère
+const PH_CERCLE = 3;
+const geoPh = new THREE.BufferGeometry();
+geoPh.setAttribute("position", new THREE.BufferAttribute(new Float32Array(ORIENT_CERCLES.length * PH_CERCLE * 3), 3));
+const ptsPhotons = new THREE.Points(geoPh, new THREE.PointsMaterial({ size: 0.3, map: textureHalo(), color: COULEURS.ambre, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+ptsPhotons.frustumCulled = false;
+photons.group.add(ptsPhotons);
+const quatCercles = ORIENT_CERCLES.map(([rx, ry]) => new THREE.Quaternion().setFromEuler(new THREE.Euler(rx, ry, 0, "YXZ")));
+
+// ---------- Dernière orbite stable ----------
+const isco = S.part("isco", "Dernière orbite stable", {
+  ancre: [2.0, 0.1, -2.2],
+  texte: "En dessous de 3 Rs, aucune orbite circulaire n'est stable : la matière y plonge en spirale vers l'horizon. Le bord intérieur du disque s'arrête donc là. C'est aussi là que le gaz tourne le plus vite, à la moitié de la vitesse de la lumière.",
+});
+for (let i = 0; i < 48; i++) {
+  const g = new THREE.TorusGeometry(R_ISCO, 0.028, 6, 6, Math.PI / 48).rotateX(Math.PI / 2).rotateY(i * Math.PI / 24);
+  S.add(isco, mesh(g, M.air(COULEURS.ambre, 0.75)));
+}
+
+// ---------- Disque d'accrétion (zone cliquable ; l'image est peinte par la bulle de lumière) ----------
+const disque = S.part("disque", "Disque d'accrétion", {
+  ancre: [7.8, 0.1, -7.0],
+  texte: "Du gaz arraché à une étoile voisine ou au milieu environnant tourne en spirale vers le trou noir. Les frottements le chauffent à des millions de degrés : il brille, de la lumière visible aux rayons X. Le côté qui vient vers nous paraît plus brillant et plus blanc, celui qui s'éloigne plus sombre et plus rouge (effet Doppler relativiste).",
+});
+S.add(disque, mesh(new THREE.RingGeometry(R_ISCO, R_DISQUE, 96, 1).rotateX(-Math.PI / 2), M.lumineux(0x000000, 0)));
+
+// ---------- Jets ----------
+const jets = S.part("jets", "Jets", {
+  ancre: [0, 15, 0],
+  texte: "Une partie de la matière n'est pas avalée : canalisée par le champ magnétique, elle est projetée le long de l'axe, presque à la vitesse de la lumière. Les jets puissants sont liés à la rotation du trou noir. Sgr A* n'en montre pas de net ; celui de M87 est visible jusque dans les photos d'astronomes amateurs.",
+  chiffres: "Jet de M87 : ≈ 5 000 années-lumière de long · dessiné ici très raccourci",
+});
+for (const s of [-1, 1]) S.add(jets, mesh(new THREE.CylinderGeometry(1.2, 0.5, 22, 16, 1, true), M.lumineux(0x000000, 0), 0, s * 13, 0));
+const N_JET = 700;
+const geoJet = new THREE.BufferGeometry();
+geoJet.setAttribute("position", new THREE.BufferAttribute(new Float32Array(2 * N_JET * 3), 3));
+geoJet.setAttribute("color", new THREE.BufferAttribute(new Float32Array(2 * N_JET * 3), 3));
+const ptsJet = new THREE.Points(geoJet, new THREE.PointsMaterial({ size: 0.34, map: textureHalo(), vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+ptsJet.frustumCulled = false;
+jets.group.add(ptsJet);
+const hasard = alea(1789);
+const graineJet = Array.from({ length: 2 * N_JET }, () => ({ t: hasard(), a: hasard() * 2 * Math.PI, k: hasard() }));
+
+// ---------- Ombre (zone cliquable face à la caméra, quand la lumière est déviée) ----------
+const ombre = S.part("ombre", "Ombre du trou noir", {
+  ancre: [0, -R_OMBRE - 0.15, 0],
+  texte: "On ne photographie pas l'horizon lui-même, mais son ombre : la zone d'où aucune lumière ne nous parvient, car les rayons qui y pointent finissent dans le trou noir. La courbure de la lumière l'agrandit à 2,6 fois le rayon de l'horizon. Tout autour, la lumière du disque passée derrière le trou noir revient vers nous : on voit le dessus et le dessous du disque comme un halo.",
+});
+S.add(ombre, mesh(new THREE.CircleGeometry(R_OMBRE, 48), M.lumineux(0x000000, 0)));
+
+// ---------- Échelle et repère de taille (face à la caméra, sous le trou noir) ----------
+// Tout le schéma est en Rs : changer la masse ne change pas le dessin, seulement la taille réelle d'un Rs.
+// Le repère, dessiné à la même échelle, rend ce changement visible. km : rayon (sphère) ou longueur (segment, avec l'astre de départ).
+const REPERES = [
+  { nom: "Paris – Rouen (≈ 110 km)", km: 112, type: "segment" },
+  { nom: "Paris – Lille (≈ 200 km)", km: 204, type: "segment" },
+  { nom: "Brest – Strasbourg (≈ 900 km)", km: 900, type: "segment" },
+  { nom: "La Terre (12 700 km de diamètre)", km: 6371, type: "sphere", couleur: 0x6aa8d8 },
+  { nom: "Terre – satellites géostationnaires (42 000 km du centre)", km: 42164, type: "segment", depart: 0x6aa8d8 },
+  { nom: "Terre – Lune (384 000 km)", km: 384400, type: "segment", depart: 0x6aa8d8 },
+  { nom: "Le Soleil (1,4 million de km de diamètre)", km: 696000, type: "sphere", couleur: COULEURS.ambre },
+  { nom: "Soleil – Mercure (58 millions de km)", km: 57.9e6, type: "segment", depart: COULEURS.ambre },
+  { nom: "Soleil – Terre (150 millions de km)", km: 149.6e6, type: "segment", depart: COULEURS.ambre },
+  { nom: "Soleil – Jupiter (5,2 UA)", km: 778.5e6, type: "segment", depart: COULEURS.ambre },
+  { nom: "Soleil – Pluton (39,5 UA)", km: 5.91e9, type: "segment", depart: COULEURS.ambre },
+  { nom: "Soleil – sonde Voyager 1 (≈ 170 UA)", km: 170 * UA / 1000, type: "segment", depart: COULEURS.ambre },
+];
+const etendue = (r) => (r.type === "segment" ? r.km : 2 * r.km) / rsKm(); // largeur dessinée, en Rs
+function repereChoisi() { // le repère dont la largeur est la plus proche de 5 Rs, sans dépasser 9 Rs
+  const ok = REPERES.filter((r) => etendue(r) <= 9);
+  return (ok.length ? ok : REPERES.slice(0, 1)).reduce((a, b) => (Math.abs(Math.log(etendue(b) / 5)) < Math.abs(Math.log(etendue(a) / 5)) ? b : a));
+}
+const echelle = S.part("echelle", "Échelle", { etiquette: false,
+  texte: "Tout le schéma est dessiné en rayons de l'horizon (Rs). Un trou noir dix fois plus massif est dix fois plus grand, mais il a exactement la même forme : sphère de photons à 1,5 Rs, disque à partir de 3 Rs, ombre à 2,6 Rs. Quand on change la masse, c'est donc l'échelle qui change, pas le dessin. Le repère dessiné à côté, à la même échelle, montre de combien.",
+});
+const planche = new THREE.Group();
+// disposition : côte à côte sur grand écran, l'une sous l'autre sur téléphone
+let X_BARRE = -10, X_REPERE = 1.5, Y_REPERE = 0;
+let repereCourant = null;
+function construireEchelle() {
+  S.viderElement(echelle);
+  planche.clear();
+  const r = repereChoisi(), w = etendue(r), etroit = innerWidth < 760;
+  repereCourant = r;
+  X_BARRE = etroit ? -2.5 : -10;
+  X_REPERE = etroit ? -w / 2 : 1.5;
+  Y_REPERE = etroit ? -2.4 : 0;
+  const barre = (x0, x1, y, couleur, epaisseur = 0.07) => mesh(new THREE.BoxGeometry(x1 - x0, epaisseur, 0.02), M.lumineux(couleur), (x0 + x1) / 2, y, 0);
+  // règle de 5 Rs, graduée tous les Rs
+  planche.add(barre(X_BARRE, X_BARRE + 5, 0, COULEURS.etoile));
+  for (let i = 0; i <= 5; i++) planche.add(mesh(new THREE.BoxGeometry(0.05, i % 5 ? 0.3 : 0.5, 0.02), M.lumineux(COULEURS.etoile), X_BARRE + i, 0, 0));
+  // repère à la même échelle
+  if (r.type === "segment") {
+    planche.add(barre(X_REPERE, X_REPERE + w, Y_REPERE, COULEURS.orange));
+    for (const x of [X_REPERE, X_REPERE + w]) planche.add(mesh(new THREE.BoxGeometry(0.05, 0.5, 0.02), M.lumineux(COULEURS.orange), x, Y_REPERE, 0));
+    if (r.depart) planche.add(mesh(new THREE.CircleGeometry(0.14, 20), M.lumineux(r.depart), X_REPERE, Y_REPERE, 0.01)); // astre de départ (taille exagérée)
+  } else {
+    planche.add(mesh(new THREE.CircleGeometry(Math.max(w / 2, 0.04), 48), M.lumineux(r.couleur), X_REPERE + w / 2, Y_REPERE, 0));
+  }
+  S.add(echelle, planche);
+}
+const hautRepere = () => (repereCourant && repereCourant.type !== "segment" ? etendue(repereCourant) / 2 : 0.25);
+const visibleEchelle = () => S.state.echelle;
+const v3e = new THREE.Vector3();
+const etiqRegle = S.label("", () => planche.localToWorld(v3e.set(X_BARRE + 2.5, 0.35, 0)), { partId: "echelle", visible: visibleEchelle }).el;
+const etiqRepere = S.label("", () => planche.localToWorld(v3e.set(X_REPERE + etendue(repereCourant) / 2, Y_REPERE + hautRepere() + 0.15, 0)), { partId: "echelle", visible: visibleEchelle }).el;
+construireEchelle();
+addEventListener("resize", construireEchelle); // disposition différente sur téléphone
+
+// ---------- Objet qui tombe (effet spaghetti) ----------
+const DIR_CHUTE = new THREE.Vector3(0.75, -0.55, 0.37).normalize();
+const objetPart = S.part("objet", "Objet qui tombe", { etiquette: false,
+  texte: "", extra: () => ficheObjet(),
+  bind: (root) => root.querySelector("#objet-choix").addEventListener("change", (e) => { objet = e.target.value; construireObjet(); majTextes(); }),
+});
+const corps = new THREE.Group();       // position le long de la chute
+const silhouette = new THREE.Group();  // objet entier, étiré le long de la chute
+const N_DEBRIS = 44;
+corps.add(silhouette);
+let debris = null;
+function construireObjet() {
+  S.viderElement(objetPart);
+  silhouette.clear();
+  corps.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), DIR_CHUTE); // pieds vers le trou noir
+  if (objet === "astronaute") {
+    const capsule = (r, l, x, y, rz = 0) => { const m = mesh(new THREE.CapsuleGeometry(r, l, 4, 12), M.peinture(), x, y, 0); m.rotation.z = rz; return m; };
+    for (const m of [capsule(0.12, 0.26, 0, 0), capsule(0.05, 0.24, -0.065, -0.33), capsule(0.05, 0.24, 0.065, -0.33),
+      capsule(0.045, 0.22, -0.19, 0.03, 0.35), capsule(0.045, 0.22, 0.19, 0.03, -0.35),
+      mesh(new THREE.SphereGeometry(0.1, 24, 16), M.peinture(), 0, 0.3, 0),
+      mesh(new THREE.BoxGeometry(0.2, 0.26, 0.1), M.peinture(), 0, 0.03, -0.13)]) silhouette.add(m);
+    const visiere = mesh(new THREE.SphereGeometry(0.075, 20, 12, 0, Math.PI), M.miroir(), 0, 0.31, 0.035);
+    silhouette.add(visiere);
+  } else {
+    silhouette.add(mesh(new THREE.SphereGeometry(0.3, 32, 16), M.lumineux(COULEURS.ambre)));
+  }
+  S.add(objetPart, corps); // enregistre les pièces de la silhouette (clic, surbrillance)
+  // débris (objet déchiré), placés directement dans le repère de la scène
+  debris = new THREE.InstancedMesh(new THREE.SphereGeometry(0.06, 10, 8), objet === "astronaute" ? M.peinture() : M.lumineux(COULEURS.ambre), N_DEBRIS);
+  debris.frustumCulled = false;
+  S.add(objetPart, debris);
+  for (const m of objetPart.materials) m.transparent = true; // l'objet s'éteint au bord de l'horizon
+  etiquetteObjet.el.textContent = objet === "astronaute" ? "Astronaute (grossi)" : "Étoile comme le Soleil (grossie)";
+}
+const etiquetteObjet = S.label("Objet qui tombe", () => corps.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 0.55, 0)),
+  { partId: "objet", visible: () => S.state.spaghetti && corps.visible });
+construireObjet();
+
+function ficheObjet() {
+  const rt = rayonDechirure(), rtRs = rt / rsM();
+  const quoi = objet === "astronaute" ? "L'astronaute" : "L'étoile";
+  const verdict = rtRs > 1
+    ? `${quoi} est déchiré${objet === "astronaute" ? "" : "e"} à ≈ ${nb(rtRs)} Rs du centre (≈ ${fmtLongueur(rt / 1000)}), avant d'atteindre l'horizon.`
+    : `${quoi} franchit l'horizon intact${objet === "astronaute" ? "" : "e"} : la marée ne deviendrait destructrice que bien plus près du centre, à l'intérieur.`;
+  const ecart = objet === "astronaute"
+    ? `Écart d'attraction entre ses pieds et sa tête au niveau de l'horizon : ≈ ${sci(ecartHorizonG())} g.`
+    : "Une étoile comme le Soleil franchit intacte l'horizon des trous noirs de plus de ≈ 100 millions de M☉.";
+  return `
+    <div class="calc"><label for="objet-choix">Objet</label>
+      <select id="objet-choix">
+        <option value="astronaute" ${objet === "astronaute" ? "selected" : ""}>Astronaute de 2 m</option>
+        <option value="soleil" ${objet === "soleil" ? "selected" : ""}>Étoile comme le Soleil</option>
+      </select></div>
+    <p><strong>${verdict}</strong></p>
+    <p class="spec">${ecart} Vu de loin, l'objet semble ralentir, rougir et s'éteindre au bord de l'horizon. Taille de l'objet très exagérée.</p>`;
+}
+
+// ---------- Bulle de lumière : chaque pixel suit un rayon de lumière courbé par le trou noir ----------
+// Trajet d'un rayon (Rs = 1) : x'' = −3/2 · h² · x / r⁵, avec h = |x × v| constant. Le facteur « dev »
+// (0 → 1) passe de la lumière en ligne droite à la lumière déviée. Le disque est mince ; son éclat
+// tient compte de la température (profil d'un disque mince), du décalage Doppler et du décalage gravitationnel.
+const couleursLin = [COULEURS.corail, COULEURS.orange, COULEURS.ambre, COULEURS.etoile].map((c) => new THREE.Color(c));
+const matBulle = new THREE.ShaderMaterial({
+  uniforms: {
+    uDev: { value: 1 }, uTemps: { value: 0 }, uDisque: { value: 1 }, uSurb: { value: 0 },
+    uDedans: { value: 0 }, uRB: { value: RB }, uAccent: { value: new THREE.Color(COULEURS.accent) },
+    uC0: { value: couleursLin[0] }, uC1: { value: couleursLin[1] }, uC2: { value: couleursLin[2] }, uC3: { value: couleursLin[3] },
+    uEtoiles: { value: new THREE.Color(0x9fb0cc) },
+  },
+  vertexShader: `varying vec3 vMonde;
+    void main() { vec4 m = modelMatrix * vec4(position, 1.0); vMonde = m.xyz; gl_Position = projectionMatrix * viewMatrix * m; }`,
+  fragmentShader: `
+    uniform float uDev, uTemps, uDisque, uSurb, uDedans, uRB;
+    uniform vec3 uAccent, uC0, uC1, uC2, uC3, uEtoiles;
+    varying vec3 vMonde;
+    const float RIN = ${R_ISCO.toFixed(1)}, ROUT = ${R_DISQUE.toFixed(1)};
+
+    vec3 palette(float t) {
+      vec3 c = mix(uC0 * 0.7, uC0, smoothstep(0.0, 0.25, t));
+      c = mix(c, uC1, smoothstep(0.25, 0.5, t));
+      c = mix(c, uC2, smoothstep(0.5, 0.78, t));
+      c = mix(c, uC3, smoothstep(0.78, 1.05, t));
+      return mix(c, vec3(1.0), smoothstep(1.05, 1.5, t));
+    }
+    float hash(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+
+    // lumière émise par le disque au point p, vers la direction k (vers l'observateur) : couleur prémultipliée
+    vec4 disque(vec3 p, vec3 k) {
+      float r = length(p.xz);
+      if (r < RIN || r > ROUT) return vec4(0.0);
+      float x = RIN / r;
+      float T = pow(x, 0.75) * pow(max(1.0 - sqrt(x), 0.0), 0.25) / 0.488;   // température (1 au maximum)
+      float beta = sqrt(0.5 / (r - 1.0)), gam = 1.0 / sqrt(1.0 - beta * beta);
+      vec3 vg = normalize(vec3(p.z, 0.0, -p.x));                               // sens de rotation du gaz
+      float g = sqrt(1.0 - 1.0 / r) / (gam * (1.0 - beta * dot(vg, k)));       // Doppler + décalage gravitationnel
+      float phi = atan(-p.z, p.x) - 0.7071 * pow(r, -1.5) * uTemps * 6.0;      // rotation képlérienne
+      float lr = log(r);
+      float n = 0.62 + 0.18 * sin(3.0 * phi + 9.0 * lr) + 0.12 * sin(8.0 * phi - 14.0 * lr + 1.3) + 0.08 * sin(17.0 * phi + 23.0 * lr + 2.1);
+      float I = T * T * pow(g, 3.0) * n * 1.9;
+      vec3 col = palette(T * g) * I;
+      col = 1.0 - exp(-col * 1.2);
+      col += uAccent * uSurb;
+      float a = smoothstep(RIN, RIN + 0.25, r) * (1.0 - smoothstep(ROUT * 0.55, ROUT, r)) * (0.8 + 0.2 * n);
+      return vec4(col * a, a);
+    }
+
+    void main() {
+      vec3 dir = normalize(vMonde - cameraPosition);
+      vec3 x = uDedans > 0.5 ? cameraPosition : vMonde;
+      vec3 v = dir;
+      vec3 hv = cross(x, v);
+      float h2 = dot(hv, hv);
+      if (h2 > 13.5 * 13.5) discard;   // rayon qui passe loin : ni disque ni déviation visible
+      vec4 acc = vec4(0.0);
+      int fin = 0;                     // 0 : perdu en orbite, 1 : tombé dans le trou noir, 2 : reparti
+      for (int i = 0; i < 320; i++) {
+        float r = length(x);
+        if (r < 1.0) { fin = 1; break; }
+        if (r > uRB + 0.01 && dot(x, v) > 0.0) { fin = 2; break; }
+        float h = clamp(0.08 * r, 0.012, 1.5);
+        vec3 a0 = -1.5 * uDev * h2 * x / pow(r, 5.0);
+        vec3 vm = v + 0.5 * h * a0;
+        vec3 xn = x + h * vm;
+        float rn = length(xn);
+        vec3 a1 = -1.5 * uDev * h2 * xn / pow(rn, 5.0);
+        v = vm + 0.5 * h * a1;
+        if (uDisque > 0.5 && x.y * xn.y <= 0.0 && x.y != xn.y) {
+          vec3 p = mix(x, xn, x.y / (x.y - xn.y));
+          acc += (1.0 - acc.a) * disque(p, -normalize(v));
+          if (acc.a > 0.98) { fin = 3; break; }
+        }
+        x = xn;
+      }
+      if (fin <= 1) acc += (1.0 - acc.a) * vec4(0.0, 0.0, 0.0, 1.0);
+      else if (fin == 2 && uDev > 0.0) {
+        // étoiles du fond, vues à travers la lentille (seulement là où la lumière est nettement déviée)
+        vec3 d = normalize(v);
+        float w = smoothstep(0.08, 0.35, acos(clamp(dot(d, dir), -1.0, 1.0))) * uDev;
+        vec3 q = d * 170.0, c = floor(q);
+        float s = step(0.978, hash(c)) * exp(-dot(fract(q) - 0.5, fract(q) - 0.5) * 30.0) * w * 0.9;
+        acc += (1.0 - acc.a) * vec4(uEtoiles * s, s);
+      }
+      gl_FragColor = acc;
+      #include <colorspace_fragment>
+    }`,
+  // dessinée en premier (avec les objets opaques), sans écrire la profondeur ; couleur prémultipliée
+  transparent: false, depthWrite: false, toneMapped: false,
+  blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
+});
+const bulle = new THREE.Mesh(new THREE.SphereGeometry(RB, 96, 48), matBulle);
+bulle.renderOrder = -10;
+bulle.frustumCulled = false;
+S.scene.add(bulle);
+
+// ---------- Trajets de lumière dans le plan vertical (lumière venue de la gauche) ----------
+const IMPACTS = [0.8, 1.7, 2.3, 2.55, 2.6, 2.9, 3.6, 5.0, 7.0];
+const rayons = faisceau(0.6, 0.38, 64);
+S.scene.add(rayons.group);
+function calculerTrajet(b, dev) {
+  const x = new THREE.Vector3(-15, b, 0), v = new THREE.Vector3(1, 0, 0), a = new THREE.Vector3();
+  const pts = [x.toArray()], h2 = b * b;
+  let tombe = false;
+  const acc = (p, out) => out.copy(p).multiplyScalar(-1.5 * dev * h2 / p.length() ** 5);
+  for (let i = 0; i < 30000; i++) {
+    const r = x.length();
+    if (r < 1) { tombe = true; break; }
+    if (r > 16 && x.dot(v) > 0) break;
+    const h = Math.min(0.6, Math.max(0.002, 0.006 * r));
+    acc(x, a); v.addScaledVector(a, 0.5 * h);
+    x.addScaledVector(v, h);
+    acc(x, a); v.addScaledVector(a, 0.5 * h);
+    if (i % 6 === 0) pts.push(x.toArray());
+  }
+  pts.push(x.toArray());
+  return { pts, tombe };
+}
+let devTrajets = -1;
+function poserTrajets(dev) {
+  devTrajets = dev;
+  rayons.poser(IMPACTS.map((b) => {
+    const t = calculerTrajet(b, dev);
+    const col = t.tombe ? COULEURS.corail : Math.abs(b - R_OMBRE) < 0.1 ? COULEURS.ambre : COULEURS.etoile;
+    return { pts: t.pts, cols: t.pts.slice(1).map(() => col) };
+  }));
+}
+const trajetsVisibles = () => S.state.trajets;
+S.label("Lumière venue de loin", () => new THREE.Vector3(-12, 7.6, 0), { lumiere: true, visible: trajetsVisibles });
+S.label("Capturée si elle vise à moins de 2,6 Rs", () => new THREE.Vector3(-9.5, R_OMBRE + 0.2, 0), { lumiere: true, visible: trajetsVisibles });
+
+// ---------- Valeurs réelles selon la masse ----------
+function majTextes() {
+  construireEchelle();
+  etiqRegle.textContent = `5 Rs ≈ ${fmtLongueur(5 * rsKm())}`;
+  etiqRepere.textContent = `À la même échelle : ${repereCourant.nom}`;
+  echelle.chiffres = `1 Rs ≈ ${fmtLongueur(rsKm())} pour ${fmtMasse(masse)} · Rs est proportionnel à la masse`;
+  const rs = rsKm();
+  horizon.chiffres = `Rs = 2GM/c² ≈ 2,95 km par masse solaire · ici Rs ≈ ${fmtLongueur(rs)}${comparaison(rs)}`;
+  photons.chiffres = `Rayon 1,5 Rs ≈ ${fmtLongueur(1.5 * rs)} · un tour de lumière en ≈ ${fmtDuree(tourLumiere())}`;
+  isco.chiffres = `Rayon 3 Rs ≈ ${fmtLongueur(3 * rs)} · un tour en ≈ ${fmtDuree(periodeOrbite(R_ISCO))} · vitesse ≈ c/2`;
+  disque.chiffres = `Bord intérieur à 3 Rs ≈ ${fmtLongueur(3 * rs)} (dessiné jusqu'à 12 Rs) · jusqu'à 6 % de la masse qui tombe rayonnée en lumière, contre 0,7 % pour la fusion dans le Soleil`;
+  const ex = exempleCourant();
+  ombre.chiffres = `Rayon apparent 3√3/2 Rs ≈ 2,6 Rs ≈ ${fmtLongueur(R_OMBRE * rs)}` + (ex?.image ? ` · ${ex.nom} : ${ex.image}` : "");
+  objetPart.texte = "Plus on approche, plus la gravité tire fort sur les pieds que sur la tête : l'objet s'étire en longueur et s'amincit. C'est la force de marée, qu'on appelle ici « effet spaghetti ». Près d'un petit trou noir, cet écart devient énorme bien avant l'horizon. Près d'un géant, l'horizon est si loin du centre que l'écart y reste faible. L'encart montre l'objet vu de près pendant sa chute.";
+  const st = document.querySelector("#panel header p");
+  if (st) st.textContent = SOUS_TITRE();
+  for (const id of Object.keys(EXEMPLES)) document.querySelector(`#r-${id}`)?.setAttribute("aria-pressed", String(exempleCourant() === EXEMPLES[id]));
+  S.refreshInfo();
+}
+function changerMasse(m) { masse = m; majTextes(); }
+
+// ---------- Animation ----------
+let dev = 1;
+const v3 = new THREE.Vector3(), q3 = new THREE.Quaternion(), m4 = new THREE.Matrix4(), un = new THREE.Vector3(1, 1, 1);
+const cJet = new THREE.Color(COULEURS.etoile), cCorail = new THREE.Color(COULEURS.corail);
+// Chute depuis 100 Rs : rapide au loin, puis elle ralentit au bord de l'horizon (vue d'un observateur lointain)
+const R_LOIN = 100, DUREE_CHUTE = 13, PERIODE_CHUTE = 14.5;
+let tChute = 0;
+function etatChute(s) {
+  const r = 1 + (R_LOIN - 1) * Math.pow(1 - s, 3);
+  const q = rayonDechirure() / rsM() / r;              // ≥ 1 : la marée l'emporte, l'objet est déchiré
+  return { r, q, dechire: q >= 1, e: 1 + 2.2 * Math.pow(Math.min(q, 1), 1.5) }; // étirement exagéré pour être visible
+}
+
+// ---------- Encart : l'objet vu de près et sa distance au trou noir ----------
+const ap = S.apercu;
+const TXT = "rgba(196,208,224,0.9)";
+const rgba = (hex, a) => { const c = new THREE.Color(hex); return `rgba(${Math.round(c.r * 255)},${Math.round(c.g * 255)},${Math.round(c.b * 255)},${a})`; };
+let legendePrec = "";
+function texte(c, t, x, y, align = "center", couleur = TXT, taille = 10) {
+  c.font = `${taille}px Arial`; c.fillStyle = couleur; c.textAlign = align; c.textBaseline = "middle"; c.fillText(t, x, y);
+}
+function astronaute2D(c, x, y, k, e, alpha) {
+  // couché, pieds vers la gauche (vers le trou noir), étiré le long de la chute
+  c.save(); c.translate(x, y); c.scale(e, 1 / Math.sqrt(e)); c.globalAlpha = alpha;
+  c.fillStyle = "#e9edf2";
+  const bloc = (bx, by, w, h, r) => { c.beginPath(); c.roundRect(bx * k, by * k, w * k, h * k, r * k); c.fill(); };
+  bloc(-0.2, -0.13, 0.42, 0.26, 0.1);                       // torse
+  bloc(-0.55, -0.11, 0.38, 0.09, 0.045); bloc(-0.55, 0.02, 0.38, 0.09, 0.045); // jambes
+  bloc(-0.05, -0.24, 0.3, 0.08, 0.04); bloc(-0.05, 0.16, 0.3, 0.08, 0.04);     // bras
+  c.beginPath(); c.arc(0.33 * k, 0, 0.11 * k, 0, 2 * Math.PI); c.fill();        // casque
+  c.fillStyle = "#6f8fb8"; c.beginPath(); c.arc(0.37 * k, 0, 0.065 * k, -1.2, 1.2); c.fill();
+  c.restore();
+}
+function dessinerEncart(ch) {
+  if (!ap) return;
+  ap.el.hidden = !ch && !S.state.spaghetti;
+  const cv = ap.canvas, dpr = Math.min(devicePixelRatio, 2), W = cv.clientWidth;
+  if (!W) return;
+  const H = Math.round(W * 0.72);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; }
+  const c = cv.getContext("2d");
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.clearRect(0, 0, W, H);
+  const rt = rayonDechirure() / rsM();
+  const etoile = objet !== "astronaute";
+
+  // ----- l'objet, vu de près -----
+  const yo = H * 0.3, k = W * 0.32;
+  if (ch) {
+    const alpha = THREE.MathUtils.smoothstep(ch.r, 1.05, 2.2);
+    if (!ch.dechire) {
+      if (etoile) {
+        c.save(); c.translate(W / 2, yo); c.scale(ch.e, 1 / Math.sqrt(ch.e)); c.globalAlpha = alpha;
+        const g = c.createRadialGradient(0, 0, 0, 0, 0, k * 0.3);
+        g.addColorStop(0, rgba(COULEURS.etoile, 1)); g.addColorStop(0.7, rgba(COULEURS.ambre, 1)); g.addColorStop(1, rgba(COULEURS.orange, 0));
+        c.fillStyle = g; c.beginPath(); c.arc(0, 0, k * 0.3, 0, 2 * Math.PI); c.fill();
+        c.restore();
+      } else astronaute2D(c, W / 2, yo, k, ch.e, alpha);
+    } else {
+      // déchiré : un filament de morceaux qui s'allonge
+      const L = Math.min(W * 0.86, k * (1.1 + 0.9 * Math.log10(ch.q) + 0.4));
+      const n = 26;
+      c.globalAlpha = alpha;
+      for (let i = 0; i < n; i++) {
+        const x = W / 2 - L / 2 + L * i / (n - 1), t = 2.5 + 1.6 * Math.abs(Math.sin(i * 1.7));
+        c.fillStyle = etoile ? rgba(i % 3 ? COULEURS.ambre : COULEURS.etoile, 0.95) : "#e9edf2";
+        c.beginPath(); c.ellipse(x, yo + Math.sin(i * 2.3) * 1.5, t * 1.6, t * 0.8, 0, 0, 2 * Math.PI); c.fill();
+      }
+      c.globalAlpha = 1;
+    }
+    texte(c, "vers le trou noir ←", 8, yo - k * 0.32 - 4, "left", "rgba(196,208,224,0.6)", 9.5);
+  }
+
+  // ----- l'axe des distances (échelle logarithmique) -----
+  const x0 = 22, x1 = W - 12, ya = H * 0.74;
+  const X = (r) => x0 + (x1 - x0) * Math.log10(Math.min(Math.max(r, 1), R_LOIN)) / Math.log10(R_LOIN);
+  if (rt > 1) { // zone où l'objet est déchiré
+    c.fillStyle = rgba(COULEURS.corail, 0.22); c.fillRect(x0, ya - 16, X(rt) - x0, 16);
+    if (rt < R_LOIN) {
+      c.strokeStyle = rgba(COULEURS.corail, 0.9); c.setLineDash([3, 3]); c.beginPath(); c.moveTo(X(rt), ya - 20); c.lineTo(X(rt), ya); c.stroke(); c.setLineDash([]);
+      texte(c, `déchiré sous ${nb(rt)} Rs`, Math.min(X(rt), x1 - 50), ya - 27, "center", rgba(COULEURS.corail, 1), 10);
+    } else texte(c, `déchiré dès ${fmtLongueur(rt * rsKm())}, bien plus loin`, (x0 + x1) / 2, ya - 27, "center", rgba(COULEURS.corail, 1), 10);
+  } else texte(c, "intact jusqu'à l'horizon", (x0 + x1) / 2, ya - 27, "center", rgba(COULEURS.etoile, 1), 10);
+  c.strokeStyle = "rgba(196,208,224,0.5)"; c.lineWidth = 1;
+  c.beginPath(); c.moveTo(x0, ya); c.lineTo(x1, ya); c.stroke();
+  for (const r of W < 300 ? [1, 10, 100] : [1, 3, 10, 30, 100]) {
+    c.beginPath(); c.moveTo(X(r), ya); c.lineTo(X(r), ya + 4); c.stroke();
+    texte(c, r === 1 ? "horizon" : `${r} Rs`, r === 1 ? 4 : X(r), ya + (r === 1 ? 19 : 13), r === 1 ? "left" : "center", "rgba(196,208,224,0.75)", 9.5);
+  }
+  c.fillStyle = "#000"; c.strokeStyle = "rgba(196,208,224,0.5)";
+  c.beginPath(); c.arc(x0, ya, 9, 0, 2 * Math.PI); c.fill(); c.stroke();
+  if (ch) { // position de l'objet
+    const xm = X(ch.r);
+    c.fillStyle = rgba(COULEURS.ambre, 1);
+    c.beginPath(); c.moveTo(xm, ya - 2); c.lineTo(xm - 5, ya - 10); c.lineTo(xm + 5, ya - 10); c.closePath(); c.fill();
+  }
+  texte(c, "distance au centre", x1, H - 6, "right", "rgba(196,208,224,0.55)", 9);
+
+  // légende (réécrite seulement si elle change)
+  let leg;
+  if (!ch) leg = "<p>Vu de loin, l'objet s'est éteint au bord de l'horizon.</p>";
+  else {
+    const ecart = etoile ? "" : ` · écart pieds-tête ≈ ${sci(2 * G * masse * MSOL * L_ASTRO / (ch.r * rsM()) ** 3 / 9.81)} g`;
+    leg = `<p>À ${nb(ch.r)} Rs (${fmtLongueur(ch.r * rsKm())})${ecart}</p><p>${ch.dechire ? "Déchiré : la marée l'emporte sur sa cohésion." : ch.q > 0.3 ? "Il s'étire et s'amincit." : "Pas de déformation sensible."}</p>`;
+  }
+  if (leg !== legendePrec) { ap.legende.innerHTML = leg; legendePrec = leg; }
+}
+
+// Qualité adaptative : le suivi des rayons est coûteux ; on baisse la résolution si l'image saccade,
+// sans jamais remonter au-dessus d'un niveau qui s'est déjà montré trop lent.
+const PR_MAX = S.renderer.getPixelRatio();
+let pr = PR_MAX, prPlafond = PR_MAX, dtMoyen = 1 / 60, attente = 0, fluide = 0;
+function adapterQualite(dt) {
+  dtMoyen += (dt - dtMoyen) * 0.1;
+  attente += dt;
+  if (attente < 1.5) return;
+  let nouveau = pr;
+  // après 20 s d'images fluides, on retente un cran plus net (page restée un moment en arrière-plan, par exemple)
+  fluide = dtMoyen < 1 / 55 ? fluide + attente : 0;
+  if (fluide > 20 && prPlafond < PR_MAX) { prPlafond = Math.min(PR_MAX, prPlafond * 1.25); fluide = 0; }
+  if (dtMoyen > 1 / 40 && pr > 0.5) { prPlafond = pr * 0.95; nouveau = Math.max(0.5, pr * 0.75); }
+  else if (dtMoyen < 1 / 55 && pr < Math.min(PR_MAX, prPlafond)) nouveau = Math.min(PR_MAX, prPlafond, pr * 1.2);
+  if (nouveau !== pr) { pr = nouveau; S.renderer.setPixelRatio(pr); dispatchEvent(new Event("resize")); }
+  attente = 0;
+}
+
+S.onFrame(({ dt, time }) => {
+  const st = S.state;
+  adapterQualite(dt);
+  // passage progressif lumière droite ↔ lumière déviée
+  const cible = st.deviation ? 1 : 0;
+  dev = S.reduced ? cible : dev + Math.sign(cible - dev) * Math.min(Math.abs(cible - dev), dt * 0.8);
+  const devDoux = dev * dev * (3 - 2 * dev);
+  const dedans = S.camera.position.length() < RB + 0.5;
+  matBulle.side = dedans ? THREE.BackSide : THREE.FrontSide;
+  const u = matBulle.uniforms;
+  u.uDev.value = devDoux; u.uTemps.value = time; u.uDisque.value = st.disque ? 1 : 0; u.uDedans.value = dedans ? 1 : 0;
+  u.uSurb.value = st.selected === "disque" ? 0.22 : st.hovered === "disque" ? 0.1 : 0;
+  matHorizon.colorWrite = st.selected === "horizon" || st.hovered === "horizon";
+
+  disque.group.visible = st.disque;
+  jets.group.visible = st.jets;
+  ombre.group.visible = devDoux > 0.5;
+  ombre.group.quaternion.copy(S.camera.quaternion);
+  echelle.group.visible = st.echelle;
+  planche.quaternion.copy(S.camera.quaternion);
+  planche.position.set(0, -8, 0).applyQuaternion(S.camera.quaternion);
+
+  // photons qui tournent sur la sphère de photons
+  {
+    const P = geoPh.attributes.position;
+    let k = 0;
+    quatCercles.forEach((q, c) => {
+      for (let j = 0; j < PH_CERCLE; j++, k++) {
+        const a = time * 1.3 + j * 2 * Math.PI / PH_CERCLE + c;
+        v3.set(Math.cos(a) * R_PHOTONS, Math.sin(a) * R_PHOTONS, 0).applyQuaternion(q);
+        P.setXYZ(k, v3.x, v3.y, v3.z);
+      }
+    });
+    P.needsUpdate = true;
+  }
+
+  // jets : matière projetée le long de l'axe
+  if (st.jets) {
+    const P = geoJet.attributes.position, Cc = geoJet.attributes.color;
+    graineJet.forEach((g, i) => {
+      const s = i < N_JET ? 1 : -1;
+      const t = (g.t + time * 0.12) % 1;
+      const y = 1.8 + t * 24, rad = 0.15 + y * 0.07 * Math.sqrt(g.k);
+      P.setXYZ(i, Math.cos(g.a) * rad, s * y, Math.sin(g.a) * rad);
+      const f = (1 - t) * Math.min(1, t * 8) * 0.55;
+      Cc.setXYZ(i, cJet.r * f, cJet.g * f, cJet.b * f);
+    });
+    P.needsUpdate = true; Cc.needsUpdate = true;
+  }
+
+  // trajets de lumière
+  rayons.group.visible = st.trajets;
+  if (st.trajets) {
+    if (Math.abs(devTrajets - devDoux) > 0.004) poserTrajets(devDoux);
+    rayons.photons.visible = st.anim || S.reduced;
+    rayons.animer(time, 4);
+  }
+
+  // effet spaghetti
+  objetPart.group.visible = st.spaghetti;
+  if (st.spaghetti) {
+    // horloge propre à la chute : repart du début à chaque activation, puis tourne en boucle
+    if (st.anim && !S.reduced) tChute = (tChute + dt) % PERIODE_CHUTE;
+    const s = S.reduced ? 0.55 : tChute / DUREE_CHUTE;
+    corps.visible = s < 1;
+    const ch = s < 1 ? etatChute(s) : null;
+    dessinerEncart(ch);
+    if (ch) {
+      const r = ch.r;
+      corps.position.copy(DIR_CHUTE).multiplyScalar(r);
+      const extinction = THREE.MathUtils.smoothstep(r, 1.05, 2.2);
+      silhouette.visible = !ch.dechire;
+      debris.visible = ch.dechire;
+      if (!ch.dechire) {
+        silhouette.scale.set(1 / Math.sqrt(ch.e), ch.e, 1 / Math.sqrt(ch.e));
+      } else {
+        const longueur = Math.min(9, 1.2 + 2.2 * Math.log10(ch.q));
+        for (let i = 0; i < N_DEBRIS; i++) {
+          const ri = r + longueur * i / (N_DEBRIS - 1) + 0.04 * Math.sin(i * 2.3);
+          v3.copy(DIR_CHUTE).multiplyScalar(ri);
+          const taille = ri < 1.02 ? 0 : 0.6 + 0.5 * Math.abs(Math.sin(i * 1.7));
+          m4.compose(v3, q3, un.set(taille, taille * 1.8, taille));
+          debris.setMatrixAt(i, m4);
+        }
+        debris.instanceMatrix.needsUpdate = true;
+      }
+      // vu de loin : l'objet rougit et s'éteint au bord de l'horizon
+      for (const m of objetPart.materials) {
+        m.opacity = extinction;
+        if (m.isMeshBasicMaterial) m.color.setHex(COULEURS.ambre).lerp(cCorail, 1 - extinction);
+      }
+    }
+  }
+});
+
+majTextes();
+poserTrajets(1);
+S.start();
+</script>
+</body>
+</html>
