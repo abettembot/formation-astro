@@ -1,0 +1,659 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Le Système solaire en mouvement</title>
+<meta name="description" content="Schéma 3D interactif : la trajectoire de la Terre et des planètes vue depuis la Terre, le Soleil, les étoiles voisines et le centre de la Galaxie. Boucles, ellipses, hélices, et les erreurs du modèle « vortex ».">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, legende, css, textures, halo, galaxieSpirale } from "../commun/schema.js";
+
+// ---------- Échelle et repère ----------
+// Système solaire : 1 unité = 1/k UA. k = 4 avec les planètes telluriques seules (Mars à 6 unités),
+// k = 0,4 avec les géantes (Neptune à 12 unités). Distances et vitesses à l'échelle ; Soleil et planètes très grossis.
+// Repère : plan de l'écliptique = plan XZ, pôle Nord de l'écliptique vers +Y (comme kepler/ et retrogradation/).
+// Vue « Galaxie » : 1 unité = 1 000 al, plan galactique = plan XZ, pôle Nord galactique vers +Y,
+// longitude galactique l comptée depuis +X dans le sens inverse des aiguilles d'une montre vu du nord (comme echelles-univers/).
+// Les traces sont recalculées à chaque image : P(tᵢ) = position héliocentrique(tᵢ) − origine(tᵢ) + vSoleil × (tᵢ − t).
+// Le Soleil d'aujourd'hui reste donc au centre de la scène, et ses traces défilent derrière lui.
+const DEG = Math.PI / 180;
+const AN = 365.25;
+const KMS = 149597870.7 / (AN * 86400); // 1 UA par an = 4,74 km/s
+const J2000 = Date.UTC(2000, 0, 1, 12);
+const T0 = (Date.now() - J2000) / (AN * 864e5); // aujourd'hui, en années depuis J2000
+const Y = new THREE.Vector3(0, 1, 0);
+
+// ---------- Orbites réelles ----------
+// Éléments moyens J2000 (JPL, « Keplerian elements for approximate positions », 1800-2050) :
+// a (UA), e, i, L0 (longitude moyenne à J2000), n (degrés par siècle), w (longitude du périhélie), O (nœud ascendant), T (années)
+const PLANETES = [
+  { id: "mercure", nom: "Mercure", a: 0.38709927, e: 0.20563593, i: 7.00497902, L0: 252.25032350, n: 149472.67411175, w: 77.45779628, O: 48.33076593, T: 0.2408467,
+    r: 0.07, tex: "mercure", couleurTrace: 0xb9b2a8,
+    texte: "La planète la plus proche du Soleil et la plus rapide. Son orbite est la plus allongée des huit : sa distance au Soleil varie de 46 à 70 millions de km.",
+    chiffres: "0,39 UA du Soleil · un tour en 88 jours · 47,4 km/s en moyenne" },
+  { id: "venus", nom: "Vénus", a: 0.72333566, e: 0.00677672, i: 3.39467605, L0: 181.97909950, n: 58517.81538729, w: 131.60246718, O: 76.67984255, T: 0.61519726,
+    r: 0.11, tex: "venus", couleurTrace: 0xf3d9a0,
+    texte: "L'astre le plus brillant du ciel après le Soleil et la Lune. Vue de la Terre, elle dessine en 8 ans une rosace à cinq boucles : 8 années terrestres valent presque exactement 13 années vénusiennes.",
+    chiffres: "0,72 UA du Soleil · un tour en 225 jours · 35,0 km/s en moyenne" },
+  { id: "terre", nom: "Terre", a: 1.00000261, e: 0.01671123, i: -0.00001531, L0: 100.46457166, n: 35999.37244981, w: 102.93768193, O: 0, T: 1.0000174,
+    r: 0.12, tex: "terre", couleurTrace: COULEURS.froid,
+    texte: "Notre planète fait le tour du Soleil en un an. Son mouvement est toujours le même : seul change le point de vue, le référentiel, depuis lequel on le décrit. Sa trajectoire est tracée plus brillante que les autres.",
+    chiffres: "1 UA = 149,6 millions de km du Soleil · un tour en 365,26 jours · 29,8 km/s en moyenne" },
+  { id: "mars", nom: "Mars", a: 1.52371034, e: 0.09339410, i: 1.84969142, L0: -4.55343205, n: 19140.30268499, w: -23.94362959, O: 49.55953891, T: 1.8808476,
+    r: 0.09, tex: "mars", couleurTrace: COULEURS.corail,
+    texte: "Vue de la Terre, Mars recule devant les étoiles pendant environ deux mois et demi tous les deux ans : c'est la rétrogradation, quand la Terre la double par l'intérieur. Choisissez le point de vue « Terre » pour voir ses boucles.",
+    chiffres: "1,52 UA du Soleil · un tour en 687 jours · 24,1 km/s en moyenne" },
+  { id: "jupiter", nom: "Jupiter", a: 5.20288700, e: 0.04838624, i: 1.30439695, L0: 34.39644051, n: 3034.74612775, w: 14.72847983, O: 100.47390909, T: 11.862615,
+    r: 0.32, couleur: 0xd8b48a, couleurTrace: COULEURS.orange, geante: true,
+    texte: "La plus grosse planète : 318 fois la masse de la Terre. Elle fait le tour du Soleil en presque 12 ans, si bien qu'elle change de constellation du zodiaque environ une fois par an.",
+    chiffres: "5,2 UA du Soleil · un tour en 11,9 ans · 13,1 km/s en moyenne" },
+  { id: "saturne", nom: "Saturne", a: 9.53667594, e: 0.05386179, i: 2.48599187, L0: 49.95424423, n: 1222.49362201, w: 92.59887831, O: 113.66242448, T: 29.447498,
+    r: 0.27, tex: "saturne", couleurTrace: COULEURS.ambre, geante: true,
+    texte: "La planète aux anneaux, presque dix fois plus loin du Soleil que la Terre. Il lui faut 29,5 ans pour boucler son orbite.",
+    chiffres: "9,5 UA du Soleil · un tour en 29,5 ans · 9,7 km/s en moyenne" },
+  { id: "uranus", nom: "Uranus", a: 19.18916464, e: 0.04725744, i: 0.77263783, L0: 313.23810451, n: 428.48202785, w: 170.95427630, O: 74.01692503, T: 84.016846,
+    r: 0.2, couleur: 0x9fd8e0, couleurTrace: 0x9fd8e0, geante: true,
+    texte: "Une géante glacée, à la limite de la visibilité à l'œil nu, découverte en 1781 par William Herschel. Son axe de rotation est presque couché sur le plan de son orbite.",
+    chiffres: "19,2 UA du Soleil · un tour en 84 ans · 6,8 km/s en moyenne" },
+  { id: "neptune", nom: "Neptune", a: 30.06992276, e: 0.00859048, i: 1.77004347, L0: -55.12002969, n: 218.45945325, w: 44.96476227, O: 131.78422574, T: 164.79132,
+    r: 0.2, couleur: 0x6f8cf0, couleurTrace: 0x7d95f5, geante: true,
+    texte: "La planète la plus lointaine, découverte en 1846 par le calcul avant d'être vue dans une lunette. Pendant qu'elle fait un seul tour du Soleil, le Soleil parcourt plus de 8 600 UA autour du centre de la Galaxie.",
+    chiffres: "30,1 UA du Soleil · un tour en 165 ans · 5,4 km/s en moyenne" },
+];
+// repère de chaque orbite dans la scène : P vers le périhélie, Q à 90° dans le sens du mouvement (écliptique (X, Y, Z) → scène (X, Z, −Y))
+for (const p of PLANETES) {
+  const o = (p.w - p.O) * DEG, O = p.O * DEG, i = p.i * DEG;
+  const co = Math.cos(o), so = Math.sin(o), cO = Math.cos(O), sO = Math.sin(O), ci = Math.cos(i), si = Math.sin(i);
+  p.P = [co * cO - so * sO * ci, so * si, -(co * sO + so * cO * ci)];
+  p.Q = [-so * cO - co * sO * ci, co * si, -(-so * sO + co * cO * ci)];
+  p.b = p.a * Math.sqrt(1 - p.e * p.e);
+}
+const TERRE = PLANETES.find((p) => p.id === "terre");
+
+/** Position héliocentrique de la planète p à l'instant t (années depuis J2000), en UA, dans le repère de la scène. */
+function helio(p, t, out) {
+  let Mo = ((p.L0 + p.n * t / 100 - p.w) % 360) * DEG;
+  let E = Mo + p.e * Math.sin(Mo);
+  for (let k = 0; k < 4; k++) E -= (E - p.e * Math.sin(E) - Mo) / (1 - p.e * Math.cos(E));
+  const x = p.a * (Math.cos(E) - p.e), y = p.b * Math.sin(E);
+  return out.set(p.P[0] * x + p.Q[0] * y, p.P[1] * x + p.Q[1] * y, p.P[2] * x + p.Q[2] * y);
+}
+
+// ---------- Vitesses du Soleil ----------
+// Données en coordonnées galactiques (km/s), converties en écliptique J2000, puis en UA par an dans la scène.
+// Étoiles voisines : (U, V, W) = (11,1 ; 12,24 ; 7,25) km/s (Schönrich, Binney et Dehnen 2010), soit 18 km/s vers Hercule.
+// Centre galactique : la même chose plus la rotation de la Galaxie, ≈ 236 km/s vers l = 90° (Reid et Brunthaler 2020), soit ≈ 250 km/s vers le Cygne.
+// Fond diffus cosmologique : 369,8 km/s vers l = 264,0°, b = 48,3° (Planck 2018), vers la Coupe, à la limite du Lion.
+const T_GAL = [[-0.0548755604, -0.8734370902, -0.4838350155], [0.4941094279, -0.4448296300, 0.7469822445], [-0.8676661490, -0.1980763734, 0.4559837762]];
+const EPS = 23.4392911 * DEG;
+function galVersScene([x, y, z]) {
+  const q = [0, 1, 2].map((i) => T_GAL[0][i] * x + T_GAL[1][i] * y + T_GAL[2][i] * z); // équatorial J2000
+  const ey = Math.cos(EPS) * q[1] + Math.sin(EPS) * q[2], ez = -Math.sin(EPS) * q[1] + Math.cos(EPS) * q[2];
+  return new THREE.Vector3(q[0], ez, -ey).divideScalar(KMS);
+}
+const lb = (l, b, v) => [v * Math.cos(b * DEG) * Math.cos(l * DEG), v * Math.cos(b * DEG) * Math.sin(l * DEG), v * Math.sin(b * DEG)];
+const V_VOIS = galVersScene([11.1, 12.24, 7.25]);
+const V_GAL = galVersScene([11.1, 12.24 + 236, 7.25]);
+const V_FDC = galVersScene(lb(264.02, 48.25, 369.8));
+
+// ---------- Galaxie ----------
+const R_SOL = 26.7;      // distance du Soleil au centre (milliers d'al) : 8,18 kpc
+const P_GAL = 230;       // un tour en ≈ 230 millions d'années (estimations : 210 à 250)
+const P_Z = 70;          // une oscillation verticale complète en ≈ 70 millions d'années
+const AMP_Z = 0.28;      // ≈ 280 al de part et d'autre du plan (≈ 85 pc)
+const PHI_Z = Math.asin(0.065 / AMP_Z); // aujourd'hui ≈ 65 al (20 pc) au nord du plan, en montée
+
+// ---------- Mise en forme ----------
+const fmt = (v, n = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: n, maximumFractionDigits: n });
+const nb = (v) => fmt(v, v < 1 ? 2 : v < 10 ? 1 : 0);
+const logVers = (v, [a, b]) => a * Math.pow(b / a, v / 100);
+const versLog = (x, [a, b]) => Math.round(100 * Math.log(x / a) / Math.log(b / a));
+
+// ---------- Points de vue fixes (référentiels) ----------
+// O : 1 si la Terre est l'origine (géocentrique), 0 si c'est le Soleil ; v : vitesse du Soleil dans ce référentiel (UA/an).
+// reglages : [vitesse (ans/s), durée des traces (ans)], sans puis avec les planètes géantes.
+const MODES = {
+  terre: { O: 1, v: new THREE.Vector3(), int: [0.4, 8], geantes: [3, 40] },
+  soleil: { O: 0, v: new THREE.Vector3(), int: [0.25, 2], geantes: [5, 170] },
+  voisines: { O: 0, v: V_VOIS, int: [0.25, 3], geantes: [4, 60] },
+  galactique: { O: 0, v: V_GAL, int: [0.1, 1], geantes: [2, 15] },
+  galaxie: { int: [8, 230], geantes: [8, 230] }, // millions d'années par seconde, millions d'années
+};
+const PLAGES = { vitesse: [0.02, 50], traces: [0.25, 300] };
+const PLAGES_GAL = { vitesse: [0.5, 100], traces: [10, 1000] };
+const plage = (id) => (sim.mode === "galaxie" ? PLAGES_GAL : PLAGES)[id];
+
+// ---------- État ----------
+const sim = {
+  mode: "soleil", t: T0, tg: 0,
+  ref: { O: 0, v: new THREE.Vector3() }, trans: null,
+  g: 0, gCible: 0,          // 0 : planètes telluriques seules, 1 : avec les géantes
+  fondu: 0,                 // apparition de la Galaxie
+};
+const k = () => 4 * Math.pow(0.1, sim.g);                    // unités par UA
+const rayonVue = (g) => 6.1 * Math.pow(1.973, g);            // orbite la plus lointaine affichée, en unités
+const vitesse = () => logVers(S.state.vitesse, plage("vitesse"));
+const duree = () => logVers(S.state.traces, plage("traces"));
+let vueCourante = "iso", demarre = false;
+document.addEventListener("click", (ev) => { const b = ev.target.closest?.("[data-view]"); if (b) vueCourante = b.dataset.view; });
+
+// direction du mouvement du point de vue choisi (celle de la Galaxie pour les points de vue fixes)
+const enMouvement = (id = sim.mode) => id === "voisines" || id === "galactique";
+const uDir = () => (enMouvement() ? MODES[sim.mode].v : V_GAL).clone().normalize();
+const cote = () => uDir().cross(Y).normalize();
+const Rv = () => rayonVue(sim.gCible);
+/** Verticale de l'écran : perpendiculaire au mouvement du Soleil quand il avance, sinon le pôle Nord de l'écliptique. */
+const haut = () => {
+  if (sim.mode === "galaxie" || !enMouvement()) return Y.clone();
+  const u = uDir();
+  return Y.clone().addScaledVector(u, -u.y).normalize();
+};
+/** Point visé : un peu en arrière du Soleil quand il avance (fraction f de la vue), pour montrer ses traces,
+ *  et un peu au-dessus (fraction h) pour garder le Soleil sous l'encart. */
+const cibleVue = (f, h = 0) => enMouvement() ? uDir().multiplyScalar(-f * Rv()).addScaledVector(haut(), h * Rv()) : new THREE.Vector3();
+
+// Soleil dans la Galaxie, à t millions d'années d'ici (rotation horaire vue du nord : vers l = 90°, soit −Z)
+const fortOsc = () => (S.state.oscillation ? 10 : 1);
+function solGal(tg, out) {
+  const phi = Math.PI - 2 * Math.PI * tg / P_GAL;
+  return out.set(R_SOL * Math.cos(phi), AMP_Z * fortOsc() * Math.sin(2 * Math.PI * tg / P_Z + PHI_Z), -R_SOL * Math.sin(phi));
+}
+const tangente = (tg) => { const phi = Math.PI - 2 * Math.PI * tg / P_GAL; return new THREE.Vector3(Math.sin(phi), 0, Math.cos(phi)); };
+
+function choisir(id) {
+  const avant = sim.mode;
+  sim.mode = id;
+  if (id !== "galaxie") {
+    const vers = MODES[id];
+    if (avant === "galaxie" || S.reduced) { sim.ref.O = vers.O; sim.ref.v.copy(vers.v); sim.trans = null; }
+    else sim.trans = { de: { O: sim.ref.O, v: sim.ref.v.clone() }, vers, t: 0 };
+  }
+  if (id === "galaxie" && avant !== "galaxie") { sim.fondu = 0; sim.tg = 0; }
+  reglages();
+  majCommandes();
+  majTextes();
+  S.vue(vueCourante);
+}
+/** Vitesse et durée des traces adaptées au point de vue (et aux géantes). */
+function reglages() {
+  const m = MODES[sim.mode], [v, d] = sim.mode !== "galaxie" && sim.gCible ? m.geantes : m.int;
+  S.regler("vitesse", versLog(v, plage("vitesse")));
+  S.regler("traces", versLog(d, plage("traces")));
+}
+function majCommandes() {
+  const gal = sim.mode === "galaxie";
+  const cacher = (id, oui) => { const b = document.getElementById("t-" + id); if (b) b.hidden = oui; };
+  cacher("geantes", gal); cacher("reperes", gal); cacher("video", !enMouvement()); cacher("oscillation", !gal);
+  for (const id of Object.keys(MODES)) document.getElementById("r-m-" + id)?.setAttribute("aria-pressed", String(id === sim.mode));
+}
+
+const S = createSchema({
+  surtitre: "Support de formation · Mécanique céleste",
+  titre: "Le Système solaire en mouvement",
+  sousTitre: "Exemple : la trajectoire de la Terre selon le point de vue",
+  distanceMin: 0.5,
+  distanceMax: 230,
+  apercu: { titre: "Vitesse de la Terre" },
+  commandes: [
+    { type: "raccourcis", id: "mode", label: "Point de vue fixe", boutons: [
+      { id: "m-terre", label: "Terre", onClick: () => choisir("terre") },
+      { id: "m-soleil", label: "Soleil", onClick: () => choisir("soleil") },
+      { id: "m-voisines", label: "Étoiles voisines", onClick: () => choisir("voisines") },
+      { id: "m-galactique", label: "Centre galactique", onClick: () => choisir("galactique") },
+      { id: "m-galaxie", label: "Galaxie", onClick: () => choisir("galaxie") },
+    ] },
+    { type: "curseur", id: "vitesse", label: "Vitesse", min: 0, max: 100, pas: 1, valeur: versLog(0.25, PLAGES.vitesse),
+      format: () => {
+        const x = vitesse();
+        if (sim.mode === "galaxie") return `1 tour en ${fmt(P_GAL / x, 0)} s`;
+        return x < 1 ? `${fmt(x * AN, 0)} jours/s` : `${nb(x)} ans/s`;
+      } },
+    { type: "curseur", id: "traces", label: "Traces", min: 0, max: 100, pas: 1, valeur: versLog(2, PLAGES.traces),
+      format: () => {
+        const x = duree();
+        if (sim.mode === "galaxie") return `${fmt(x / P_GAL, x < P_GAL ? 2 : 1)} tour${x >= 2 * P_GAL ? "s" : ""}`;
+        return x < 1 ? `${fmt(x * AN, 0)} jours` : `${nb(x)} an${x >= 2 ? "s" : ""}`;
+      } },
+    { type: "bascule", id: "geantes", label: "Planètes géantes", actif: false,
+      onChange: (v) => {
+        sim.gCible = v ? 1 : 0;
+        if (S.reduced || !demarre) sim.g = sim.gCible;
+        if (demarre) { reglages(); S.vue(vueCourante); } // au démarrage, S.start() règle lui-même la vue
+      } },
+    { type: "bascule", id: "reperes", label: "Plan et direction", actif: true },
+    { type: "bascule", id: "video", label: "Comme dans la vidéo", actif: false },
+    { type: "bascule", id: "oscillation", label: "Oscillation ×10", actif: true },
+  ],
+  vues: [
+    // Quand le Soleil avance, la verticale de l'écran est perpendiculaire au mouvement (haut) : le Soleil file vers
+    // la droite, ses traces vers la gauche, et le plan des orbites apparaît incliné sur la direction du mouvement.
+    { id: "iso", label: "3/4", haut: () => haut(), pos: () => {
+        if (sim.mode === "galaxie") return [34, 58, 86];
+        const R = Rv();
+        return cibleVue(0.3, 0.25).addScaledVector(cote(), 3.4 * R).addScaledVector(uDir(), 0.9 * R).addScaledVector(haut(), 1.3 * R);
+      }, cible: () => sim.mode === "galaxie" ? [0, -2, 0] : cibleVue(0.3, 0.25) },
+    { id: "dessus", label: "Dessus", pos: () => sim.mode === "galaxie" ? [0, 118, 0.01] : [0, 3.4 * Rv(), 0.01], cible: [0, 0, 0] },
+    // en avant du Soleil, regard tourné vers lui : les traces s'enfuient derrière (en vue Galaxie, la caméra suit le Soleil)
+    { id: "face", label: "Face au mouvement", suivre: true, haut: () => haut(), pos: () => {
+        if (sim.mode === "galaxie") {
+          const s = solGal(sim.tg, new THREE.Vector3());
+          return s.clone().addScaledVector(tangente(sim.tg), 26).addScaledVector(s.clone().setY(0).normalize(), 9).setY(s.y + 6);
+        }
+        return uDir().multiplyScalar(3.2 * Rv()).addScaledVector(haut(), 0.5 * Rv());
+      }, cible: () => sim.mode === "galaxie" ? solGal(sim.tg, new THREE.Vector3()) : [0, 0, 0] },
+    { id: "cote", label: "De côté", haut: () => haut(), pos: () => {
+        if (sim.mode === "galaxie") return [0, 2.5, 80];
+        return cibleVue(0.25, 0.35).addScaledVector(cote(), 3.6 * Rv());
+      }, cible: () => sim.mode === "galaxie" ? [0, 0, 0] : cibleVue(0.25, 0.35) },
+  ],
+  intro: () => `
+    <div class="eyebrow">Tout bouge, mais par rapport à quoi ?</div>
+    <p>Un mouvement se décrit toujours depuis un point de vue que l'on choisit comme immobile : c'est le référentiel. Le même mouvement de la Terre prend des formes très différentes selon ce choix.</p>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Terre : le Soleil tourne autour de nous et les planètes font des boucles. C'est le ciel tel qu'on l'observe." },
+      { couleur: COULEURS.ambre, texte: "Soleil : les planètes décrivent des ellipses presque circulaires. C'est le point de vue le plus simple." },
+      { couleur: COULEURS.orange, texte: "Étoiles voisines : le Soleil avance à 18 km/s vers Hercule et les orbites s'étirent en hélices." },
+      { couleur: COULEURS.corail, texte: "Centre galactique : le Soleil file à ≈ 250 km/s. La trajectoire de la Terre devient presque droite, à peine ondulée." },
+      { couleur: COULEURS.froid, texte: "Galaxie : on prend du recul. Tout le Système solaire n'est plus qu'un point qui tourne autour du centre en ≈ 230 millions d'années." },
+    ])}
+    <p class="spec">Rien n'est immobile : on choisit le point de vue qui rend le mouvement le plus simple. Une vitesse n'a de sens que par rapport à quelque chose.</p>`,
+});
+
+// ---------- Éclairage : le Soleil ----------
+S.scene.environment = null;
+S.lumieres.principale.intensity = 0;
+S.lumieres.contre.intensity = 0;
+S.lumieres.ambiance.intensity = 0.5;
+const lumiere = new THREE.PointLight(0xfff4e0, 3, 0, 0); S.scene.add(lumiere);
+
+// =================== Système solaire ===================
+const systeme = new THREE.Group(); S.scene.add(systeme);
+
+// ---------- Soleil ----------
+const soleilG = new THREE.Group(); systeme.add(soleilG);
+const TXT_SOLEIL = {
+  defaut: "Notre étoile contient 99,86 % de la masse du Système solaire : sa gravité retient les planètes. Elle n'est pas immobile pour autant : elle se déplace parmi les étoiles voisines et tourne autour du centre de la Galaxie, en emportant tout son cortège. Ici, elle est dessinée beaucoup trop grosse.",
+  terre: "Depuis la Terre, supposée immobile, c'est le Soleil qui fait le tour de la Terre en un an. C'est exactement ce que l'on voit dans le ciel : il avance d'environ 1° par jour devant les constellations du zodiaque. Ce point de vue décrit bien le ciel, mais il complique tous les autres mouvements.",
+};
+const soleil = S.part("soleil", "Soleil", { parent: soleilG, ancre: [0, 0.6, 0],
+  chiffres: "Diamètre 1,39 million de km · 18 km/s par rapport aux étoiles voisines · ≈ 250 km/s autour du centre de la Galaxie" });
+const soleilMesh = S.add(soleil, mesh(new THREE.SphereGeometry(1, 48, 24), M.lumineux(0xffd98a)));
+const soleilHalo = halo(COULEURS.ambre, 1); soleilG.add(soleilHalo);
+
+// ---------- Planètes ----------
+for (const p of PLANETES) {
+  p.G = new THREE.Group(); systeme.add(p.G);
+  p.part = S.part(p.id, p.nom, { parent: p.G, texte: p.texte, chiffres: p.chiffres });
+  let mat;
+  if (p.tex) mat = M.astre(textures[p.tex]());
+  else { mat = M.astre(null); mat.color.setHex(p.couleur); }
+  p.mesh = S.add(p.part, mesh(new THREE.SphereGeometry(1, 32, 16), mat));
+  if (p.id === "saturne") {
+    const anneau = new THREE.Mesh(new THREE.RingGeometry(1.25, 2.3, 64).rotateX(-Math.PI / 2), M.lumineux(0xcdbb94, 0.45));
+    anneau.rotation.z = 26.7 * DEG;
+    p.mesh.add(anneau);
+  }
+}
+
+// ---------- Traces ----------
+const MAXP = 3000;
+function ligne(segments = false) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(MAXP * 3), 3));
+  g.setAttribute("color", new THREE.BufferAttribute(new Float32Array(MAXP * 3), 3));
+  const L = new (segments ? THREE.LineSegments : THREE.Line)(g, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  L.frustumCulled = false;
+  return L;
+}
+const tracesG = new THREE.Group(); systeme.add(tracesG);
+const traceSoleil = ligne(); tracesG.add(traceSoleil);
+for (const p of PLANETES) { p.trace = ligne(); tracesG.add(p.trace); }
+
+// trajectoire de la Terre : une fiche dont le texte dépend du point de vue
+const TRAJ = {
+  soleil: { texte: "Une ellipse presque circulaire parcourue en 365,26 jours. C'est le point de vue de Copernic et de Kepler : vues du Soleil, toutes les planètes tournent dans le même sens, presque dans le même plan, sur des orbites simples.",
+    chiffres: "Périmètre ≈ 940 millions de km · 29,3 km/s début juillet, 30,3 km/s début janvier" },
+  voisines: { texte: "Par rapport aux étoiles proches, le Soleil avance vers la constellation d'Hercule en emportant les planètes. La trajectoire de la Terre devient une hélice : un tour par an, en avançant de 3,8 UA. Le plan de l'orbite est incliné de 46° sur la direction du mouvement : au fil de l'année, la Terre va tantôt plus vite, tantôt moins vite que le Soleil.",
+    chiffres: "Soleil : 18 km/s, 570 millions de km par an · Terre : 22 km/s mi-septembre, 44 km/s mi-mars" },
+  galactique: { texte: "Autour du centre de la Galaxie, le Soleil file à environ 250 km/s vers le Cygne. En un an, il avance de 52 UA, alors que l'orbite de la Terre ne mesure que 2 UA de diamètre : l'hélice est si étirée qu'elle ressemble à une ligne droite à peine ondulée.",
+    chiffres: "Soleil : ≈ 250 km/s, 7,8 milliards de km par an · Terre : 235 km/s début décembre, 264 km/s début juin" },
+};
+const traj = S.part("traj", "Trajectoire de la Terre", { parent: systeme });
+
+// ---------- Plan de l'écliptique et direction du mouvement ----------
+const ecl = S.part("ecliptique", "Plan de l'écliptique", { parent: systeme,
+  texte: "Le plan de l'orbite de la Terre. Les autres planètes tournent presque dans ce même plan, à quelques degrés près, et toutes dans le même sens. Il est incliné de 60° sur le plan de la Galaxie : c'est pourquoi, dans le ciel, la Voie lactée croise le zodiaque, dans le Sagittaire et entre le Taureau et les Gémeaux.",
+  chiffres: "Inclinaison sur le plan galactique : 60,2° · orbites des planètes inclinées de 0,8° (Uranus) à 7° (Mercure)" });
+const eclG = new THREE.Group();
+eclG.add(mesh(new THREE.CircleGeometry(1, 96).rotateX(-Math.PI / 2), M.lumineux(0x8b9ab0, 0.06)));
+{
+  const pts = Array.from({ length: 129 }, (_, i) => new THREE.Vector3(Math.cos(i / 128 * 2 * Math.PI), 0, Math.sin(i / 128 * 2 * Math.PI)));
+  eclG.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0x8b9ab0, transparent: true, opacity: 0.35, depthWrite: false })));
+}
+S.add(ecl, eclG);
+
+const DIRECTION = {
+  voisines: { nom: "Vers Hercule",
+    texte: "La direction dans laquelle le Soleil se déplace par rapport aux étoiles voisines : l'apex solaire, dans la constellation d'Hercule. Elle n'est pas perpendiculaire au plan des orbites : elle fait 46° avec lui. Les étoiles de ce côté du ciel se rapprochent de nous en moyenne, celles du côté opposé s'éloignent.",
+    chiffres: "18 km/s · ascension droite 17 h 48 min, déclinaison +23° · 46° au-dessus du plan de l'écliptique" },
+  galactique: { nom: "Vers le Cygne",
+    texte: "La direction dans laquelle la rotation de la Galaxie emporte le Soleil : la constellation du Cygne, non loin de Deneb. Elle fait 61° avec le plan des orbites des planètes, qui n'est donc pas perpendiculaire au mouvement. Cette direction tourne lentement : elle fait un tour complet en ≈ 230 millions d'années.",
+    chiffres: "≈ 250 km/s · ascension droite 20 h 55 min, déclinaison +47° · 61° au-dessus du plan de l'écliptique" },
+};
+const dir = S.part("direction", "Direction du mouvement", { parent: systeme, etiquette: false });
+const fleche = new THREE.ArrowHelper(new THREE.Vector3(0, 1, 0), new THREE.Vector3(), 1, COULEURS.etoile, 0.3, 0.16);
+fleche.line.material.transparent = true; fleche.line.material.opacity = 0.9;
+S.add(dir, fleche);
+const arc = new THREE.Line(new THREE.BufferGeometry().setAttribute("position", new THREE.BufferAttribute(new Float32Array(33 * 3), 3)),
+  new THREE.LineDashedMaterial({ color: COULEURS.etoile, dashSize: 0.12, gapSize: 0.08, transparent: true, opacity: 0.7, depthWrite: false }));
+arc.frustumCulled = false; dir.group.add(arc);
+const _pointe = new THREE.Vector3(), _milArc = new THREE.Vector3();
+const lblDir = S.label("", () => _pointe.clone(), { partId: "direction", visible: () => systeme.visible && dir.group.visible && fleche.visible });
+const lblAngle = S.label("", () => _milArc.clone(), { lumiere: true, visible: () => systeme.visible && dir.group.visible && fleche.visible });
+
+// ---------- Le modèle de la vidéo (faux) ----------
+const LAMBDA = 1.2; // dans ce modèle, le centre de chaque orbite traîne derrière le Soleil (× la taille de l'orbite)
+const video = S.part("video", "Modèle de la vidéo", { parent: systeme, etiquette: false,
+  texte: "Le modèle « vortex » des vidéos virales, en pointillés : les planètes suivent le Soleil comme un sillage, dans un plan perpendiculaire au mouvement. Trois erreurs : les planètes tournent autour du Soleil et passent aussi devant lui ; le plan de leurs orbites est incliné sur la direction du mouvement (46° ou 61° selon le point de vue) ; et à l'échelle réelle, l'hélice est bien plus étirée. Ce qui est juste : le Soleil se déplace, et les planètes décrivent des hélices autour de sa trajectoire.",
+  chiffres: "Vitesses dans ce modèle comme dans la réalité · seuls le plan des orbites et leur retard sur le Soleil sont faux" });
+for (const p of PLANETES) {
+  p.fantome = ligne(true); video.group.add(p.fantome);
+  p.fantomeMesh = S.add(video, mesh(new THREE.SphereGeometry(1, 16, 10), M.lumineux(0x8b9ab0, 0.85)));
+}
+const _lblVid = new THREE.Vector3();
+const lblVideo = S.label("Modèle de la vidéo", () => _lblVid.clone(), { partId: "video", visible: () => systeme.visible && video.group.visible });
+
+// =================== Galaxie ===================
+const galaxie = new THREE.Group(); galaxie.visible = false; S.scene.add(galaxie);
+const voie = S.part("voielactee", "La Voie lactée", { parent: galaxie, ancre: [24, 3, 30],
+  texte: "Notre galaxie : un disque de 100 000 années-lumière qui contient 100 à 400 milliards d'étoiles. Toutes tournent autour du centre, à environ 230 km/s au niveau du Soleil. Les bras spiraux sont des zones plus denses, qui tournent moins vite que les étoiles : celles-ci les traversent. Le dessin des bras est schématique.",
+  chiffres: "Diamètre ≈ 100 000 al · épaisseur du disque ≈ 1 000 al · 100 à 400 milliards d'étoiles" });
+// même galaxie que dans echelles-univers/ (le Soleil y est à l = 180° du centre, dans un bras secondaire)
+const nuageGal = galaxieSpirale({ graine: 41, n: 42000, rayon: 52, rd: 11, r0: 13, pas: 13, ep: 0.35, bulbe: 0.13, rb: 2.4, barre: 0.08, lb: 13, angleBarre: 153, fracBras: 0.62,
+  bras: [{ th0: 153, poids: 1 }, { th0: -27, poids: 1 }, { th0: 63, poids: 0.45 }, { th0: -117, poids: 0.45 }] });
+voie.group.add(nuageGal);
+// volume invisible, très mince, qui rend le disque cliquable sans masquer le Soleil ni le centre
+S.add(voie, new THREE.Mesh(new THREE.CylinderGeometry(50, 50, 0.1, 64), new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false })));
+
+const centre = S.part("centre", "Centre de la Galaxie", { parent: galaxie, ancre: [0, 2.2, 0],
+  texte: "Au cœur du bulbe se trouve Sagittarius A*, un trou noir de 4 millions de masses solaires, dans la direction du Sagittaire. Ce n'est pourtant pas lui qui retient le Soleil sur son orbite, mais toute la masse de la Galaxie située à l'intérieur de cette orbite : étoiles, gaz et matière noire.",
+  chiffres: "Sagittarius A* : 4,3 millions de masses solaires · à 26 700 al (8,2 kpc) du Soleil" });
+S.add(centre, mesh(new THREE.SphereGeometry(0.8, 24, 12), M.lumineux(0xffe2b0)));
+centre.group.add(halo(0xffd9a0, 9));
+
+const orbGal = S.part("orbite", "Orbite du Soleil", { parent: galaxie, ancre: [R_SOL * 0.71, 1.4, R_SOL * 0.71],
+  texte: "Le Soleil fait le tour de la Galaxie en ≈ 230 millions d'années : depuis sa naissance, il y a 4,6 milliards d'années, il en a fait une vingtaine. Il ne reste pas dans le plan du disque : il le traverse tous les 30 à 40 millions d'années, en montant puis en descendant de quelque 280 années-lumière, comme un cheval de manège. Cette oscillation est ici exagérée 10 fois (bouton « Oscillation ×10 »).",
+  chiffres: "Rayon ≈ 26 700 al · ≈ 250 km/s · un tour en ≈ 230 millions d'années (estimations : 210 à 250) · aujourd'hui ≈ 65 al au nord du plan" });
+{
+  const c = new THREE.EllipseCurve(0, 0, R_SOL, R_SOL);
+  const pts = c.getPoints(256).map((p) => new THREE.Vector3(p.x, 0, p.y));
+  S.add(orbGal, mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, true), 256, 0.05, 6, true), M.lumineux(0xaab6c8, 0.25)));
+}
+const traceGal = ligne(); galaxie.add(traceGal);
+
+const solGalG = new THREE.Group(); galaxie.add(solGalG);
+const solG = S.part("soleilgal", "Le Soleil", { parent: solGalG, ancre: [0, 1.3, 0],
+  texte: "Le Soleil, avec tout le Système solaire. À cette échelle, il n'est qu'un point : l'orbite de Neptune, 60 UA de diamètre, ne mesure qu'un millième d'année-lumière. Il est entraîné par la rotation de la Galaxie, vers le Cygne.",
+  chiffres: "≈ 250 km/s autour du centre · 20 tours depuis sa naissance · le point est dessiné des millions de fois trop gros" });
+S.add(solG, mesh(new THREE.SphereGeometry(0.45, 24, 12), M.lumineux(0xffd98a)));
+solGalG.add(halo(COULEURS.ambre, 3.5));
+
+// ---------- Textes selon le point de vue ----------
+function majTextes() {
+  soleil.texte = sim.mode === "terre" ? TXT_SOLEIL.terre : TXT_SOLEIL.defaut;
+  const t = TRAJ[sim.mode] || TRAJ.soleil;
+  traj.texte = t.texte; traj.chiffres = t.chiffres;
+  const d = DIRECTION[sim.mode] || DIRECTION.galactique;
+  dir.nom = d.nom; dir.texte = d.texte; dir.chiffres = d.chiffres;
+  lblDir.el.textContent = d.nom;
+  if (sim.mode === "galaxie" && ["soleil", "traj", "ecliptique", "direction", "video", ...PLANETES.map((p) => p.id)].includes(S.state.selected)) S.select(null);
+  if (sim.mode !== "galaxie" && ["voielactee", "centre", "orbite", "soleilgal"].includes(S.state.selected)) S.select(null);
+  S.refreshInfo();
+}
+
+// ---------- Encart : vitesse de la Terre selon le référentiel ----------
+const LIGNES = [
+  { id: "terre", nom: "Terre", court: "Terre", couleur: COULEURS.etoile, a: "à la Terre" },
+  { id: "soleil", nom: "Soleil", court: "Soleil", couleur: COULEURS.ambre, a: "au Soleil" },
+  { id: "voisines", nom: "Étoiles voisines", court: "Étoiles", couleur: COULEURS.orange, a: "aux étoiles voisines", V: V_VOIS },
+  { id: "galactique", nom: "Centre galactique", court: "Galaxie", couleur: COULEURS.corail, a: "au centre de la Galaxie", V: V_GAL },
+  { id: "fdc", nom: "Fond diffus", court: "Fond diffus", couleur: COULEURS.froid, a: "au fond diffus cosmologique", V: V_FDC },
+];
+const NOTE = {
+  terre: "La Terre est le point de vue : elle est immobile. Seule sa rotation déplace l'observateur, de 0,3 km/s à 47° de latitude.",
+  soleil: "Autour du Soleil, la Terre va un peu plus vite début janvier, quand elle en est au plus près.",
+  voisines: "La vitesse du Soleil et celle de la Terre s'ajoutent ou se retranchent en partie selon la saison : de 22 km/s mi-septembre à 44 km/s mi-mars.",
+  galactique: "La Terre tourne autour du centre de la Galaxie avec le Soleil : de 235 km/s début décembre à 264 km/s début juin.",
+  fdc: "Le fond diffus cosmologique, la plus ancienne lumière de l'Univers, sert de référence à grande échelle : le Soleil s'y déplace à 370 km/s vers la Coupe.",
+};
+const vTerre = new THREE.Vector3(), _w = new THREE.Vector3(), _a = new THREE.Vector3(), _b = new THREE.Vector3();
+const ap = S.apercu;
+let legendePrec = "";
+function dessinerApercu(t) {
+  helio(TERRE, t + 1e-4, _a); helio(TERRE, t - 1e-4, _b);
+  vTerre.subVectors(_a, _b).divideScalar(2e-4); // UA par an
+  // vitesse de la Terre = sa vitesse autour du Soleil + celle du Soleil dans le référentiel (nulle pour la Terre elle-même)
+  const vit = LIGNES.map((L) => L.id === "terre" ? 0 : _w.copy(vTerre).add(L.V || _a.set(0, 0, 0)).length() * KMS);
+  const actif = sim.mode === "galaxie" ? "galactique" : sim.mode;
+
+  const cv = ap.canvas, dpr = Math.min(devicePixelRatio, 2), W = cv.clientWidth;
+  if (!W) return;
+  const H = Math.round(W * 0.62);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "#04070e"); grad.addColorStop(1, "#0c1528");
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+  const etroit = W < 240; // encart réduit (téléphone) : noms courts
+  const G = etroit ? W * 0.34 : Math.min(108, W * 0.36), D = etroit ? 8 : 12, HA = 8, B = 22;
+  const X = (v) => G + Math.log10(Math.max(1, v)) / 3 * (W - G - D); // 1 à 1 000 km/s, échelle logarithmique
+  const hl = (H - HA - B) / LIGNES.length;
+  ctx.font = "9px Arial"; ctx.lineWidth = 1;
+  for (const v of [1, 10, 100, 1000]) {
+    ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.beginPath(); ctx.moveTo(X(v), HA); ctx.lineTo(X(v), H - B); ctx.stroke();
+    ctx.fillStyle = "rgba(196,208,224,0.7)"; ctx.textAlign = "center"; ctx.textBaseline = "top"; ctx.fillText(fmt(v), X(v), H - B + 3);
+  }
+  ctx.fillStyle = css(COULEURS.accent); ctx.font = "bold 9px Arial"; ctx.textAlign = "right"; ctx.textBaseline = "bottom";
+  ctx.fillText(etroit ? "KM/S" : "KM/S, ÉCHELLE LOGARITHMIQUE", W - D, H - 1);
+  LIGNES.forEach((L, j) => {
+    const y = HA + hl * (j + 0.5), on = L.id === actif;
+    ctx.globalAlpha = on ? 1 : 0.5;
+    ctx.fillStyle = on ? "#f6f9fd" : "rgba(196,208,224,0.9)"; ctx.font = (on ? "bold " : "") + "10px Arial";
+    ctx.textAlign = "right"; ctx.textBaseline = "middle"; ctx.fillText(etroit ? L.court : L.nom, G - 6, y);
+    const v = vit[j];
+    if (v > 0) {
+      ctx.fillStyle = css(L.couleur); ctx.fillRect(G, y - hl * 0.27, X(v) - G, hl * 0.54);
+      if (on) { ctx.strokeStyle = "#f6f9fd"; ctx.lineWidth = 1; ctx.strokeRect(G + 0.5, y - hl * 0.27 + 0.5, X(v) - G - 1, hl * 0.54 - 1); }
+    }
+    const txt = v > 0 ? `${fmt(v, v < 100 ? 1 : 0)}` : "0";
+    ctx.font = "9.5px Arial"; ctx.textBaseline = "middle";
+    const xt = X(v) + 4, dedans = xt + 30 > W - 2;
+    ctx.fillStyle = dedans ? "#04070e" : "rgba(246,249,253,0.95)"; ctx.textAlign = dedans ? "right" : "left";
+    ctx.fillText(txt, dedans ? X(v) - 4 : xt, y);
+    ctx.globalAlpha = 1;
+  });
+  ctx.strokeStyle = "rgba(255,255,255,0.12)"; ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+
+  const Lc = LIGNES.find((L) => L.id === actif), vc = vit[LIGNES.indexOf(Lc)];
+  const date = new Date(J2000 + t * AN * 864e5).toLocaleDateString("fr-FR", { month: "long", year: "numeric", timeZone: "UTC" });
+  const tours = sim.tg / P_GAL;
+  const quand = sim.mode === "galaxie"
+    ? `Dans ${nb(sim.tg)} millions d'années : ${fmt(tours, tours < 10 ? 2 : 1)} tour${tours >= 2 ? "s" : ""} de la Galaxie`
+    : `Date simulée : ${date}`;
+  const html = `<h2>Par rapport ${Lc.a} : ${fmt(vc, vc < 100 ? 1 : 0)} km/s</h2>`
+    + `<p>${NOTE[actif]}</p><p class="spec">${quand}</p>`;
+  if (html !== legendePrec) { ap.legende.innerHTML = html; legendePrec = html; }
+}
+
+// ---------- Animation ----------
+let tPrec = 0;
+const _p = new THREE.Vector3(), _e = new THREE.Vector3(), _u = new THREE.Vector3(), _e1 = new THREE.Vector3(), _e2 = new THREE.Vector3();
+const _c = new THREE.Color();
+const ease = (x) => (x < 0.5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2);
+
+/** Position dans le référentiel courant, en unités de la scène, d'un astre (planète, ou null pour le Soleil) à l'instant ti. */
+function pointRef(p, ti, out) {
+  if (p) helio(p, ti, out); else out.set(0, 0, 0);
+  if (sim.ref.O > 0) { helio(TERRE, ti, _e); out.addScaledVector(_e, -sim.ref.O); }
+  return out.addScaledVector(sim.ref.v, ti - sim.t).multiplyScalar(k());
+}
+/** Même chose dans le modèle « vortex » : orbite circulaire perpendiculaire au mouvement, centre en retard sur le Soleil. */
+function pointVideo(p, ti, out) {
+  const th = (p.L0 + p.n * ti / 100) * DEG;
+  return out.copy(sim.ref.v).multiplyScalar(ti - sim.t).addScaledVector(_u, -LAMBDA * p.a)
+    .addScaledVector(_e1, p.a * Math.cos(th)).addScaledVector(_e2, p.a * Math.sin(th)).multiplyScalar(k());
+}
+/** Remplit une trace de n points sur la durée L (jusqu'à maintenant), avec un fondu vers son extrémité la plus ancienne. */
+function remplir(L, n, couleur, eclat, calcul) {
+  const pos = L.geometry.attributes.position, col = L.geometry.attributes.color;
+  _c.setHex(couleur);
+  let m = 0;
+  for (let j = 0; j < n; j++) {
+    const s = j / (n - 1);
+    calcul(s, _p);
+    pos.setXYZ(m, _p.x, _p.y, _p.z);
+    const f = eclat * (0.06 + 0.94 * Math.pow(s, 1.4));
+    col.setXYZ(m, _c.r * f, _c.g * f, _c.b * f);
+    m++;
+  }
+  L.geometry.setDrawRange(0, m);
+  pos.needsUpdate = col.needsUpdate = true;
+}
+
+S.onFrame(({ dt, time }) => {
+  const dtt = time - tPrec; tPrec = time;
+  const gal = sim.mode === "galaxie";
+  if (dtt > 0) { if (gal) sim.tg += dtt * vitesse(); else sim.t += dtt * vitesse(); }
+
+  // changement de référentiel : interpolation de l'origine et de la vitesse du Soleil
+  if (sim.trans) {
+    sim.trans.t = Math.min(1, sim.trans.t + dt / 1.6);
+    const x = ease(sim.trans.t);
+    sim.ref.O = sim.trans.de.O + (sim.trans.vers.O - sim.trans.de.O) * x;
+    sim.ref.v.lerpVectors(sim.trans.de.v, sim.trans.vers.v, x);
+    if (sim.trans.t >= 1) sim.trans = null;
+  }
+  if (sim.g !== sim.gCible) sim.g = sim.g < sim.gCible ? Math.min(sim.gCible, sim.g + dt / 1.2) : Math.max(sim.gCible, sim.g - dt / 1.2);
+  const gk = ease(sim.g), R = rayonVue(sim.g);
+
+  systeme.visible = !gal;
+  galaxie.visible = gal;
+  S.ciel.visible = !gal; // vue de l'extérieur de la Galaxie : pas d'étoiles au premier plan
+
+  if (!gal) {
+    // ---- astres ----
+    const petit = Math.pow(0.3, gk); // Soleil et planètes telluriques réduits quand on affiche les géantes
+    pointRef(null, sim.t, _p); soleilG.position.copy(_p); lumiere.position.copy(_p);
+    soleilMesh.scale.setScalar(0.32 * petit); soleilHalo.scale.setScalar(0.32 * petit * 4.5);
+    soleil.ancre.set(0, 0.32 * petit + 0.35, 0);
+    for (const p of PLANETES) {
+      const vis = !p.geante || sim.g > 0.01;
+      p.G.visible = vis;
+      if (!vis) { p.trace.visible = false; continue; }
+      pointRef(p, sim.t, _p); p.G.position.copy(_p);
+      const r = p.r * (p.geante ? 1 : petit) * (p.geante ? Math.min(1, sim.g * 1.5) : 1);
+      p.mesh.scale.setScalar(Math.max(r, 1e-3));
+      if (S.state.anim) p.mesh.rotation.y += dt * 0.5;
+      p.part.ancre.set(0, r + 0.22, 0);
+    }
+
+    // ---- traces ----
+    const Ltot = duree();
+    const geo = sim.ref.O > 0.001; // vue depuis la Terre : chaque trace suit aussi l'année terrestre
+    const bouge = sim.ref.v.lengthSq() > 1e-4;
+    for (const p of PLANETES) {
+      if (!p.G.visible) continue;
+      const cache = p === TERRE && sim.ref.O > 0.98; // la Terre immobile n'a pas de trace
+      p.trace.visible = !cache;
+      if (cache) continue;
+      // même durée pour toutes les planètes (au plus 40 de leurs tours), au moins 72 points par tour
+      const Lp = Math.min(Ltot, 40 * p.T), per = geo ? Math.min(p.T, 1) : p.T;
+      const n = Math.max(48, Math.min(MAXP, Math.ceil(Lp / per * 72))), t0 = sim.t - Lp;
+      remplir(p.trace, n, p.couleurTrace, p === TERRE ? 1 : 0.7, (s, out) => pointRef(p, t0 + Lp * s, out));
+    }
+    // Soleil : immobile vu de lui-même, sur un cercle vu de la Terre, en ligne droite vu des étoiles ou de la Galaxie
+    traceSoleil.visible = geo || bouge;
+    if (traceSoleil.visible) {
+      const Ls = Math.min(Ltot, 40), n = Math.max(48, Math.min(MAXP, Math.ceil(Ls * 72))), t0 = sim.t - Ls;
+      remplir(traceSoleil, n, COULEURS.etoile, 0.7, (s, out) => pointRef(null, t0 + Ls * s, out));
+    }
+    // étiquette de la trajectoire de la Terre : un peu en arrière sur la trace
+    traj.group.visible = sim.ref.O < 0.98;
+    const dl = Math.min(Ltot * 0.5, 0.25 / (1 + sim.ref.v.length() / 3.8));
+    pointRef(TERRE, sim.t - dl, traj.ancre); traj.ancre.y += 0.1 * R / 6.1;
+
+    // ---- plan de l'écliptique et direction du mouvement ----
+    const rep = S.state.reperes;
+    ecl.group.visible = rep;
+    eclG.scale.setScalar(R * 1.12);
+    // étiquette du plan au bord du disque, à l'opposé de la direction du mouvement (loin de l'angle affiché)
+    ecl.ancre.copy(uDir()).setY(0).normalize().multiplyScalar(-R * 1.05);
+    dir.group.visible = rep;
+    fleche.visible = arc.visible = rep && bouge;
+    if (fleche.visible) {
+      _u.copy(sim.ref.v).normalize();
+      const Lf = R * 0.75;
+      fleche.setDirection(_u); fleche.setLength(Lf, 0.07 * R, 0.035 * R);
+      _pointe.copy(_u).multiplyScalar(Lf + 0.06 * R);
+      // arc entre le plan de l'écliptique et la direction du mouvement
+      const h = _e1.copy(_u).setY(0).normalize(), ang = Math.asin(_u.y), ra = 0.42 * R;
+      const pos = arc.geometry.attributes.position;
+      for (let j = 0; j <= 32; j++) {
+        const x = ang * j / 32;
+        pos.setXYZ(j, ra * h.x * Math.cos(x), ra * Math.sin(x), ra * h.z * Math.cos(x));
+      }
+      pos.needsUpdate = true; arc.computeLineDistances();
+      _milArc.copy(h).multiplyScalar(Math.cos(ang / 2)).addScaledVector(Y, Math.sin(ang / 2)).multiplyScalar(ra * 1.1);
+      lblAngle.el.textContent = `${fmt(ang / DEG)}°`;
+    }
+
+    // ---- le modèle de la vidéo ----
+    const vid = S.state.video && enMouvement() && bouge;
+    video.group.visible = vid;
+    if (vid) {
+      _u.copy(sim.ref.v).normalize();
+      _e1.crossVectors(_u, Y).normalize(); _e2.crossVectors(_u, _e1); // orbites perpendiculaires au mouvement, même sens de rotation
+      for (const p of PLANETES) {
+        const on = p.G.visible;
+        p.fantome.visible = p.fantomeMesh.visible = on;
+        if (!on) continue;
+        const Lp = Math.min(Ltot, 40 * p.T), n = Math.max(48, Math.min(MAXP, Math.ceil(Lp / p.T * 72))), t0 = sim.t - Lp;
+        remplir(p.fantome, n - (n % 2), 0x8b9ab0, 0.85, (s, out) => pointVideo(p, t0 + Lp * s, out));
+        pointVideo(p, sim.t, p.fantomeMesh.position);
+        p.fantomeMesh.scale.setScalar(p.mesh.scale.x * 0.8);
+      }
+      pointVideo(TERRE, sim.t - dl, _lblVid); _lblVid.y -= 0.1 * R / 6.1;
+    }
+  } else {
+    // ---- Galaxie ----
+    sim.fondu = Math.min(1, sim.fondu + dt);
+    nuageGal.material.uniforms.opacite.value = 0.85 * ease(sim.fondu);
+    solGal(sim.tg, solGalG.position);
+    const Lg = duree();
+    remplir(traceGal, 480, COULEURS.ambre, 0.95, (s, out) => solGal(sim.tg - Lg + Lg * s, out));
+  }
+
+  dessinerApercu(sim.t);
+});
+
+majTextes();
+majCommandes();
+S.start();
+demarre = true;
+</script>
+</body>
+</html>

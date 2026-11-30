@@ -372,6 +372,73 @@ export function troncCone(r0, r1, s0, s1, couleur, opRemplissage = 0.1, opBord =
     new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: opBord, depthWrite: false })));
   return grp;
 }
+// ---------- Nuages de points lumineux (étoiles, galaxies) ----------
+/** Tirage presque gaussien (moyenne 0, écart-type ≈ 1) à partir d'une suite alea(). */
+export const gauss = (r) => (r() + r() + r() + r() - 2) * 1.732;
+/** Matériau de points lumineux : chaque point a sa couleur (attribut teinte) et sa taille en pixels écran (attribut taille). */
+export function matPoints(opacite = 1) {
+  return new THREE.ShaderMaterial({
+    uniforms: { carte: { value: textureHalo() }, opacite: { value: opacite }, px: { value: Math.min(devicePixelRatio, 2) } },
+    vertexShader: `attribute float taille; attribute vec3 teinte; varying vec3 vT; uniform float px;
+      void main() { vT = teinte; vec4 mv = modelViewMatrix * vec4(position, 1.0); gl_Position = projectionMatrix * mv; gl_PointSize = taille * px; }`,
+    fragmentShader: `uniform sampler2D carte; uniform float opacite; varying vec3 vT;
+      void main() { float a = texture2D(carte, gl_PointCoord).a * opacite; if (a < 0.004) discard; gl_FragColor = vec4(vT, a);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  });
+}
+/** Nuage de points lumineux : pos = [x, y, z, …], teintes = [r, g, b, …], tailles = [px, …]. */
+export function nuagePoints(pos, teintes, tailles, opacite = 1) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute("teinte", new THREE.Float32BufferAttribute(teintes, 3));
+  g.setAttribute("taille", new THREE.Float32BufferAttribute(tailles, 1));
+  const p = new THREE.Points(g, matPoints(opacite));
+  p.frustumCulled = false;
+  return p;
+}
+/** Constructeur de nuage : on y ajoute les points un à un (ajoute), puis points() renvoie le nuage. */
+export function collecteur() {
+  const pos = [], tei = [], tai = [], c = new THREE.Color();
+  return {
+    pos, ajoute(x, y, z, couleur, taille, eclat = 1) { pos.push(x, y, z); c.set(couleur).multiplyScalar(eclat); tei.push(c.r, c.g, c.b); tai.push(taille); },
+    points(opacite = 1) { return nuagePoints(pos, tei, tai, opacite); },
+  };
+}
+/** Galaxie spirale schématique en nuage de points, dans le plan XZ (nord vers +Y).
+ *  Bras traînants pour une rotation horaire vue du nord. Unité libre (1 000 al pour la Voie lactée).
+ *  o : { graine, n, rayon, rd (échelle du disque), r0, pas (angle des bras, degrés), ep (épaisseur),
+ *        bulbe, rb, barre, lb, angleBarre, fracBras, bras: [{ th0, poids }], opacite } */
+export function galaxieSpirale(o) {
+  const r = alea(o.graine), k = collecteur(), tanP = Math.tan(o.pas * DEG);
+  const poidsBras = o.bras.reduce((s, b) => s + b.poids, 0);
+  for (let i = 0; i < o.n; i++) {
+    const t = r();
+    let x, y, h, c, s, e = 0.55 + 0.45 * r();
+    if (t < o.bulbe) {
+      x = gauss(r) * o.rb; y = gauss(r) * o.rb; h = gauss(r) * o.rb * 0.6; c = 0xffd9a0; s = 1.4 + r() * 1.2;
+    } else if (t < o.bulbe + o.barre) {
+      const a = (r() * 2 - 1) * o.lb, ca = Math.cos(o.angleBarre * DEG), sa = Math.sin(o.angleBarre * DEG);
+      x = a * ca + gauss(r) * o.lb * 0.12; y = a * sa + gauss(r) * o.lb * 0.12; h = gauss(r) * o.lb * 0.07; c = 0xffd39a; s = 1.3 + r();
+    } else {
+      const R = Math.min(o.rayon, -o.rd * Math.log(1 - r() * (1 - Math.exp(-o.rayon / o.rd))));
+      let th;
+      if (r() < o.fracBras && R > o.r0 * 0.7) {
+        let q = r() * poidsBras, b = o.bras[0];
+        for (const bb of o.bras) { q -= bb.poids; if (q <= 0) { b = bb; break; } }
+        th = b.th0 * DEG + Math.log(R / o.r0) / tanP + gauss(r) * (0.09 + 1.2 / Math.max(R, 1));
+        c = r() < 0.05 ? COULEURS.corail : 0xe3ebff; s = 1.2 + r() * 1.5;
+      } else {
+        th = r() * 2 * Math.PI; c = 0xc9cfdd; s = 1 + r() * 1.2; e *= 0.7;
+      }
+      x = R * Math.cos(th); y = R * Math.sin(th); h = gauss(r) * o.ep;
+    }
+    k.ajoute(x, h, -y, c, s, e);
+  }
+  return k.points(o.opacite ?? 0.85);
+}
+
 /** Petit halo lumineux (foyer, tache de lumière) : sprite additif de diamètre « taille ». */
 export function halo(couleur, taille = 0.5) {
   const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: textureHalo(), color: couleur, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
