@@ -951,6 +951,12 @@ export function createSchema(cfg) {
         panel.querySelector(`#t-${id}`).setAttribute("aria-pressed", String(state[id]));
       }
     },
+    /** Montre ou masque une commande (curseur avec son bouton de retour, ou bascule),
+     *  quand elle ne sert que dans une partie du schéma (ex. une étape parmi plusieurs). */
+    afficherCommande(id, visible) {
+      const els = [panel.querySelector(`#c-${id}`)?.closest(".slider"), panel.querySelector(`#z-${id}`)?.closest(".row"), panel.querySelector(`#t-${id}`)];
+      for (const el of els) if (el) el.style.display = visible ? "" : "none";
+    },
     select: (id) => select(id),
     refreshInfo: () => renderInfo(),
     vue: (id) => goView(id),

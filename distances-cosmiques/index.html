@@ -1,0 +1,739 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mesurer les distances</title>
+<meta name="description" content="Schéma 3D interactif de l'échelle des distances cosmiques : parallaxe et parsec, céphéides et loi de Leavitt, supernovae de type Ia.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, css, materiaux as M, mesh, halo, faisceau, legende, alea, collecteur, galaxieSpirale, textures } from "../commun/schema.js";
+
+// ---------- Échelle ----------
+// Quatre scènes (les « marches »), une seule visible à la fois, chacune à sa propre échelle schématique :
+//  1. parallaxe : 1 unité = 1/3 d'UA pour l'orbite terrestre ; la distance de l'étoile est dessinée
+//     sur une échelle logarithmique (angles exagérés : à l'échelle, Proxima serait à 800 000 unités) ;
+//  2-3. galaxies : 1 unité ≈ 10 000 al pour la galaxie ; gros plans d'étoiles sans échelle commune ;
+//  4. échelle complète : 1,6 unité par puissance de 10 en années-lumière.
+const DEG = Math.PI / 180;
+const AL_PC = 3.2616;           // années-lumière par parsec
+const fmt = (v, n = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: n, maximumFractionDigits: n });
+const sig = (v, n = 3) => v.toLocaleString("fr-FR", { maximumSignificantDigits: n });
+const borne = (v, a, b) => Math.min(b, Math.max(a, v));
+function fmtAl(al) {
+  if (al < 10) return fmt(al, 2) + " al";
+  if (al < 100) return fmt(al, 1) + " al";
+  if (al < 1e6) return fmt(Number(al.toPrecision(al < 1e4 ? 2 : 3))) + " al";
+  if (al < 1e9) { const v = al / 1e6; return fmt(v, v < 10 ? 1 : 0) + (v < 2 ? " million d'al" : " millions d'al"); }
+  const v = al / 1e9; return fmt(v, v < 10 ? 1 : 0) + (v < 2 ? " milliard d'al" : " milliards d'al");
+}
+const fmtMag = (m) => (m < 0 ? "−" : "+") + fmt(Math.abs(m), 1);
+const module = (dPc) => 5 * Math.log10(dPc) - 5;               // m − M
+const distanceDe = (mu) => Math.pow(10, (mu + 5) / 5);          // en parsecs
+function visibilite(m) {
+  if (m < 6) return "visible à l'œil nu";
+  if (m < 10) return "visible aux jumelles";
+  if (m < 13.5) return "visible à l'oculaire d'un Newton 200/1000";
+  if (m < 19) return "accessible en photo avec un instrument d'amateur";
+  if (m < 24.5) return "accessible seulement aux grands télescopes";
+  if (m < 29) return "accessible seulement à Hubble ou James Webb";
+  return "hors de portée de tous les télescopes actuels";
+}
+
+// ---------- Marche 1 : parallaxe ----------
+const R_ORB = 3;                // rayon de l'orbite terrestre dessinée (1 UA)
+const BETA = 20 * DEG;          // latitude écliptique de l'étoile (l'ellipse de parallaxe est aplatie de sin β)
+const L_FOND = 32;              // rayon de la sphère des étoiles lointaines
+const PC_MIN = 1.302, PC_MAX = 1000;
+const pcDe = (v) => PC_MIN * Math.pow(PC_MAX / PC_MIN, v / 1000);
+const dessinD = (pc) => 5.5 + 3 * Math.log10(pc / PC_MIN);       // distance dessinée (échelle logarithmique)
+const ETOILES = [
+  [1.302, "Proxima du Centaure"], [2.64, "Sirius"], [3.50, "61 du Cygne"], [7.68, "Véga"],
+  [20.0, "Aldébaran"], [133, "la Polaire"], [273, "δ Céphée"],
+];
+const nomEtoile = (pc) => (ETOILES.find(([d]) => Math.abs(Math.log10(pc / d)) < 0.03) || [])[1];
+const U = new THREE.Vector3(Math.cos(BETA), Math.sin(BETA), 0);   // direction Soleil → étoile
+const AN_S = 12;                // durée d'une année animée (s)
+const MOIS = ["janvier", "février", "mars", "avril", "mai", "juin", "juillet", "août", "septembre", "octobre", "novembre", "décembre"];
+const posTerre = (th, v = new THREE.Vector3()) => v.set(R_ORB * Math.sin(th), 0, R_ORB * Math.cos(th));
+
+// ---------- Marches 2 et 3 : galaxies ----------
+const MAL_MIN = 0.16, MAL_MAX = 10000;     // distance de la galaxie, en millions d'al
+const malDe = (v) => MAL_MIN * Math.pow(MAL_MAX / MAL_MIN, v / 1000);
+const vDeMal = (x) => Math.round(1000 * Math.log(x / MAL_MIN) / Math.log(MAL_MAX / MAL_MIN));
+const GALAXIES = [
+  [0.16, "Grand Nuage de Magellan"], [0.2, "Petit Nuage de Magellan"], [2.5, "Andromède, M31"], [2.7, "M33"],
+  [11.5, "M82"], [11.8, "M81"], [21, "M101"], [54, "amas de la Vierge"], [320, "amas de Coma"],
+];
+const nomGalaxie = (mal) => (GALAXIES.find(([d]) => Math.abs(Math.log10(mal / d)) < 0.03) || [])[1];
+const pcDeMal = (mal) => mal * 1e6 / AL_PC;
+
+// céphéides : loi de Leavitt (bande V, Benedict et al. 2007) et rayon moyen (Gieren et al.)
+const leavitt = (P) => -2.43 * (Math.log10(P) - 1) - 4.05;          // magnitude absolue moyenne
+const lumSoleils = (Mv) => Math.pow(10, -0.4 * (Mv - 4.83));
+const rayonSoleils = (P) => Math.pow(10, 1.115 + 0.75 * Math.log10(P));
+const AMPL = 0.8;               // amplitude typique, en magnitudes
+const JOUR_S = 0.35;            // durée animée d'un jour (s)
+// éclat relatif sur un cycle (1 au maximum) : montée rapide, déclin lent
+const eclatCeph = (ph) => ph < 0.22 ? 0.5 - 0.5 * Math.cos(Math.PI * ph / 0.22) : 0.5 + 0.5 * Math.cos(Math.PI * (ph - 0.22) / 0.78);
+
+// supernova Ia : magnitude absolue au maximum et courbe de lumière schématique (jours depuis l'explosion)
+const M_SN = -19.3;
+function ecartSN(j) {                   // magnitudes sous le maximum
+  if (j < 18) return Math.min(7, -2.5 * Math.log10(Math.max(1e-3, (j / 18) ** 2)));
+  if (j < 43) return 1.1 * (j - 18) / 15;
+  return 1.83 + 0.026 * (j - 43);
+}
+const CYCLE = 16, T_ACC = 5, JOURS_SN = 70;    // cycle animé : accrétion, puis 70 jours de supernova
+
+// ---------- Marches ----------
+const MARCHES = [
+  { id: "parallaxe", bouton: "Parallaxe" },
+  { id: "cepheides", bouton: "Céphéides" },
+  { id: "supernovae", bouton: "Supernovae" },
+  { id: "echelle", bouton: "Toute l'échelle" },
+];
+let marche = "parallaxe";
+let vueCourante = "iso";
+
+const COUL_MARCHE = { radar: COULEURS.froid, parallaxe: COULEURS.etoile, cepheides: COULEURS.ambre, supernovae: COULEURS.orange, hubble: COULEURS.corail };
+
+const intros = {
+  parallaxe: () => `
+    <div class="eyebrow">Marche 1 · La parallaxe</div>
+    <p>Tendez le bras, pouce levé, et fermez un œil puis l'autre : le pouce saute devant le décor. On fait la même chose avec une étoile proche, en changeant d'« œil » tous les six mois.</p>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "En janvier, la Terre est d'un côté de son orbite : l'étoile proche se projette à un endroit du fond du ciel." },
+      { couleur: COULEURS.ambre, texte: "En juillet, la Terre est de l'autre côté, 300 millions de km plus loin : l'étoile proche s'est déplacée devant les étoiles lointaines." },
+      { couleur: COULEURS.orange, texte: "L'angle p sous lequel on verrait, depuis l'étoile, la distance Terre-Soleil s'appelle la parallaxe. Plus l'étoile est loin, plus p est petit." },
+      { couleur: COULEURS.corail, texte: "Une parallaxe de 1″ correspond à 1 parsec, soit 3,26 années-lumière : la distance en parsecs vaut 1 / p." },
+    ])}
+    <p>Le dessin exagère énormément les angles : si l'orbite de la Terre avait la taille d'une pièce de 1 €, Proxima du Centaure serait à 3 km.</p>
+    <p class="spec">Proxima du Centaure : p = 0,768″, soit 1,30 pc = 4,25 al. Toutes les étoiles ont une parallaxe inférieure à 1″.</p>`,
+  cepheides: () => `
+    <div class="eyebrow">Marche 2 · Les céphéides</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Une céphéide est une étoile géante qui gonfle et se contracte : son éclat varie avec une période très régulière, de 1 à 100 jours." },
+      { couleur: COULEURS.ambre, texte: "En 1912, Henrietta Leavitt remarque que dans le Petit Nuage de Magellan, les céphéides les plus brillantes ont les périodes les plus longues. Elles sont toutes à la même distance : la période donne donc la luminosité réelle." },
+      { couleur: COULEURS.orange, texte: "Dans une autre galaxie, on mesure la période d'une céphéide : on en déduit sa magnitude absolue M." },
+      { couleur: COULEURS.corail, texte: "On mesure aussi son éclat apparent m. L'écart m − M donne la distance : deux fois plus loin, l'étoile paraît quatre fois plus faible." },
+    ])}
+    <p>La loi est étalonnée grâce à la parallaxe de céphéides de notre Galaxie, comme δ Céphée ou la Polaire : c'est la marche précédente.</p>
+    <p class="spec">En 1923, Edwin Hubble trouve une céphéide dans la « nébuleuse » d'Andromède : c'est une autre galaxie, à 2,5 millions d'al (il trouvait 900 000 al, valeur corrigée en 1952).</p>`,
+  supernovae: () => `
+    <div class="eyebrow">Marche 3 · Les supernovae de type Ia</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Une naine blanche, cœur mort d'une étoile, arrache de la matière à une étoile compagne." },
+      { couleur: COULEURS.ambre, texte: "Près de 1,4 masse solaire, elle explose entièrement : c'est une supernova de type Ia." },
+      { couleur: COULEURS.orange, texte: "En trois semaines, elle atteint une magnitude absolue d'environ −19,3, soit plusieurs milliards de Soleils, presque toujours la même. Puis elle décline en quelques mois." },
+      { couleur: COULEURS.corail, texte: "Comme pour les céphéides, l'écart entre éclat apparent et magnitude absolue donne la distance, mais jusqu'à des milliards d'années-lumière." },
+    ])}
+    <p class="spec">Étalonnées par des céphéides dans les mêmes galaxies, elles ont révélé en 1998 que l'expansion de l'Univers accélère (prix Nobel 2011).</p>`,
+  echelle: () => `
+    <div class="eyebrow">Marche 4 · Toute l'échelle</div>
+    <p>Aucune méthode ne marche à toutes les distances. Chacune sert à étalonner la suivante, là où leurs domaines se recouvrent : c'est l'échelle des distances cosmiques. L'axe est logarithmique : chaque graduation multiplie la distance par 10.</p>
+    ${legende([
+      { couleur: COUL_MARCHE.radar, texte: "Radar et laser : l'écho sur la Lune et les planètes fixe l'unité astronomique." },
+      { couleur: COUL_MARCHE.parallaxe, texte: "Parallaxe : de la géométrie pure, jusqu'à des milliers d'années-lumière avec Gaia." },
+      { couleur: COUL_MARCHE.cepheides, texte: "Céphéides : jusqu'à environ 100 millions d'années-lumière." },
+      { couleur: COUL_MARCHE.supernovae, texte: "Supernovae Ia : jusqu'à environ 10 milliards d'années-lumière." },
+      { couleur: COUL_MARCHE.hubble, texte: "Décalage vers le rouge : la loi de Hubble-Lemaître, étalonnée par les supernovae, prend le relais jusqu'aux galaxies les plus lointaines." },
+    ])}
+    <p class="spec">Une erreur sur une marche se reporte sur toutes les suivantes : c'est pourquoi l'unité astronomique et les parallaxes de Gaia sont mesurées avec tant de soin.</p>`,
+};
+
+const S = createSchema({
+  surtitre: "Support de formation · Ciel",
+  titre: "Mesurer les distances",
+  sousTitre: "Exemples : Proxima du Centaure · δ Céphée · SN 2011fe",
+  distanceMax: 200,
+  apercu: { titre: "Au télescope" },
+  commandes: [
+    { type: "raccourcis", id: "marches", label: "Marche", boutons: MARCHES.map((m) => ({ id: "m-" + m.id, label: m.bouton, onClick: () => choisirMarche(m.id) })) },
+    { type: "curseur", id: "dEtoile", label: "Distance de l'étoile", min: 0, max: 1000, pas: 1, valeur: 0,
+      format: (v) => { const pc = pcDe(v), n = nomEtoile(pc); return `${fmtAl(pc * AL_PC)} · p = ${sig(1 / pc)}″`; },
+      onInput: () => { if (S.state.selected === "etoile") S.refreshInfo(); } },
+    { type: "curseur", id: "periode", label: "Période de la céphéide", min: 1, max: 60, pas: 0.1, valeur: 5.4,
+      format: (P) => `${fmt(P, 1)} jours`,
+      onInput: () => { if (S.state.selected === "cepheide") S.refreshInfo(); } },
+    { type: "curseur", id: "dGal", label: "Distance de la galaxie", min: 0, max: 1000, pas: 1, valeur: vDeMal(2.5),
+      format: (v) => fmtAl(malDe(v) * 1e6) },
+    { type: "bascule", id: "visees", label: "Lignes de visée", actif: true },
+    { type: "bascule", id: "grosPlan", label: "Gros plan", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => cadres().iso[0], cible: () => cadres().iso[1] },
+    { id: "terre", label: "Depuis la Terre", exacte: true, suivre: true,
+      pos: () => cadres().terre[0], cible: () => cadres().terre[1], fov: () => cadres().terre[2] ?? 38 },
+    { id: "dessus", label: "Dessus", pos: () => cadres().dessus[0], cible: () => cadres().dessus[1] },
+  ],
+  intro: () => intros[marche](),
+});
+const ap = S.apercu;
+
+// ---------- Outils ----------
+function ligne(pts, couleur, opacite = 0.5) {
+  return new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: opacite, depthWrite: false }));
+}
+function majLigne(l, pts) {
+  const a = l.geometry.attributes.position;
+  if (!a || a.count !== pts.length) { l.geometry.dispose(); l.geometry = new THREE.BufferGeometry().setFromPoints(pts); return; }
+  pts.forEach((p, i) => a.setXYZ(i, p.x, p.y, p.z));
+  a.needsUpdate = true;
+  l.geometry.computeBoundingSphere();
+}
+const volumeClic = (geo) => new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false }));
+const pivot = (parent, x = 0, y = 0, z = 0) => { const g = new THREE.Group(); g.position.set(x, y, z); parent.add(g); return g; };
+const GRP = {};
+for (const m of MARCHES) { GRP[m.id] = new THREE.Group(); S.scene.add(GRP[m.id]); }
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
+
+// =====================================================================
+// Marche 1 : la parallaxe
+// =====================================================================
+const G1 = GRP.parallaxe;
+const etat1 = { pc: PC_MIN, D: dessinD(PC_MIN), th: 0 };
+const etoilePos = () => U.clone().multiplyScalar(etat1.D);
+// les étoiles lointaines sont dessinées sur un écran plan, perpendiculaire à la direction de l'étoile :
+// la ligne de visée Terre → étoile y trace alors une vraie ellipse
+function surFond(O, cible, out = new THREE.Vector3()) {
+  const d = _c.subVectors(cible, O).normalize();
+  return out.copy(O).addScaledVector(d, (L_FOND - O.dot(U)) / d.dot(U));
+}
+
+// Soleil
+const pSoleil = S.part("soleil", "Soleil", {
+  parent: G1, ancre: [0, 0.95, 0],
+  texte: "Il est au centre de l'orbite terrestre. La parallaxe se définit depuis lui : c'est l'angle sous lequel, depuis l'étoile, on verrait la distance Terre-Soleil.",
+  chiffres: "1 unité astronomique (UA) = 149 597 871 km, mesurée par radar sur les planètes",
+});
+S.add(pSoleil, mesh(new THREE.SphereGeometry(0.5, 40, 20), M.lumineux(0xffd98a)));
+G1.add(halo(COULEURS.ambre, 1.7));
+
+// orbite et positions de janvier et juillet
+{
+  const pts = [];
+  for (let i = 0; i <= 128; i++) pts.push(posTerre(i / 128 * 2 * Math.PI));
+  G1.add(ligne(pts, 0xc4d0e0, 0.35));
+}
+const E_JAN = posTerre(0), E_JUL = posTerre(Math.PI);
+for (const E of [E_JAN, E_JUL]) G1.add(mesh(new THREE.SphereGeometry(0.16, 20, 10), M.lumineux(0x7eb4e8, 0.35), E.x, E.y, E.z));
+S.label("Terre en janvier", () => E_JAN.clone().add(new THREE.Vector3(0, 0.45, 0)), { visible: () => marche === "parallaxe" });
+S.label("Terre en juillet", () => E_JUL.clone().add(new THREE.Vector3(0, 0.45, 0)), { visible: () => marche === "parallaxe" });
+const base = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), E_JAN]),
+  new THREE.LineDashedMaterial({ color: 0xffffff, dashSize: 0.18, gapSize: 0.12, transparent: true, opacity: 0.6 }));
+base.computeLineDistances();
+G1.add(base);
+S.label("1 UA", () => E_JAN.clone().multiplyScalar(0.5).add(new THREE.Vector3(0, 0.15, 0)), { visible: () => marche === "parallaxe" });
+
+// Terre (mobile) et satellite Gaia
+const terreGrp = pivot(G1);
+const pTerre = S.part("terre", "Terre", {
+  parent: terreGrp, ancre: [0, 0.5, 0],
+  texte: "Notre observatoire mobile. En six mois, elle passe d'un côté à l'autre de son orbite : on observe l'étoile depuis deux points éloignés de 300 millions de km, comme si l'on regardait avec deux yeux très écartés.",
+  chiffres: "Base de mesure : 2 UA ≈ 300 millions de km · Terre grossie énormément sur le dessin",
+});
+const globe = S.add(pTerre, mesh(new THREE.SphereGeometry(0.22, 32, 16), M.astre(textures.terre())));
+const gaiaGrp = pivot(G1);
+const pGaia = S.part("gaia", "Satellite Gaia", {
+  parent: gaiaGrp, ancre: [0, 0.3, 0],
+  texte: "Au-dessus de l'atmosphère, sans turbulence, Gaia a balayé tout le ciel de 2014 à 2025 depuis un point situé à 1,5 million de km de la Terre, à l'opposé du Soleil. Il a mesuré la parallaxe de près de 1,5 milliard d'étoiles, avec une précision équivalente à l'épaisseur d'un cheveu vu à 500 km.",
+  chiffres: "Catalogue DR3 (2022) : 1,8 milliard de sources, 1,5 milliard de parallaxes · DR4 (2 décembre 2026) : 66 mois de mesures, 2,8 milliards de sources · précision du DR3 : 20 à 30 millionièmes de seconde d'arc pour les étoiles brillantes",
+});
+S.add(pGaia, mesh(new THREE.CylinderGeometry(0.16, 0.16, 0.015, 24), M.alu()));
+S.add(pGaia, mesh(new THREE.CylinderGeometry(0.06, 0.07, 0.1, 12), M.peinture(), 0, 0.06, 0));
+
+// étoile proche
+const etoileGrp = pivot(G1);
+const pEtoile = S.part("etoile", "Étoile proche", {
+  parent: etoileGrp, ancre: [0, 0.75, 0],
+  texte: "Chaque année, elle semble décrire une petite ellipse devant le fond du ciel : c'est le reflet du mouvement de la Terre autour du Soleil. Cette ellipse est d'autant plus petite que l'étoile est loin. Faites varier « Distance de l'étoile » pour le voir.",
+  chiffres: "Proxima du Centaure : 0,768″ (4,25 al) · 61 du Cygne : 0,286″ (11,4 al), première parallaxe mesurée, par Bessel en 1838",
+  extra: () => { const pc = etat1.pc, n = nomEtoile(pc); return `<p class="spec">Ici${n ? " : " + n : ""} · p = ${sig(1 / pc)}″ · d = 1 / p = ${sig(pc)} pc = ${fmtAl(pc * AL_PC)}</p>`; },
+});
+S.add(pEtoile, mesh(new THREE.SphereGeometry(0.3, 32, 16), M.lumineux(0xffb38a)));
+etoileGrp.add(halo(COULEURS.corail, 1.6));
+
+// étoiles lointaines, autour de la direction de l'étoile
+const fondGrp = pivot(G1);
+{
+  const r = alea(7), k = collecteur(), v = new THREE.Vector3(), teintes = [0xdfe8ff, 0xf6e7b0, 0xffffff, 0xffc861, 0xbfd4ff];
+  const e1 = new THREE.Vector3(0, 0, 1), e2 = new THREE.Vector3(-Math.sin(BETA), Math.cos(BETA), 0);   // axes de l'écran
+  let n = 0;
+  while (n < 520) {
+    const a = r() * 2 - 1, b = r() * 2 - 1;
+    if (a * a + b * b > 1) continue;
+    v.copy(U).multiplyScalar(L_FOND).addScaledVector(e1, a * 21).addScaledVector(e2, b * 21);
+    const vif = r() < 0.06;
+    k.ajoute(v.x, v.y, v.z, teintes[Math.floor(r() * teintes.length)], vif ? 7 + r() * 4 : 2 + r() * 3.2, vif ? 1 : 0.55 + r() * 0.4);
+    n++;
+  }
+  fondGrp.add(k.points(0.95));
+}
+const pFond = S.part("fond", "Étoiles lointaines", {
+  parent: fondGrp, ancre: U.clone().multiplyScalar(L_FOND).add(new THREE.Vector3(0, 14, 0)).toArray(),
+  texte: "Elles sont des centaines ou des milliers de fois plus loin que l'étoile étudiée : leur propre déplacement est négligeable, elles servent de repère fixe. On mesure le déplacement de l'étoile proche par rapport à elles, sur des images prises à six mois d'écart.",
+  chiffres: "Leur parallaxe est des centaines de fois plus petite que celle de l'étoile proche · sur le dessin, elles bougent un peu, à l'échelle elles seraient immobiles",
+});
+
+// trajet apparent (ellipse sur le fond) et positions de janvier et juillet
+const trace = ligne([new THREE.Vector3(), new THREE.Vector3()], COULEURS.corail, 0.85);
+G1.add(trace);
+const marqJan = halo(COULEURS.etoile, 2.6), marqJul = halo(COULEURS.ambre, 2.6), apparente = halo(0xffb38a, 4.2);
+G1.add(marqJan, marqJul, apparente);
+S.label("Vue en janvier", () => marqJan.position.clone().add(new THREE.Vector3(0, 2.2, 0)), { lumiere: true, visible: () => marche === "parallaxe" });
+S.label("Vue en juillet", () => marqJul.position.clone().add(new THREE.Vector3(0, 2.2, 0)), { lumiere: true, visible: () => marche === "parallaxe" });
+
+// lignes de visée
+const viseeJan = ligne([new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], COULEURS.etoile, 0.4);
+const viseeJul = ligne([new THREE.Vector3(), new THREE.Vector3(), new THREE.Vector3()], COULEURS.ambre, 0.4);
+const viseeMob = ligne([new THREE.Vector3(), new THREE.Vector3()], 0xffb38a, 0.35);
+const axeSE = ligne([new THREE.Vector3(), new THREE.Vector3()], 0xffffff, 0.25);
+const rayon1 = faisceau(0.55, 0.3, 8);
+G1.add(viseeJan, viseeJul, viseeMob, axeSE, rayon1.group);
+
+// angle de parallaxe
+const arc = ligne(Array.from({ length: 25 }, () => new THREE.Vector3()), COULEURS.orange, 0.95);
+G1.add(arc);
+const angleGrp = pivot(G1);
+const pAngle = S.part("angle", "Angle de parallaxe p", {
+  parent: angleGrp, ancre: [0, 0, 0],
+  texte: "C'est la moitié du déplacement apparent observé en six mois, car la Terre s'est déplacée de 2 UA. Une étoile à 1 parsec aurait une parallaxe de 1″ : la distance en parsecs vaut simplement 1 / p. Aucune étoile n'est aussi proche, toutes les parallaxes sont inférieures à 1″.",
+  chiffres: "1″ = 1/3 600 de degré · 1 pc = 206 265 UA = 3,26 al ≈ 31 000 milliards de km",
+});
+
+function majParallaxe() {
+  const pc = pcDe(S.state.dEtoile), D = dessinD(pc);
+  etat1.pc = pc; etat1.D = D;
+  const et = etoilePos();
+  etoileGrp.position.copy(et);
+  // ellipse apparente
+  const pts = [];
+  for (let i = 0; i <= 96; i++) pts.push(surFond(posTerre(i / 96 * 2 * Math.PI), et));
+  majLigne(trace, pts);
+  surFond(E_JAN, et, marqJan.position); surFond(E_JUL, et, marqJul.position);
+  majLigne(viseeJan, [E_JAN, et, marqJan.position]);
+  majLigne(viseeJul, [E_JUL, et, marqJul.position]);
+  majLigne(axeSE, [new THREE.Vector3(), et]);
+  // arc de l'angle p, au niveau de l'étoile, entre les directions du Soleil et de la Terre en janvier
+  const a = _a.copy(et).negate().normalize(), b = _b.subVectors(E_JAN, et).normalize(), r = Math.min(2.2, D * 0.35);
+  majLigne(arc, Array.from({ length: 25 }, (_, i) => new THREE.Vector3().lerpVectors(a, b, i / 24).normalize().multiplyScalar(r).add(et)));
+  angleGrp.position.copy(new THREE.Vector3().lerpVectors(a, b, 0.5).normalize().multiplyScalar(r + 0.5).add(et));
+}
+
+// =====================================================================
+// Marches 2 et 3 : galaxies (gros plans à gauche, galaxie au centre)
+// =====================================================================
+const GROS_PLAN = new THREE.Vector3(-13, 4, 3);
+
+// ---------- Marche 2 : céphéides ----------
+const G2 = GRP.cepheides;
+const gal2 = pivot(G2);
+gal2.rotation.set(0.55, 0, 0.32);
+gal2.add(galaxieSpirale({ graine: 61, n: 9000, rayon: 9, rd: 1.8, r0: 1, pas: 11, ep: 0.06, bulbe: 0.2, rb: 0.5, barre: 0.02, lb: 0.8, angleBarre: 0, fracBras: 0.55,
+  bras: [{ th0: 0, poids: 1 }, { th0: 180, poids: 1 }], opacite: 0.7 }));
+const pGal2 = S.part("galaxie2", "Galaxie lointaine", {
+  parent: gal2, ancre: [0, 1.4, 0],
+  texte: "Toutes ses étoiles sont pratiquement à la même distance de nous. On y repère les céphéides en photographiant la galaxie de nombreuses nuits : ce sont les étoiles dont l'éclat varie régulièrement. Leur période donne leur luminosité réelle, leur éclat apparent donne alors la distance.",
+  chiffres: "Grand Nuage de Magellan : 160 000 al · Andromède (M31) : 2,5 millions d'al · portée des céphéides avec Hubble et James Webb : ≈ 100 millions d'al",
+});
+S.add(pGal2, volumeClic(new THREE.CylinderGeometry(9, 9, 0.8, 40)));
+const CEPH = [[2.5, 6.5, 20], [4, 4.2, 95], [6.5, 7.3, 160], [10, 3.4, 230], [16, 5.8, 280], [25, 7.8, 325], [40, 4.9, 40]]
+  .map(([P, r, a], i) => {
+    const s = halo(COULEURS.ambre, 1);
+    s.position.set(r * Math.cos(a * DEG), 0.05, -r * Math.sin(a * DEG));
+    gal2.add(s);
+    return { P, s, dephasage: i * 0.37, taille: 0.55 * Math.pow(lumSoleils(leavitt(P)) / lumSoleils(leavitt(10)), 0.35) };
+  });
+const pAutres = S.part("autres", "Autres céphéides", {
+  parent: gal2, ancre: CEPH[6].s.position.clone().add(new THREE.Vector3(0, 0.8, 0)).toArray(),
+  texte: "Les céphéides d'une même galaxie montrent la découverte de Leavitt : celles qui clignotent lentement sont les plus brillantes. Comme elles sont toutes à la même distance, la différence d'éclat vient de leur luminosité réelle.",
+  chiffres: "Ici : périodes de 2,5 à 40 jours · 1 jour dure 0,35 seconde sur l'animation",
+});
+const maCeph = halo(0xfff0c8, 1);
+maCeph.position.set(5.5 * Math.cos(200 * DEG), 0.05, -5.5 * Math.sin(200 * DEG));
+gal2.add(maCeph);
+S.label("La céphéide étudiée", () => maCeph.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 0.5, 0)), { lumiere: true, visible: () => marche === "cepheides" });
+
+const gp2 = pivot(G2, GROS_PLAN.x, GROS_PLAN.y, GROS_PLAN.z);
+const pCeph = S.part("cepheide", "Céphéide (gros plan)", {
+  parent: gp2, ancre: [0, 2.4, 0],
+  texte: "Une géante jaune, 5 à 15 fois plus massive que le Soleil, en fin de vie. Une couche d'hélium y agit comme une soupape : comprimée, elle devient opaque et retient la chaleur, l'étoile gonfle ; dilatée, elle laisse passer la lumière, l'étoile se refroidit et retombe. Plus l'étoile est grosse, plus le cycle est lent, et plus elle est lumineuse.",
+  chiffres: "δ Céphée : période 5,37 jours, magnitude 3,5 à 4,4, à 890 al · son rayon varie d'environ 8 % · gros plan sans échelle commune avec la galaxie",
+  extra: () => { const P = S.state.periode, Mv = leavitt(P); return `<p class="spec">Ici : période ${fmt(P, 1)} jours · rayon moyen ≈ ${sig(rayonSoleils(P), 2)} fois celui du Soleil · magnitude absolue ${fmtMag(Mv)} · ≈ ${sig(lumSoleils(Mv), 2)} Soleils</p>`; },
+});
+const matCeph = M.lumineux(0xffe2a0);
+const boule = S.add(pCeph, mesh(new THREE.SphereGeometry(1, 48, 24), matCeph));
+const haloCeph = halo(COULEURS.ambre, 1); gp2.add(haloCeph);
+const lienCeph = ligne([new THREE.Vector3(), new THREE.Vector3()], 0xc4d0e0, 0.25);
+G2.add(lienCeph);
+const cChaud = new THREE.Color(0xfff4dc), cFroid = new THREE.Color(0xffb866);
+
+// ---------- Marche 3 : supernovae ----------
+const G3 = GRP.supernovae;
+const gal3 = pivot(G3);
+gal3.rotation.set(0.25, 0, -0.15);
+gal3.add(galaxieSpirale({ graine: 71, n: 9000, rayon: 9, rd: 2.2, r0: 0.6, pas: 16, ep: 0.08, bulbe: 0.1, rb: 0.45, barre: 0, lb: 0.5, angleBarre: 0, fracBras: 0.65,
+  bras: [{ th0: 0, poids: 1 }, { th0: 120, poids: 0.8 }, { th0: 240, poids: 0.7 }], opacite: 0.7 }));
+const pGal3 = S.part("galaxie3", "Galaxie hôte", {
+  parent: gal3, ancre: [0, 1.2, 0],
+  texte: "Une galaxie spirale comme M101, la galaxie du Moulinet. En 2011, une supernova de type Ia y a explosé : SN 2011fe, découverte le jour même de l'explosion et visible dans un télescope d'amateur.",
+  chiffres: "M101 : 21 millions d'al · SN 2011fe : magnitude 9,9 au maximum, le 11 septembre 2011",
+});
+S.add(pGal3, volumeClic(new THREE.CylinderGeometry(9, 9, 0.8, 40)));
+const snGrp = pivot(gal3, 5.2, 0.1, -2.6);
+const pSN = S.part("sn", "Supernova", {
+  parent: snGrp, ancre: [0, 1.1, 0],
+  texte: "Au maximum, elle brille autant que plusieurs milliards de Soleils et rivalise avec le cœur de sa galaxie. Toutes les supernovae Ia atteignent presque la même luminosité ; les petites différences se corrigent avec la vitesse du déclin : les plus brillantes déclinent plus lentement.",
+  chiffres: "Magnitude absolue au maximum : ≈ −19,3 · maximum ≈ 18 jours après l'explosion · dans notre Galaxie, Tycho Brahe en a vu une en 1572",
+});
+S.add(pSN, volumeClic(new THREE.SphereGeometry(0.8, 12, 8)));
+const snHalo = halo(0xfff3d6, 1); snGrp.add(snHalo);
+
+const gp3 = pivot(G3, GROS_PLAN.x, GROS_PLAN.y, GROS_PLAN.z);
+const orbite3 = pivot(gp3);
+const compGrp = pivot(orbite3, -1.3, 0, 0), nbGrp = pivot(orbite3, 1.5, 0, 0);
+const pComp = S.part("compagne", "Étoile compagne", {
+  parent: compGrp, ancre: [0, 1.5, 0],
+  texte: "Une étoile ordinaire ou une géante, assez proche pour que la naine blanche lui arrache de la matière. Autre scénario possible : deux naines blanches qui spiralent l'une vers l'autre et fusionnent.",
+  chiffres: "Gros plan : tailles et distances non à l'échelle",
+});
+S.add(pComp, mesh(new THREE.SphereGeometry(1, 40, 20), M.lumineux(0xffb26b)));
+compGrp.add(halo(COULEURS.orange, 3));
+const pNB = S.part("naine", "Naine blanche", {
+  parent: nbGrp, ancre: [0, 0.7, 0],
+  texte: "Le cœur mort d'une étoile comme le Soleil : à peu près la masse du Soleil dans une boule de la taille de la Terre. La matière arrachée à sa compagne forme un disque autour d'elle et s'y accumule. Vers 1,4 masse solaire (limite de Chandrasekhar), le carbone s'enflamme d'un coup et l'étoile est entièrement détruite.",
+  chiffres: "Limite de Chandrasekhar : ≈ 1,4 masse solaire · densité : une tonne par cm³",
+});
+const nb = S.add(pNB, mesh(new THREE.SphereGeometry(0.13, 24, 12), M.lumineux(0xe4ecff)));
+const disque = mesh(new THREE.RingGeometry(0.2, 0.65, 48).rotateX(-Math.PI / 2), M.lumineux(COULEURS.etoile, 0.45));
+disque.rotation.z = 0.25; nbGrp.add(disque);
+const flux = faisceau(0.45, 0.22, 24);
+flux.poser([{ pts: [[-0.32, 0, 0], [0.2, 0, 0.3], [0.8, 0, 0.55], [1.5, 0, 0.62], [2.1, 0, 0.25]], cols: [COULEURS.orange, COULEURS.orange, COULEURS.ambre, COULEURS.etoile] }]);
+orbite3.add(flux.group);
+const coquille = mesh(new THREE.SphereGeometry(1, 40, 20), M.lumineux(0xfff1c8, 0.4));
+nbGrp.add(coquille);
+const lienSN = ligne([new THREE.Vector3(), new THREE.Vector3()], 0xc4d0e0, 0.25);
+G3.add(lienSN);
+
+// =====================================================================
+// Marche 4 : toute l'échelle (axe logarithmique en années-lumière)
+// =====================================================================
+const G4 = GRP.echelle;
+const LOG_MIN = -8, LOG_MAX = 10.2;
+const X = (lg) => (lg - LOG_MIN) * 1.6 - 14.5;
+{
+  G4.add(ligne([new THREE.Vector3(X(LOG_MIN), 0, 0), new THREE.Vector3(X(LOG_MAX), 0, 0)], 0xc4d0e0, 0.6));
+  const tics = [];
+  for (let k = LOG_MIN; k <= 10; k++) tics.push(new THREE.Vector3(X(k), -0.12, 0), new THREE.Vector3(X(k), 0.12, 0));
+  G4.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(tics), new THREE.LineBasicMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.5 })));
+}
+for (const [lg, txt] of [[0, "1 al"], [3, "1 000 al"], [6, "1 million d'al"], [9, "1 milliard d'al"], [-7.5, "1 seconde-lumière"], [-4.72, "1 heure-lumière"]]) {
+  S.label(txt, () => new THREE.Vector3(X(lg), -0.25, 1.2), { visible: () => marche === "echelle" });
+}
+const OBJETS = [
+  [Math.log10(1.28 / 31557600), "Lune"], [Math.log10(1.58e-5), "Soleil"], [Math.log10(4.25), "Proxima"],
+  [Math.log10(890), "δ Céphée"], [Math.log10(26000), "Centre galactique"], [Math.log10(1.6e5), "Grand Nuage de Magellan"],
+  [Math.log10(2.5e6), "Andromède"], [Math.log10(2.1e7), "M101"], [Math.log10(3.2e8), "Amas de Coma"], [Math.log10(1.35e10), "Galaxies les plus lointaines"],
+];
+OBJETS.forEach(([lg, nom], i) => {
+  G4.add(mesh(new THREE.SphereGeometry(0.11, 16, 8), M.lumineux(0xdfe8ff), X(lg), 0, 0));
+  S.label(nom, () => new THREE.Vector3(X(lg), 0.05, -0.2 - (i % 2) * 1.3), { lumiere: true, visible: () => marche === "echelle" });
+});
+const MARCHES4 = [
+  { id: "radar", nom: "Radar et laser", de: -7.5, a: -3.8,
+    texte: "On envoie une onde radio ou un laser vers la Lune, Vénus ou un astéroïde et on chronomètre l'écho : avec la vitesse de la lumière, on obtient la distance. C'est ainsi que l'unité astronomique est connue au mètre près, base de toutes les marches suivantes.",
+    chiffres: "Lune : écho laser en 2,6 s, distance connue au centimètre · 1 UA = 149 597 870,7 km (valeur fixée en 2012)" },
+  { id: "parallaxe", nom: "Parallaxe", de: Math.log10(4.2), a: 4.3,
+    texte: "De la géométrie pure, sans aucune hypothèse sur les étoiles : c'est la marche la plus sûre. Gaia l'étend à des milliers d'années-lumière, dans une bonne partie de notre Galaxie.",
+    chiffres: "Bessel, 1838 : 61 du Cygne, 11,4 al · Hipparcos (1989-1993) : 118 000 étoiles · Gaia : 1,5 milliard d'étoiles (DR3)" },
+  { id: "cepheides", nom: "Céphéides", de: Math.log10(430), a: 8.0,
+    texte: "Étalonnées par la parallaxe des céphéides de notre Galaxie (la Polaire, δ Céphée…), elles portent jusqu'aux galaxies proches. Hubble et James Webb en distinguent jusqu'à environ 100 millions d'années-lumière.",
+    chiffres: "Leavitt, 1912 · Hubble, 1923 : Andromède est une galaxie · des milliers de céphéides connues dans les Nuages de Magellan" },
+  { id: "supernovae", nom: "Supernovae Ia", de: 7.0, a: 10.0,
+    texte: "On les étalonne dans une quarantaine de galaxies proches où l'on mesure aussi des céphéides. Visibles jusqu'à des milliards d'années-lumière, elles ont montré en 1998 que l'expansion de l'Univers accélère.",
+    chiffres: "Prix Nobel 2011 : Perlmutter, Schmidt et Riess · SN 2011fe dans M101 : 21 millions d'al" },
+  { id: "hubble", nom: "Décalage vers le rouge", de: 7.7, a: LOG_MAX,
+    texte: "Au-delà, on mesure le décalage vers le rouge du spectre de la galaxie. La loi de Hubble-Lemaître, étalonnée par les supernovae, le convertit en distance. Selon la méthode, on trouve H₀ ≈ 67 ou 73 km/s par mégaparsec : cet écart encore inexpliqué s'appelle la « tension de Hubble ».",
+    chiffres: "Galaxies les plus lointaines (James Webb) : lumière partie il y a ≈ 13,5 milliards d'années" },
+];
+const H_MARCHE = 1.3, EP = 0.5, PROF = 1.8;
+MARCHES4.forEach((m, k) => {
+  const x0 = X(m.de), x1 = X(m.a), y = (k + 1) * H_MARCHE;
+  const g = pivot(G4, (x0 + x1) / 2, y - EP / 2, 0);
+  const p = S.part("m4-" + m.id, m.nom, { parent: g, ancre: [0, EP / 2 + 0.25, 0], texte: m.texte, chiffres: m.chiffres });
+  const geo = new THREE.BoxGeometry(x1 - x0, EP, PROF);
+  S.add(p, new THREE.Mesh(geo, M.lumineux(COUL_MARCHE[m.id], 0.3)));
+  g.add(new THREE.LineSegments(new THREE.EdgesGeometry(geo), new THREE.LineBasicMaterial({ color: COUL_MARCHE[m.id], transparent: true, opacity: 0.85 })));
+  // pointillés vers l'axe, aux deux bouts
+  for (const x of [x0, x1]) {
+    const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(x, 0, 0), new THREE.Vector3(x, y - EP, 0)]),
+      new THREE.LineDashedMaterial({ color: COUL_MARCHE[m.id], dashSize: 0.12, gapSize: 0.1, transparent: true, opacity: 0.45 }));
+    l.computeLineDistances(); G4.add(l);
+  }
+});
+// étalonnage : la lumière monte d'une marche à la suivante, dans la zone où elles se recouvrent
+const etalon = faisceau(0.6, 0.3, 40);
+G4.add(etalon.group);
+etalon.poser(MARCHES4.slice(0, -1).map((m, k) => {
+  const n = MARCHES4[k + 1], xa = k === 0 ? X(m.a) : (X(n.de) + X(m.a)) / 2, xb = k === 0 ? X(n.de) : xa;
+  const ya = (k + 1) * H_MARCHE, yb = (k + 2) * H_MARCHE - EP;
+  return { pts: [[xa, ya, 0], [(xa + xb) / 2, ya + 0.15, 0], [xb, yb, 0]], cols: [COUL_MARCHE[m.id], COUL_MARCHE[n.id]] };
+}));
+S.label("Étalonnage", () => new THREE.Vector3(X(Math.log10(430)) + 1.5, 3.4, 0), { visible: () => marche === "echelle" });
+
+// =====================================================================
+// Vues, selon la marche
+// =====================================================================
+function cadres() {
+  if (marche === "parallaxe") {
+    const D = etat1.D, c = new THREE.Vector3(D * 0.5 + 5, D * 0.15 + 1.5, 0), k = 1.25;
+    const oeil = posTerre(etat1.th).addScaledVector(U, 0.4);
+    return {
+      iso: [new THREE.Vector3(18, 42, 54), new THREE.Vector3(27, 4, 0)],
+      terre: [oeil, oeil.clone().addScaledVector(U, 10).add(new THREE.Vector3(0, 0, 3 * R_ORB / D)), borne(2 * Math.atan(R_ORB * 1.2 / D) / DEG + 4, 8, 70)],
+      dessus: [new THREE.Vector3(24, 66, 0.01), new THREE.Vector3(24, 0, 0)],
+    };
+  }
+  if (marche === "echelle") return {
+    iso: [new THREE.Vector3(-5, 15, 35), new THREE.Vector3(-1, 3, 0)],
+    terre: [new THREE.Vector3(-17.5, 1.3, 3), new THREE.Vector3(0, 2.6, -1), 55],
+    dessus: [new THREE.Vector3(0.5, 34, 4), new THREE.Vector3(0.5, 2, 0)],
+  };
+  // céphéides et supernovae : galaxie au centre, gros plan à gauche ; vue depuis la Terre : plus loin = plus petite
+  const ref = marche === "cepheides" ? 2.5 : 21, d = malDe(S.state.dGal);
+  const recul = borne(42 * Math.pow(d / ref, 0.35), 14, 185);
+  return {
+    iso: [new THREE.Vector3(10, 20, 38), new THREE.Vector3(4, 0, 0)],
+    terre: [new THREE.Vector3(0, 0.45, 1).normalize().multiplyScalar(recul), new THREE.Vector3(0, 0, 0), 30],
+    dessus: [new THREE.Vector3(-1, 42, 0.01), new THREE.Vector3(-1, 0, 0)],
+  };
+}
+document.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => { vueCourante = b.dataset.view; }));
+
+function choisirMarche(id, init = false) {
+  marche = id;
+  for (const m of MARCHES) {
+    GRP[m.id].visible = m.id === id;
+    document.getElementById("r-m-" + m.id).setAttribute("aria-pressed", String(m.id === id));
+  }
+  S.afficherCommande("dEtoile", id === "parallaxe");
+  S.afficherCommande("visees", id === "parallaxe");
+  S.afficherCommande("periode", id === "cepheides");
+  S.afficherCommande("dGal", id === "cepheides" || id === "supernovae");
+  S.afficherCommande("grosPlan", id === "cepheides" || id === "supernovae");
+  if (id === "cepheides") S.regler("dGal", vDeMal(2.5));
+  if (id === "supernovae") S.regler("dGal", vDeMal(21));
+  ap.el.style.display = id === "echelle" ? "none" : "";
+  ap.el.querySelector(".eyebrow").textContent = { parallaxe: "Au télescope, sur un an", cepheides: "Courbe de lumière et loi de Leavitt", supernovae: "Courbe de lumière" }[id] || "";
+  legendePrec = "";
+  S.select(null);
+  S.refreshInfo();
+  if (!init) S.vue(vueCourante);
+}
+
+// =====================================================================
+// Encart : dessins 2D
+// =====================================================================
+let legendePrec = "";
+function legendeAp(html) { if (html !== legendePrec) { ap.legende.innerHTML = html; legendePrec = html; } }
+function toile(rapport) {
+  const c = ap.canvas, W = c.clientWidth;
+  if (!W) return null;
+  const H = Math.round(W * rapport), dpr = Math.min(devicePixelRatio, 2);
+  if (c.width !== Math.round(W * dpr) || c.height !== Math.round(H * dpr)) { c.width = Math.round(W * dpr); c.height = Math.round(H * dpr); c.style.height = H + "px"; }
+  const ctx = c.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  ctx.font = "11px Arial"; ctx.lineWidth = 1;
+  return { ctx, W, H };
+}
+const ENCRE = "#c4d0e0", PALE = "rgba(196,208,224,0.55)", FILET = "rgba(255,255,255,0.12)";
+function point(ctx, x, y, r, coul, lueur = 0) {
+  if (lueur) { const g = ctx.createRadialGradient(x, y, 0, x, y, lueur); g.addColorStop(0, coul); g.addColorStop(1, "rgba(0,0,0,0)"); ctx.globalAlpha = 0.5; ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, lueur, 0, 7); ctx.fill(); ctx.globalAlpha = 1; }
+  ctx.fillStyle = coul; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+}
+/** Cadre de graphique : renvoie les fonctions de conversion. */
+function graphe(ctx, x0, y0, w, h, ax, ay, titreX, titreY) {
+  ctx.strokeStyle = FILET; ctx.strokeRect(x0, y0, w, h);
+  ctx.fillStyle = PALE; ctx.textAlign = "center"; ctx.fillText(titreX, x0 + w / 2, y0 + h + 26);
+  ctx.save(); ctx.translate(x0 - 38, y0 + h / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(titreY, 0, 0); ctx.restore();
+  return { X: (v) => x0 + (v - ax[0]) / (ax[1] - ax[0]) * w, Y: (v) => y0 + (v - ay[0]) / (ay[1] - ay[0]) * h };
+}
+const BG = Array.from({ length: 70 }, (_, i, r = alea(1000 + i)) => [r() * 2 - 1, r() * 2 - 1, 0.5 + r() * 1.4]);
+
+function dessinParallaxe() {
+  const t = toile(0.82); if (!t) return;
+  const { ctx, W, H } = t, p = 1 / etat1.pc, cx = W / 2, cy = H / 2;
+  const demi = p * 1.6, k = (W / 2 - 10) / demi;                    // pixels par seconde d'arc
+  for (const [x, y, r] of BG) point(ctx, cx + x * W / 2, cy + y * H / 2, r * 0.8, "rgba(223,232,255,0.8)");
+  // ellipse annuelle : demi-grand axe p, demi-petit axe p·sin β
+  ctx.strokeStyle = css(COULEURS.corail); ctx.globalAlpha = 0.7; ctx.setLineDash([4, 3]);
+  ctx.beginPath(); ctx.ellipse(cx, cy, p * k, p * Math.sin(BETA) * k, 0, 0, 7); ctx.stroke(); ctx.setLineDash([]); ctx.globalAlpha = 1;
+  point(ctx, cx - p * k, cy, 3, css(COULEURS.etoile)); point(ctx, cx + p * k, cy, 3, css(COULEURS.ambre));
+  ctx.fillStyle = ENCRE; ctx.textAlign = "center";
+  ctx.fillText("janvier", cx - p * k, cy + 18); ctx.fillText("juillet", cx + p * k, cy + 18);
+  // turbulence au sol : une étoile est étalée sur environ 2″
+  const rs = 1 * k;
+  if (rs < W) { ctx.strokeStyle = "rgba(143,211,207,0.5)"; ctx.setLineDash([2, 3]); ctx.beginPath(); ctx.arc(cx, cy, rs, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(143,211,207,0.85)"; ctx.fillText("pointillés bleus : flou de la turbulence au sol (2″)", cx, H - 30); }
+  else { ctx.fillStyle = "rgba(143,211,207,0.85)"; ctx.textAlign = "center"; ctx.fillText(`la turbulence au sol étale l'étoile sur ${fmt(2 / (2 * p))} fois ce champ`, cx, H - 30); }
+  // étoile à la date courante
+  const th = etat1.th;
+  point(ctx, cx - p * Math.cos(th) * k, cy - p * Math.sin(BETA) * Math.sin(th) * k, 4, "#ffd1b0", 12);
+  // barre d'échelle
+  const brut = demi / 2, pas = Math.pow(10, Math.floor(Math.log10(brut))), unite = [1, 2, 5].map((m) => m * pas).filter((v) => v <= brut).pop();
+  ctx.strokeStyle = ENCRE; ctx.beginPath(); ctx.moveTo(12, H - 12); ctx.lineTo(12 + unite * k, H - 12); ctx.stroke();
+  ctx.textAlign = "left"; ctx.fillStyle = ENCRE; ctx.fillText(sig(unite) + "″", 12, H - 17);
+  ctx.textAlign = "right"; ctx.fillText(MOIS[Math.floor(((th / (2 * Math.PI)) % 1 + 1) % 1 * 12)], W - 10, 16);
+
+  const pc = etat1.pc, n = nomEtoile(pc), pmas = p * 1000;
+  let quoi;
+  if (p > 0.25) quoi = `Le déplacement total, ${sig(2 * p, 2)}″ en six mois, est à peine plus grand que le flou de la turbulence : il a fallu des mesures très soignées pour le voir depuis le sol.`;
+  else if (pmas > 5) quoi = `Le déplacement est bien plus petit que le flou de la turbulence. Le satellite Hipparcos (1989-1993) le mesurait déjà, à environ ${fmt(100 / pmas, 0)} % près.`;
+  else quoi = `Trop petit pour Hipparcos (incertitude d'environ 1 milliseconde d'arc). Gaia le mesure encore, à environ ${sig(2.5 / pmas, 1)} % près pour une étoile brillante.`;
+  legendeAp(`<h2>${n ? n.charAt(0).toUpperCase() + n.slice(1) : "Étoile à " + fmtAl(pc * AL_PC)}</h2>
+    <p class="spec">p = ${sig(p)}″ · d = 1 / p = ${sig(pc)} pc = ${fmtAl(pc * AL_PC)}</p><p>${quoi} Champ grossi : l'ellipse fait ${sig(2 * p, 2)}″ de large.</p>`);
+}
+
+function dessinCepheide(time) {
+  const t = toile(1.05); if (!t) return;
+  const { ctx, W, H } = t, P = S.state.periode, Mv = leavitt(P), mal = malDe(S.state.dGal), mu = module(pcDeMal(mal)), m = Mv + mu;
+  // courbe de lumière apparente sur 3 périodes
+  const g1 = graphe(ctx, 50, 8, W - 62, H * 0.3, [0, 3 * P], [m - AMPL / 2 - 0.25, m + AMPL / 2 + 0.25], "temps (jours)", "éclat");
+  ctx.strokeStyle = css(COULEURS.ambre); ctx.beginPath();
+  for (let i = 0; i <= 240; i++) { const j = i / 240 * 3 * P, y = m - AMPL / 2 + AMPL * (1 - eclatCeph(j / P % 1)); i ? ctx.lineTo(g1.X(j), g1.Y(y)) : ctx.moveTo(g1.X(j), g1.Y(y)); }
+  ctx.stroke();
+  const jNow = (time / JOUR_S) % (3 * P);
+  ctx.strokeStyle = PALE; ctx.beginPath(); ctx.moveTo(g1.X(jNow), 8); ctx.lineTo(g1.X(jNow), 8 + H * 0.3); ctx.stroke();
+  ctx.fillStyle = PALE; ctx.textAlign = "right"; ctx.fillText(`m ≈ ${fmt(m, 1)}`, W - 16, 22);
+  // loi de Leavitt
+  const y0 = H * 0.3 + 52, h2 = H - y0 - 34;
+  const g2 = graphe(ctx, 50, y0, W - 62, h2, [0, 2], [-7.5, -1], "période (jours, échelle log)", "magnitude absolue");
+  ctx.fillStyle = PALE; ctx.textAlign = "center";
+  for (const [lp, txt] of [[0, "1"], [1, "10"], [2, "100"]]) ctx.fillText(txt, g2.X(lp), y0 + h2 + 12);
+  ctx.textAlign = "right";
+  for (const v of [-2, -4, -6]) ctx.fillText("−" + -v, 46, g2.Y(v) + 4);
+  ctx.strokeStyle = css(COULEURS.orange); ctx.globalAlpha = 0.8; ctx.beginPath(); ctx.moveTo(g2.X(0), g2.Y(leavitt(1))); ctx.lineTo(g2.X(2), g2.Y(leavitt(100))); ctx.stroke(); ctx.globalAlpha = 1;
+  for (const c of CEPH) point(ctx, g2.X(Math.log10(c.P)), g2.Y(leavitt(c.P) + 0.25 * Math.sin(c.P * 7)), 2.5, css(COULEURS.ambre));
+  const xp = g2.X(Math.log10(P)), yp = g2.Y(Mv);
+  ctx.strokeStyle = PALE; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(xp, y0 + h2); ctx.lineTo(xp, yp); ctx.lineTo(50, yp); ctx.stroke(); ctx.setLineDash([]);
+  point(ctx, xp, yp, 4, "#fff0c8", 10);
+
+  const nG = nomGalaxie(mal);
+  legendeAp(`<h2>Céphéide de ${fmt(P, 1)} jours</h2>
+    <p class="spec">M = ${fmtMag(Mv)} (loi de Leavitt), ≈ ${sig(lumSoleils(Mv), 2)} Soleils · m = ${fmt(m, 1)} (moyenne) · m − M = ${fmt(mu, 1)}</p>
+    <p>Distance : 10<sup>(m − M + 5) / 5</sup> = ${sig(distanceDe(mu), 3)} pc, soit ${fmtAl(mal * 1e6)}${nG ? " (" + nG + ")" : ""}. À cette distance, elle est ${visibilite(m)}.${m > 28 ? " On ne peut plus distinguer ses céphéides : il faut une autre marche." : ""}</p>`);
+  return m;
+}
+
+function dessinSupernova(jours) {
+  const t = toile(0.62); if (!t) return;
+  const { ctx, W, H } = t, mal = malDe(S.state.dGal), mu = module(pcDeMal(mal)), mPic = M_SN + mu;
+  const g = graphe(ctx, 50, 8, W - 62, H - 44, [0, JOURS_SN], [mPic - 0.4, mPic + 3.6], "jours après l'explosion", "éclat");
+  ctx.fillStyle = PALE; ctx.textAlign = "right";
+  for (let v = Math.ceil(mPic - 0.4); v <= mPic + 3.6; v++) ctx.fillText(fmt(v), 46, g.Y(v) + 4);
+  ctx.strokeStyle = css(COULEURS.orange); ctx.beginPath();
+  let debut = true;
+  for (let i = 0; i <= 200; i++) {
+    const j = i / 200 * JOURS_SN, y = mPic + ecartSN(j);
+    if (y > mPic + 3.6) { debut = true; continue; }
+    debut ? ctx.moveTo(g.X(j), g.Y(y)) : ctx.lineTo(g.X(j), g.Y(y)); debut = false;
+  }
+  ctx.stroke();
+  // limite du Newton 200/1000 à l'oculaire
+  if (13.5 > mPic - 0.4 && 13.5 < mPic + 3.6) {
+    ctx.strokeStyle = "rgba(143,211,207,0.6)"; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(50, g.Y(13.5)); ctx.lineTo(W - 12, g.Y(13.5)); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = "rgba(143,211,207,0.9)"; ctx.textAlign = "right"; ctx.fillText("limite d'un Newton 200 à l'oculaire", W - 16, g.Y(13.5) - 4);
+  }
+  if (jours !== null) {
+    const y = mPic + ecartSN(jours);
+    ctx.strokeStyle = PALE; ctx.beginPath(); ctx.moveTo(g.X(jours), 8); ctx.lineTo(g.X(jours), H - 36); ctx.stroke();
+    if (y < mPic + 3.6) point(ctx, g.X(jours), g.Y(y), 4, "#fff3d6", 10);
+  }
+  const nG = nomGalaxie(mal);
+  legendeAp(`<h2>${Math.abs(Math.log10(mal / 21)) < 0.03 ? "SN 2011fe dans M101" : "Supernova Ia"}</h2>
+    <p class="spec">M = −19,3 au maximum · m = ${fmt(mPic, 1)} · m − M = ${fmt(mu, 1)}</p>
+    <p>Distance : ${fmtAl(mal * 1e6)}${nG ? " (" + nG + ")" : ""}. Au maximum, elle est ${visibilite(mPic)}.${mal > 1000 ? " À cette distance, l'expansion de l'Univers complique le calcul : on combine la distance avec le décalage vers le rouge." : ""}</p>`);
+}
+
+// =====================================================================
+// Animation
+// =====================================================================
+const _w = new THREE.Vector3();
+S.onFrame(({ dt, time }) => {
+  if (marche === "parallaxe") {
+    majParallaxe();
+    const th = etat1.th = 2 * Math.PI * time / AN_S;
+    posTerre(th, terreGrp.position);
+    globe.rotation.y += dt * 2;
+    gaiaGrp.position.copy(terreGrp.position).multiplyScalar(1 + 0.5 / R_ORB).add(new THREE.Vector3(0, 0.05, 0));
+    const et = etoileGrp.position;
+    surFond(terreGrp.position, et, apparente.position);
+    majLigne(viseeMob, [terreGrp.position, apparente.position]);
+    rayon1.poser([{ pts: [et.clone(), terreGrp.position.clone()], cols: [0xffb38a] }]);
+    rayon1.animer(time * 1.5, 3);
+    for (const o of [viseeJan, viseeJul, viseeMob, axeSE, rayon1.group]) o.visible = S.state.visees;
+    // depuis la Terre, la ligne de visée part de l'œil : on la masque
+    const depuisTerre = S.camera.position.distanceTo(terreGrp.position) < 1.2;
+    viseeMob.visible = rayon1.group.visible = S.state.visees && !depuisTerre;
+    etoileGrp.scale.setScalar(depuisTerre ? 0.45 : 1);
+    dessinParallaxe();
+  } else if (marche === "cepheides") {
+    const P = S.state.periode, mal = malDe(S.state.dGal), m = leavitt(10) + module(pcDeMal(mal));
+    const voile = borne((30 - m) / 7, 0.12, 1);
+    for (const c of CEPH) {
+      const b = eclatCeph((time / (c.P * JOUR_S) + c.dephasage) % 1), f = Math.pow(10, -0.4 * AMPL * (1 - b));
+      c.s.scale.setScalar(c.taille * (0.6 + 0.4 * f)); c.s.material.opacity = voile * (0.35 + 0.65 * f);
+    }
+    const ph = (time / (P * JOUR_S)) % 1, b = eclatCeph(ph), f = Math.pow(10, -0.4 * AMPL * (1 - b));
+    const t = 0.55 * Math.pow(lumSoleils(leavitt(P)) / lumSoleils(leavitt(10)), 0.35);
+    maCeph.scale.setScalar(t * (0.6 + 0.4 * f) * 1.2); maCeph.material.opacity = voile * (0.4 + 0.6 * f);
+    // gros plan : rayon moyen selon la période, ±8 % ; plus chaude (blanche) au maximum d'éclat
+    const r = 0.32 * Math.sqrt(rayonSoleils(P) / 10) * (1 - 0.08 * Math.cos(2 * Math.PI * (ph + 0.1)));
+    boule.scale.setScalar(r); haloCeph.scale.setScalar(r * (3 + 1.5 * f));
+    matCeph.color.copy(cFroid).lerp(cChaud, b);
+    gp2.visible = S.state.grosPlan && S.camera.position.length() < 60;
+    lienCeph.visible = gp2.visible;
+    majLigne(lienCeph, [gp2.position.clone().add(new THREE.Vector3(r * 1.2, -r * 0.4, 0)), maCeph.getWorldPosition(_w)]);
+    dessinCepheide(time);
+  } else if (marche === "supernovae") {
+    const s = time % CYCLE, jours = s < T_ACC ? null : (s - T_ACC) * JOURS_SN / (CYCLE - T_ACC);
+    const mal = malDe(S.state.dGal), mPic = M_SN + module(pcDeMal(mal)), voile = borne((31 - mPic) / 8, 0.15, 1);
+    orbite3.rotation.y = jours === null ? time * 0.35 : orbite3.rotation.y;
+    nb.visible = disque.visible = flux.group.visible = jours === null;
+    flux.animer(time * 1.2, 6);
+    coquille.visible = jours !== null;
+    if (jours === null) snHalo.visible = false;
+    else {
+      const f = Math.pow(10, -0.4 * ecartSN(jours));
+      coquille.scale.setScalar(0.15 + jours * 0.045);
+      coquille.material.opacity = 0.5 * Math.pow(f, 0.4);
+      snHalo.visible = f > 0.01;
+      snHalo.scale.setScalar(0.4 + 3.2 * Math.sqrt(f));
+      snHalo.material.opacity = voile * Math.pow(f, 0.3);
+    }
+    gp3.visible = S.state.grosPlan && S.camera.position.length() < 60;
+    lienSN.visible = gp3.visible;
+    majLigne(lienSN, [gp3.position.clone().add(new THREE.Vector3(2, -0.5, 0)), snGrp.getWorldPosition(_w)]);
+    dessinSupernova(jours);
+  } else {
+    etalon.animer(time, 3);
+  }
+});
+
+choisirMarche("parallaxe", true);
+S.start();
+</script>
+</body>
+</html>
