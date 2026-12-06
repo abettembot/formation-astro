@@ -1,0 +1,782 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Trouver le nord</title>
+<meta name="description" content="Schéma 3D interactif : trouver le nord géographique avec l'ombre d'un fil à plomb sur une planche graduée, avec une boussole, ou avec la Grande Ourse et la Polaire.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeZ, mesh, legende, halo } from "../commun/schema.js";
+import { ETOILES } from "../commun/ciel.js";
+
+// ---------- Échelle et repères ----------
+// 1 unité = 10 cm. Sol = plan XZ, zénith = +Y, nord = −Z, sud = +Z, est = +X, ouest = −X.
+// Le ciel (rayon 150 unités) suit la caméra : il est « à l'infini », sans parallaxe.
+// Sphère céleste : groupe « sphere » dont l'axe Y local vise le pôle nord céleste ;
+// le groupe « voute » tourne autour de cet axe et porte les étoiles (ascension droite α, déclinaison δ).
+const DEG = Math.PI / 180;
+const LAT = 49 + 38 / 60 + 55 / 3600;   // Rouvroy-les-Merles (Oise), commune du club : 49° 38′ 55″ N
+const LON = 2 + 21 / 60 + 31 / 3600;    // 2° 21′ 31″ E
+const ANNEE = 2026, J2000 = Date.UTC(2000, 0, 1, 12);
+const R_CIEL = 150;
+const DECL_MAG = 2;        // déclinaison magnétique estimée en 2026 dans l'Oise (degrés vers l'est)
+const DEVIATION = -12;     // exemple : déviation de l'aiguille posée à 15 cm d'un pied en acier
+const VITESSE = 0.25;      // heures simulées par seconde d'animation
+const Y_TETE = 9.5;        // plateau du trépied à 95 cm du sol
+const PIVOT = 1.4;         // charnière de latitude au-dessus du plateau
+const YD = 1.85;           // centre du corps de déclinaison, sur l'axe polaire
+const RT = 0.9;            // rayon du tube (Newton 150/750)
+const R_PLANCHE = 3;       // planche de 60 cm de diamètre
+const H_PLANCHE = 0.2;     // épaisseur 2 cm
+const Y_PLOMB = 0.45;      // le plomb pend à 2,5 cm au-dessus de la planche
+const BOUSSOLE_LOIN = new THREE.Vector3(12, 0, 18), BOUSSOLE_PRES = new THREE.Vector3(1.3, 0, 6.3);
+
+// ---------- Calculs astronomiques ----------
+const mod = (v, m) => ((v % m) + m) % m;
+const decalage = (j) => (j >= 87 && j < 297 ? 2 : 1);  // heure d'été du 29 mars au 25 octobre 2026
+/** Jours depuis J2000 (temps universel), pour le jour j de l'année (0 = 1er janvier) à l'heure légale h. */
+const jours = (j, h) => (Date.UTC(ANNEE, 0, 1 + j) - J2000) / 864e5 + (h - decalage(j)) / 24;
+/** Position du Soleil (formules de l'Almanach astronomique, précision ≈ 0,01°). */
+function soleilEq(d) {
+  const g = (357.529 + 0.98560028 * d) * DEG;
+  const lam = (280.459 + 0.98564736 * d + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g)) * DEG;
+  const eps = (23.439 - 0.00000036 * d) * DEG;
+  return { dec: Math.asin(Math.sin(eps) * Math.sin(lam)) / DEG, ad: mod(Math.atan2(Math.cos(eps) * Math.sin(lam), Math.cos(lam)) / DEG, 360) };
+}
+/** Heure sidérale locale (degrés). */
+const tsl = (d) => mod(280.46061837 + 360.98564736629 * d + LON, 360);
+function hauteur(dec, H) {
+  const p = LAT * DEG, dd = dec * DEG;
+  return Math.asin(Math.sin(p) * Math.sin(dd) + Math.cos(p) * Math.cos(dd) * Math.cos(H * DEG)) / DEG;
+}
+/** Azimut compté depuis le nord, vers l'est (degrés). */
+function azimut(dec, H) {
+  const p = LAT * DEG, dd = dec * DEG, h = H * DEG;
+  return mod(Math.atan2(-Math.cos(dd) * Math.sin(h), Math.cos(p) * Math.sin(dd) - Math.sin(p) * Math.cos(dd) * Math.cos(h)) / DEG, 360);
+}
+/** Le Soleil vu de Rouvroy : azimut, hauteur, direction (vecteur unitaire du repère local). */
+function soleil(j, h) {
+  const d = jours(j, h), s = soleilEq(d), H = tsl(d) - s.ad;
+  const az = azimut(s.dec, H), alt = hauteur(s.dec, H);
+  return { az, alt, H: mod(H + 180, 360) - 180, dec: s.dec, dir: dirHoriz(az, alt) };
+}
+function dirHoriz(az, alt) {
+  const a = az * DEG, e = alt * DEG;
+  return new THREE.Vector3(Math.sin(a) * Math.cos(e), Math.sin(e), -Math.cos(a) * Math.cos(e));
+}
+/** Heure légale du midi solaire (passage du Soleil plein sud). */
+function midiSolaire(j) {
+  let h = 12 + decalage(j) - LON / 15;
+  for (let i = 0; i < 4; i++) h -= soleil(j, h).H / 15 / 1.0027;
+  return h;
+}
+/** Précession J2000 → 2026 (Meeus, chap. 21) : les étoiles du catalogue sont données pour l'an 2000. */
+function precession(ad, dec) {
+  const T = (ANNEE + 0.5 - 2000) / 100, s = 1 / 3600;
+  const zeta = 2306.2181 * T * s * DEG, z = 2306.2181 * T * s * DEG, th = 2004.3109 * T * s * DEG;
+  const a = ad * DEG + zeta, d = dec * DEG;
+  const A = Math.cos(d) * Math.sin(a), B = Math.cos(th) * Math.cos(d) * Math.cos(a) - Math.sin(th) * Math.sin(d);
+  const C = Math.sin(th) * Math.cos(d) * Math.cos(a) + Math.cos(th) * Math.sin(d);
+  return [mod((Math.atan2(A, B) + z) / DEG, 360), Math.asin(C) / DEG];
+}
+/** Écart angulaire entre deux astres (degrés). */
+function ecart(a1, d1, a2, d2) {
+  const c = Math.sin(d1 * DEG) * Math.sin(d2 * DEG) + Math.cos(d1 * DEG) * Math.cos(d2 * DEG) * Math.cos((a1 - a2) * DEG);
+  return Math.acos(Math.min(1, c)) / DEG;
+}
+
+// ---------- Mise en forme ----------
+const fmt = (v, n = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: n, maximumFractionDigits: n });
+const fmtHeure = (h) => { const m = Math.round(mod(h, 24) * 60) % 1440; return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`; };
+const dateDe = (j) => new Date(Date.UTC(ANNEE, 0, 1 + j));
+const fmtDate = (j) => dateDe(j).toLocaleDateString("fr-FR", { day: "numeric", month: "long", timeZone: "UTC" });
+const heureLegale = (j) => (decalage(j) === 2 ? "heure d'été" : "heure d'hiver");
+const POINTS = ["nord", "nord-est", "est", "sud-est", "sud", "sud-ouest", "ouest", "nord-ouest"];
+const direction = (az) => POINTS[Math.round(mod(az, 360) / 45) % 8];
+const fmtOrient = (v) => v === 0 ? "plein nord" : `${fmt(Math.abs(v))}° vers l'${v > 0 ? "est" : "ouest"}`;
+
+// ---------- Dates clés et méthodes ----------
+const SAISONS = [
+  { id: "mars", label: "Équinoxe de mars", j: 78 },     // 20 mars 2026
+  { id: "juin", label: "Solstice de juin", j: 171 },    // 21 juin 2026
+  { id: "sept", label: "Équinoxe de sept.", j: 265 },   // 23 septembre 2026
+  { id: "dec", label: "Solstice de déc.", j: 354 },     // 21 décembre 2026
+];
+const sim = { j: 171, h: 10, methode: "soleil" };
+/** Une heure de pleine nuit (Soleil à plus de 15° sous l'horizon), pour la méthode des étoiles. */
+function heureDeNuit(j) {
+  for (let h = 20; h < 26; h += 0.25) if (soleil(j, h).alt < -15) return mod(h + 0.25, 24);
+  return 0.5;
+}
+const METHODES = [
+  { id: "soleil", label: "Soleil", vue: "iso", heure: () => 10 },
+  { id: "boussole", label: "Boussole", vue: "boussole", heure: () => sim.h },
+  { id: "etoiles", label: "Étoiles", vue: "nord", heure: heureDeNuit },
+];
+
+// ---------- Réglages pilotés par le script ----------
+let pilote = false, affiche = null;
+function recaler(h) {
+  const r = Math.round(h * 600);
+  if (affiche === r) return;
+  affiche = r; pilote = true; S.regler("heure", h); pilote = false;
+}
+function choisirMethode(m) {
+  sim.methode = m.id;
+  sim.h = m.heure(sim.j); affiche = null;
+  S.vue(m.vue);
+  infoSale = true;
+}
+function choisirSaison(s) {
+  sim.j = s.j;
+  if (sim.methode === "etoiles") sim.h = heureDeNuit(sim.j);
+  affiche = null; dateSale = true;
+}
+let dateSale = true, infoSale = true;
+
+// ---------- Textes de la vue d'ensemble ----------
+function introMethode() {
+  if (sim.methode === "boussole") return `
+    <div class="eyebrow">Avec une boussole</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Tenir la boussole bien à plat, loin de la monture, de la voiture et de tout objet en fer : à 2 ou 3 mètres au moins." },
+      { couleur: COULEURS.ambre, texte: "Attendre que l'aiguille se stabilise : sa pointe rouge montre le nord magnétique." },
+      { couleur: COULEURS.orange, texte: "Tourner le trépied (curseur « Repère N ») pour amener le repère N de la monture, la ligne jaune, sur l'aiguille." },
+      { couleur: COULEURS.corail, texte: `Corriger de la déclinaison magnétique : ici, le nord géographique est environ ${DECL_MAG}° à gauche (à l'ouest) de l'aiguille. C'est peu : on peut la négliger pour un premier réglage.` },
+    ])}
+    <p>La boussole marche à toute heure, de jour comme de nuit : l'heure n'y change rien.</p>
+    <p class="spec">Déclinaison 2026 dans l'Oise ≈ +${DECL_MAG}° (vers l'est), en hausse d'environ 0,15° par an : vérifier sur le calculateur de la NOAA ou la légende d'une carte IGN récente.</p>`;
+  if (sim.methode === "etoiles") return `
+    <div class="eyebrow">La nuit, avec la Grande Ourse</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Repérer la Grande Ourse : sept étoiles brillantes en forme de casserole. Chez nous, elle ne se couche jamais." },
+      { couleur: COULEURS.ambre, texte: "Prendre les deux étoiles du bord de la casserole, à l'opposé du manche : Merak, puis Dubhe." },
+      { couleur: COULEURS.orange, texte: "Prolonger ce segment d'environ 5 fois sa longueur, du côté de Dubhe : on tombe sur la Polaire, seule étoile assez brillante dans ce coin du ciel." },
+      { couleur: COULEURS.corail, texte: `Sous la Polaire, sur l'horizon, c'est le nord. Sa hauteur est égale à la latitude : ${fmt(LAT, 1)}° ici.` },
+    ])}
+    <p class="spec">${positionGrandeOurse()}</p>`;
+  return `
+    <div class="eyebrow">De jour, avec l'ombre d'un fil à plomb</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Poser la planche graduée sous le trépied, repère 0° du côté du repère N de la monture, et accrocher un fil à plomb au bout de la barre de contrepoids." },
+      { couleur: COULEURS.ambre, texte: "Chercher l'azimut du Soleil à l'heure prévue (Stellarium, éphémérides). L'ombre du fil part à l'opposé : azimut + 180°. Marquer cet angle sur la planche." },
+      { couleur: COULEURS.orange, texte: "À l'heure dite, tourner tout le trépied (curseur « Repère N ») jusqu'à ce que l'ombre tombe sur la marque : le repère N vise alors le nord." },
+      { couleur: COULEURS.corail, texte: "Cas simple, sans calcul : au midi solaire, l'ombre est la plus courte et pointe droit vers le nord." },
+    ])}
+    <p class="spec">Le ${fmtDate(sim.j)} à Rouvroy : midi solaire à ${fmtHeure(midiSolaire(sim.j))} (${heureLegale(sim.j)}).</p>`;
+}
+
+const S = createSchema({
+  surtitre: "Support de formation · Ciel",
+  titre: "Trouver le nord",
+  sousTitre: "Exemple : EQ5 à Rouvroy · 49° 39′ N, 2° 22′ E",
+  distanceMin: 1.5,
+  distanceMax: 75,
+  commandes: [
+    { type: "raccourcis", id: "methodes", label: "Méthode", boutons: METHODES.map((m) => ({ id: m.id, label: m.label, onClick: () => choisirMethode(m) })) },
+    { type: "raccourcis", id: "saisons", label: "Date", boutons: SAISONS.map((s) => ({ id: s.id, label: s.label, onClick: () => choisirSaison(s) })) },
+    { type: "curseur", id: "heure", label: "Heure légale", min: 0, max: 24, pas: "any", valeur: sim.h,
+      format: (v) => `${fmtHeure(v)} (${heureLegale(sim.j).replace("heure d'", "")})`, onInput: (v) => { if (!pilote) sim.h = v; } },
+    { type: "raccourcis", id: "aller", label: "Aller au", boutons: [{ id: "midi", label: "Midi solaire", onClick: () => { sim.h = midiSolaire(sim.j); affiche = null; } }] },
+    { type: "curseur", id: "orient", label: "Repère N", min: -45, max: 45, pas: 1, valeur: 25, format: fmtOrient },
+    { type: "bascule", id: "reperes", label: "Repères", actif: true },
+    { type: "bascule", id: "trace", label: "Trace de l'ombre", actif: true },
+    { type: "bascule", id: "metal", label: "Boussole près du métal", actif: false, onChange: () => { if (sim.methode === "boussole") S.vue("boussole"); } },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => innerWidth < 760 ? [30, 30, 44] : [24, 21, 28], cible: [0, 4, -2] },
+    // vue plongeante depuis l'est, entre deux pieds, dans le repère du trépied (elle tourne avec lui)
+    { id: "planche", label: "Planche", pos: () => station.localToWorld(CENTRE.clone().add(new THREE.Vector3(4, 11, 0.6))), cible: () => centrePlanche() },
+    { id: "boussole", label: "Boussole", pos: () => posBoussole().add(new THREE.Vector3(1.2, 6.5, 4.5)), cible: () => posBoussole().add(new THREE.Vector3(0, 0, -2.6)) },
+    // par les yeux de l'observateur, debout derrière la monture, face au nord
+    { id: "nord", label: "Face au nord", fov: 90, fovMin: 25, fovMax: 110, immersif: true, pos: [0, 16.5, 17], cible: () => dirHoriz(0, 32).multiplyScalar(10).add(new THREE.Vector3(0, 16.5, 17)) },
+  ],
+  aide: "Glisser : tourner · Molette ou pincer : zoomer · Face au nord : vous êtes l'observateur, glisser pour regarder autour · Cliquer un élément : l'expliquer",
+  intro: () => `
+    <div class="eyebrow">Pourquoi chercher le nord</div>
+    <p>Avant toute mise en station, il faut tourner la monture vers le nord géographique : la direction du pôle Nord, sous l'étoile Polaire. Trois méthodes, de jour comme de nuit (boutons « Méthode ») :</p>
+    ${introMethode()}`,
+});
+
+// ---------- Fond, ombres et éclairage ----------
+S.ciel.visible = false;                     // le ciel aléatoire cède la place à la vraie carte du ciel
+S.scene.environmentIntensity = 0.35;
+S.lumieres.contre.intensity = 0.25;
+S.renderer.shadowMap.enabled = true;
+S.renderer.shadowMap.type = THREE.PCFShadowMap;
+const lumiere = S.lumieres.principale;
+lumiere.castShadow = true;
+lumiere.shadow.mapSize.set(2048, 2048);
+Object.assign(lumiere.shadow.camera, { left: -16, right: 16, top: 16, bottom: -16, near: 1, far: 120 });
+lumiere.shadow.bias = -0.0004;
+lumiere.shadow.normalBias = 0.03;
+lumiere.target.position.set(0, 3, -2);
+S.scene.add(lumiere.target);
+
+/** Cylindre tendu entre deux points. */
+function barre(a, b, r, mat, seg = 16) {
+  const A = new THREE.Vector3(...a), B = new THREE.Vector3(...b), d = B.clone().sub(A);
+  const m = mesh(new THREE.CylinderGeometry(r, r, d.length(), seg), mat);
+  m.position.copy(A).add(B).multiplyScalar(0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+  return m;
+}
+const ligne = (pts, couleur, opacite) => new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
+  new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: opacite, depthWrite: false }));
+
+// ---------- Sol et points cardinaux ----------
+const pCardinaux = S.part("cardinaux", "Points cardinaux", {
+  etiquette: false,
+  texte: "Le nord géographique est la direction du pôle Nord terrestre. C'est lui qui compte pour la mise en station : l'axe de la monture doit être parallèle à l'axe de rotation de la Terre, qui vise le pôle céleste. Face au nord, l'est est à droite, l'ouest à gauche et le sud dans le dos.",
+  chiffres: "Azimut : 0° au nord, 90° à l'est, 180° au sud, 270° à l'ouest",
+});
+const sol = mesh(new THREE.CircleGeometry(260, 96).rotateX(-Math.PI / 2), M.sol());   // pas cliquable : il se surlignerait au survol
+S.scene.add(sol);
+sol.receiveShadow = true;
+const reperes = new THREE.Group(); S.scene.add(reperes);
+{
+  const R = 14, pts = [];
+  for (let i = 0; i <= 128; i++) { const a = i / 128 * 2 * Math.PI; pts.push(new THREE.Vector3(Math.cos(a) * R, 0.03, Math.sin(a) * R)); }
+  reperes.add(ligne(pts, 0x8b9ab0, 0.35));
+  for (const [x, z] of [[1, 0], [0, 1], [-1, 0]]) reperes.add(ligne([new THREE.Vector3(x * 4, 0.03, z * 4), new THREE.Vector3(x * R, 0.03, z * R)], 0x8b9ab0, 0.35));
+  reperes.add(ligne([new THREE.Vector3(0, 0.04, -7.8), new THREE.Vector3(0, 0.04, -R - 2)], COULEURS.etoile, 0.9));
+}
+for (const [nom, x, z] of [["Nord", 0, -1], ["Est", 1, 0], ["Sud", 0, 1], ["Ouest", -1, 0]]) {
+  S.label(nom, () => new THREE.Vector3(x * 16.5, 0.1, z * 16.5), { partId: "cardinaux", visible: () => S.state.reperes });
+}
+
+// ---------- Trépied, tête et axe polaire ----------
+// Le groupe « station » tourne avec le curseur « Repère N » : trépied, monture et planche tournent ensemble.
+const station = new THREE.Group(); S.scene.add(station);
+const tete = new THREE.Group(); tete.position.y = Y_TETE; station.add(tete);
+const axePolaire = new THREE.Group(); axePolaire.position.y = PIVOT; axePolaire.rotation.x = -(90 - LAT) * DEG; tete.add(axePolaire);
+
+const trepied = S.part("trepied", "Trépied", {
+  parent: station, ancre: [-3.4, 4.6, 1.2],
+  texte: "Il porte toute la monture et doit être stable et de niveau. On l'oriente de jour, avec la planche ou la boussole, puis on n'y touche plus : le soir, la monture est déjà presque bien tournée et il ne reste qu'à affiner la mise en station.",
+  chiffres: "Plateau à ≈ 95 cm du sol · pieds en acier de 44 mm (EQ5)",
+});
+S.add(trepied, mesh(new THREE.CylinderGeometry(0.8, 0.85, 0.3, 48), M.alu(), 0, Y_TETE - 0.15, 0));
+for (const a of [60, 180, 300].map((x) => x * DEG)) {
+  // un pied au sud : le côté nord, sous la barre de contrepoids, reste libre pour le fil à plomb
+  const sx = Math.sin(a), sz = -Math.cos(a);
+  const top = [0.75 * sx, Y_TETE - 0.3, 0.75 * sz], foot = [5 * sx, 0, 5 * sz];
+  const at = (f) => top.map((v, i) => v + (foot[i] - v) * f);
+  S.add(trepied, mesh(new THREE.BoxGeometry(0.42, 0.4, 0.42), M.noir(), top[0], Y_TETE - 0.35, top[2]));
+  S.add(trepied, barre(top, at(0.55), 0.2, M.alu()));
+  S.add(trepied, barre(at(0.5), foot, 0.15, M.alu()));
+  S.add(trepied, barre(at(0.53), at(0.58), 0.25, M.noir()));
+  S.add(trepied, mesh(new THREE.CylinderGeometry(0.2, 0.24, 0.2, 20), M.caoutchouc(), foot[0], 0.1, foot[2]));
+  S.add(trepied, barre([0, Y_TETE - 4.5, 0], at(0.511), 0.05, M.alu(), 8));
+}
+{
+  const plateau = new THREE.CylinderGeometry(1.3, 1.3, 0.08, 3);
+  S.add(trepied, mesh(plateau, M.alu(), 0, Y_TETE - 4.5, 0));
+}
+
+const monture = S.part("monture", "Monture équatoriale", {
+  parent: axePolaire, ancre: [0.7, YD + 0.4, 0.6],
+  texte: "Ici une EQ5 en position de repos : contrepoids en bas, tube pointé vers le pôle. Son axe polaire est incliné de la latitude du lieu, et son repère N doit regarder le nord. Bien orientée de jour, elle vise déjà le pôle céleste, à côté de la Polaire : la nuit, la mise en station n'est plus qu'un réglage fin.",
+  chiffres: `Axe polaire incliné de ${fmt(LAT, 1)}° (latitude de Rouvroy) · Newton 150/750 · contrepoids de ≈ 5 kg`,
+  extra: () => `<p class="spec">Repère N tourné de ${fmtOrient(S.state.orient)}${S.state.orient ? " : l'axe polaire manque le pôle d'autant" : " : l'axe polaire vise le pôle"}. <a href="../mise-en-station/">Voir le support Mise en station →</a></p>`,
+});
+{
+  // embase et réglages, dans le repère de la tête (on annule l'inclinaison de l'axe)
+  const base = new THREE.Group(); base.rotation.x = (90 - LAT) * DEG; base.position.y = 0;
+  const b = new THREE.Group(); b.position.y = -PIVOT; base.add(b);
+  b.add(mesh(new THREE.CylinderGeometry(0.72, 0.72, 0.35, 48), M.peinture(), 0, 0.175, 0));
+  b.add(mesh(new THREE.BoxGeometry(0.18, 0.25, 0.2), M.noir(), 0, 0.12, -0.9));   // ergot d'azimut, côté nord
+  for (const s of [-1, 1]) {
+    b.add(mesh(new THREE.BoxGeometry(0.08, 1.4, 1.15), M.peinture(), s * 0.5, 1.05, 0.05));
+    b.add(mesh(axeZ(new THREE.CylinderGeometry(0.12, 0.12, 0.14, 20)), M.noir(), s * 0.35, 0.15, -0.95));
+  }
+  S.add(monture, base);
+  // axe d'ascension droite, moteur
+  S.add(monture, mesh(new THREE.CylinderGeometry(0.42, 0.42, 2.1, 48), M.peinture(), 0, 0.15, 0));
+  S.add(monture, mesh(new THREE.BoxGeometry(0.36, 0.5, 0.45), M.noir(), 0.62, 0.85, 0));
+  // corps de déclinaison : son axe est la ligne de la barre de contrepoids (repère local Z)
+  S.add(monture, mesh(new THREE.BoxGeometry(0.9, 0.85, 1.1), M.peinture(), 0, YD, 0));
+  S.add(monture, mesh(axeZ(new THREE.CylinderGeometry(0.4, 0.4, 1.5, 48)), M.peinture(), 0, YD, 0));
+  // barre et masse de contrepoids, vers le bas (et un peu vers le nord)
+  S.add(monture, mesh(axeZ(new THREE.CylinderGeometry(0.09, 0.09, 3.7, 16)), M.alu(), 0, YD, -2.6));
+  S.add(monture, mesh(axeZ(new THREE.CylinderGeometry(0.62, 0.62, 0.42, 40)), M.noir(), 0, YD, -2.4));
+  S.add(monture, mesh(axeZ(new THREE.CylinderGeometry(0.17, 0.17, 0.1, 20)), M.noir(), 0, YD, -4.45));
+  // selle, queue d'aronde et tube, parallèle à l'axe polaire
+  S.add(monture, mesh(new THREE.BoxGeometry(0.55, 1.3, 0.14), M.alu(), 0, YD, 0.95));
+  S.add(monture, mesh(new THREE.BoxGeometry(0.44, 4, 0.12), M.alu(), 0, YD, 1.08));
+  const TZ = 1.14 + RT + 0.08;
+  for (const y of [YD - 1.4, YD + 1.4]) {
+    const c = S.add(monture, mesh(new THREE.CylinderGeometry(RT + 0.07, RT + 0.07, 0.3, 64, 1, true), M.noir(), 0, y, TZ));
+    c.material.side = THREE.DoubleSide;
+  }
+  const tube = S.add(monture, mesh(new THREE.CylinderGeometry(RT, RT, 6.9, 72, 1, true), M.peinture(), 0, YD, TZ));
+  tube.material.side = THREE.DoubleSide;
+  S.add(monture, mesh(new THREE.CylinderGeometry(RT - 0.015, RT - 0.015, 6.9, 72, 1, true), M.flocage(), 0, YD, TZ));
+  S.add(monture, mesh(new THREE.TorusGeometry(RT, 0.035, 10, 72).rotateX(Math.PI / 2), M.noir(), 0, YD + 3.45, TZ));
+  S.add(monture, mesh(new THREE.CylinderGeometry(RT + 0.03, RT + 0.03, 0.16, 72), M.noir(), 0, YD - 3.5, TZ));
+  S.add(monture, mesh(axeZ(new THREE.CylinderGeometry(0.25, 0.25, 0.5, 32)), M.noir(), RT + 0.2, YD + 2.6, TZ).rotateZ(Math.PI / 2));
+}
+// prolongement de l'axe polaire (repère) : il passe près de la Polaire quand le repère N vise le nord
+const axeLigne = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, 30, 0)]),
+  new THREE.LineDashedMaterial({ color: COULEURS.etoile, dashSize: 0.5, gapSize: 0.35, transparent: true, opacity: 0.55, depthWrite: false }));
+axeLigne.computeLineDistances();
+axePolaire.add(axeLigne);
+S.label("Axe polaire", () => axePolaire.localToWorld(new THREE.Vector3(0, 24, 0)), { partId: "monture", visible: () => S.state.reperes && sim.methode === "etoiles" });
+
+// point d'attache du fil, au bout de la barre de contrepoids, exprimé dans le repère du trépied
+station.updateMatrixWorld(true);
+const ATTACHE = station.worldToLocal(axePolaire.localToWorld(new THREE.Vector3(0, YD, -4.5)));
+const CENTRE = new THREE.Vector3(ATTACHE.x, 0, ATTACHE.z);   // la planche est centrée sous le fil
+
+// ---------- Fil à plomb ----------
+const fil = S.part("fil", "Fil à plomb", {
+  parent: station, ancre: [ATTACHE.x + 0.4, 4.5, ATTACHE.z],
+  texte: "Un fil lesté d'un poids pend exactement à la verticale : c'est un gnomon, comme le style d'un cadran solaire ou un bâton planté droit. On l'accroche au bout de la barre de contrepoids, au-dessus de la planche. Son ombre part toujours dans la direction opposée au Soleil.",
+  chiffres: `Fil de ≈ ${fmt((ATTACHE.y - Y_PLOMB) / 10, 1)} m · plomb à 2,5 cm de la planche`,
+});
+S.add(fil, barre([ATTACHE.x, ATTACHE.y, ATTACHE.z], [ATTACHE.x, Y_PLOMB + 0.3, ATTACHE.z], 0.02, M.peinture(), 6));
+S.add(fil, mesh(new THREE.CylinderGeometry(0.12, 0.01, 0.3, 20), M.alu(), ATTACHE.x, Y_PLOMB + 0.15, ATTACHE.z));
+S.add(fil, mesh(new THREE.TorusGeometry(0.11, 0.03, 8, 20).rotateX(Math.PI / 2), M.noir(), ATTACHE.x, ATTACHE.y - 0.02, ATTACHE.z));
+
+// ---------- Planche graduée ----------
+function textePlanche() {
+  const N = 1024, cv = document.createElement("canvas"); cv.width = cv.height = N;
+  const c = cv.getContext("2d"), k = N / 2 / R_PLANCHE, o = N / 2;
+  c.fillStyle = "#ffffff"; c.fillRect(0, 0, N, N);
+  // veines du bois
+  c.strokeStyle = "rgba(90,55,25,0.12)"; c.lineWidth = 3;
+  for (let i = 0; i < 26; i++) { const y = 20 + i * 38 + Math.sin(i * 7.3) * 9; c.beginPath(); c.moveTo(0, y); c.bezierCurveTo(N * 0.3, y + 14, N * 0.6, y - 14, N, y + 6); c.stroke(); }
+  c.strokeStyle = c.fillStyle = "#2a1a0c";
+  const pt = (az, r) => [o + Math.sin(az * DEG) * r * k, o - Math.cos(az * DEG) * r * k];
+  c.lineWidth = 3; c.beginPath(); c.arc(o, o, 2.85 * k, 0, 2 * Math.PI); c.stroke();
+  for (let az = 0; az < 360; az += 5) {
+    const r0 = az % 30 === 0 ? 2.2 : az % 10 === 0 ? 2.5 : 2.65;
+    c.lineWidth = az % 30 === 0 ? 5 : 3;
+    c.beginPath(); c.moveTo(...pt(az, r0)); c.lineTo(...pt(az, 2.85)); c.stroke();
+  }
+  c.font = "bold 46px Arial"; c.textAlign = "center"; c.textBaseline = "middle";
+  for (let az = 30; az < 360; az += 30) {
+    c.save(); c.translate(...pt(az, 1.85)); c.rotate(az * DEG); c.fillText(String(az), 0, 0); c.restore();
+  }
+  // repère 0° : flèche « N » vers le repère N de la monture
+  c.font = "bold 70px Arial"; c.fillText("N", ...pt(0, 1.7));
+  c.lineWidth = 6; c.beginPath(); c.moveTo(o, o - 0.35 * k); c.lineTo(o, o - 1.35 * k); c.stroke();
+  c.beginPath(); c.moveTo(o - 22, o - 1.2 * k); c.lineTo(o, o - 1.4 * k); c.lineTo(o + 22, o - 1.2 * k); c.stroke();
+  c.beginPath(); c.arc(o, o, 0.12 * k, 0, 2 * Math.PI); c.stroke();
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8;
+  return t;
+}
+const planche = S.part("planche", "Planche graduée", {
+  parent: station, ancre: [CENTRE.x - 2.4, 0.4, CENTRE.z + 1.8],
+  texte: "Un disque de bois gradué en degrés, de 0° (repère N) à 360°, dans le sens des aiguilles d'une montre, comme les azimuts. Il est posé sous le trépied, centré sous le fil, et tourne avec lui. La petite flèche orange marque l'angle où l'ombre doit tomber à l'heure choisie : c'est l'azimut du Soleil plus 180°.",
+  chiffres: "Diamètre 60 cm · graduations tous les 5°",
+  extra: () => fichePlanche(),
+});
+const gPlanche = new THREE.Group(); gPlanche.position.copy(CENTRE); planche.group.add(gPlanche);
+{
+  const bord = S.add(planche, mesh(new THREE.CylinderGeometry(R_PLANCHE, R_PLANCHE, H_PLANCHE, 96), M.bois(), 0, H_PLANCHE / 2, 0));
+  gPlanche.add(bord);
+  const mat = M.bois(); mat.map = textePlanche(); mat.color.set(0xd9b48a);
+  const dessus = S.add(planche, mesh(new THREE.CircleGeometry(R_PLANCHE - 0.01, 96).rotateX(-Math.PI / 2), mat, 0, H_PLANCHE + 0.002, 0));
+  gPlanche.add(dessus);
+  bord.receiveShadow = dessus.receiveShadow = true;
+}
+// marque calculée : où l'ombre doit tomber à l'heure choisie
+const marque = new THREE.Group(); gPlanche.add(marque);
+{
+  const f = new THREE.Shape(); f.moveTo(0, -2.2); f.lineTo(-0.2, -3.05); f.lineTo(0.2, -3.05); f.closePath();
+  const m = mesh(new THREE.ShapeGeometry(f).rotateX(Math.PI / 2), M.lumineux(COULEURS.orange), 0, H_PLANCHE + 0.02, 0);
+  marque.add(m);
+}
+
+// ---------- Ombre du fil ----------
+const pOmbre = S.part("ombre", "Ombre du fil", {
+  etiquette: false,
+  texte: "Elle part à l'opposé du Soleil. Au fil de la journée, elle tourne comme les aiguilles d'une montre : vers l'ouest le matin, vers le nord à midi, vers l'est le soir. Elle tourne lentement le matin et le soir, et vite autour de midi, surtout en été quand le Soleil monte haut.",
+  extra: () => ficheOmbre(),
+});
+const ombre = S.add(pOmbre, mesh(new THREE.BoxGeometry(1, 0.004, 1), M.lumineux(0x05070c, 0.72)));
+const ombrePlomb = S.add(pOmbre, mesh(new THREE.CircleGeometry(0.13, 20).rotateX(-Math.PI / 2), M.lumineux(0x05070c, 0.72)));
+ombre.renderOrder = ombrePlomb.renderOrder = 2;
+const lblEcart = S.label("", () => centrePlanche().add(new THREE.Vector3(0, 0.4, R_PLANCHE + 0.6)), { lumiere: true, visible: () => sim.methode === "soleil" && soleilVisible() });
+
+// ---------- Trace du bout de l'ombre ----------
+const pTrace = S.part("trace", "Trace de l'ombre", {
+  etiquette: false,
+  texte: "Le bout de l'ombre (celle du haut du fil) dessine une courbe au sol au cours de la journée. Il passe au plus près du pied du fil au midi solaire, quand le Soleil est plein sud : l'ombre est alors la plus courte et pointe exactement vers le nord. Aux équinoxes, la courbe est une droite orientée est-ouest.",
+  extra: () => ficheTrace(),
+});
+const trace = new THREE.Group(); S.scene.add(trace);
+const pointMidi = halo(COULEURS.ambre, 0.7); S.scene.add(pointMidi);
+let posMidi = new THREE.Vector3(), cleTrace = "";
+S.label("Ombre la plus courte", () => posMidi.clone().add(new THREE.Vector3(0, 0.4, 0)), { partId: "trace", visible: () => S.state.trace && sim.methode === "soleil" });
+function majTrace() {
+  const cle = sim.j + "|" + S.state.orient;
+  if (cle === cleTrace) return;
+  cleTrace = cle;
+  for (const o of trace.children) { o.geometry.dispose(); o.material.dispose(); }
+  trace.clear();
+  const E = haut(), pts = [];
+  for (let h = 0; h <= 24; h += 1 / 30) {
+    const s = soleil(sim.j, h);
+    if (s.alt < 3) continue;
+    const p = E.clone().addScaledVector(s.dir, -E.y / s.dir.y);
+    if (p.distanceTo(E) < 60) pts.push(p.setY(0.05));
+  }
+  if (pts.length > 1) trace.add(ligne(pts, COULEURS.ambre, 0.85));
+  const s = soleil(sim.j, midiSolaire(sim.j));
+  posMidi = E.clone().addScaledVector(s.dir, -E.y / s.dir.y).setY(0.08);
+  pointMidi.position.copy(posMidi);
+}
+
+// ---------- Boussole ----------
+const boussole = S.part("boussole", "Boussole", {
+  ancre: [0, 0.8, 0], etiquette: false,
+  texte: `Son aiguille aimantée s'aligne sur le champ magnétique terrestre : elle montre le nord magnétique, pas le nord géographique. En France, l'écart (la déclinaison magnétique) est faible : environ ${DECL_MAG}° vers l'est en 2026 dans l'Oise, négligeable pour un premier réglage. Le fer la trompe : pied en acier, contrepoids en fonte, voiture. Essayez le bouton « Boussole près du métal ».`,
+  chiffres: `Déclinaison ≈ +${DECL_MAG}° (est) en 2026, + 0,15° par an · se tenir à 2 ou 3 m de la monture, plus loin d'une voiture`,
+  extra: () => S.state.metal
+    ? `<p class="spec">Dans cet exemple, à 15 cm d'un pied en acier, l'aiguille dévie de ${Math.abs(DEVIATION)}° : la monture serait tournée de ${Math.abs(DEVIATION) - DECL_MAG}° à côté du nord.</p>`
+    : `<p class="spec">Le smartphone aussi a une boussole, aussi sensible au métal. Certaines applis affichent directement le nord géographique (« nord vrai »).</p>`,
+});
+const gBoussole = new THREE.Group(); boussole.group.add(gBoussole);
+const aiguille = new THREE.Group();
+{
+  const plaque = S.add(boussole, mesh(new THREE.BoxGeometry(0.6, 0.03, 1.1), M.verre(), 0, 0.03, 0.15));
+  gBoussole.add(plaque);
+  const boitier = S.add(boussole, mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.1, 48, 1, true), M.noir(), 0, 0.1, 0));
+  boitier.material.side = THREE.DoubleSide;
+  gBoussole.add(boitier);
+  const fond = S.add(boussole, mesh(new THREE.CircleGeometry(0.29, 48).rotateX(-Math.PI / 2), M.peinture(), 0, 0.06, 0));
+  gBoussole.add(fond);
+  gBoussole.add(aiguille);
+  const nord = mesh(new THREE.ConeGeometry(0.05, 0.25, 4).rotateX(-Math.PI / 2), M.lumineux(COULEURS.corail), 0, 0.1, -0.125);
+  const sud = mesh(new THREE.ConeGeometry(0.05, 0.25, 4).rotateX(Math.PI / 2), M.alu(), 0, 0.1, 0.125);
+  nord.scale.y = sud.scale.y = 0.4;
+  S.add(boussole, nord); S.add(boussole, sud);
+  aiguille.add(nord, sud);
+  const pivot = S.add(boussole, mesh(new THREE.CylinderGeometry(0.025, 0.025, 0.05, 12), M.alu(), 0, 0.12, 0));
+  gBoussole.add(pivot);
+}
+const ligneMag = ligne([new THREE.Vector3(0, 0.08, 0), new THREE.Vector3(0, 0.08, -4.5)], COULEURS.corail, 0.9);
+const ligneVraie = ligne([new THREE.Vector3(0, 0.08, 0), new THREE.Vector3(0, 0.08, -4.5)], COULEURS.etoile, 0.9);
+gBoussole.add(ligneVraie, ligneMag);
+// direction du repère N de la monture, reportée sur la boussole : elle tourne avec le curseur « Repère N »
+const ligneMonture = ligne([new THREE.Vector3(0, 0.1, 0), new THREE.Vector3(0, 0.1, -6.5)], COULEURS.ambre, 0.95);
+gBoussole.add(ligneMonture);
+const surBoussole = () => sim.methode === "boussole";
+S.label("Repère N de la monture", () => gBoussole.localToWorld(new THREE.Vector3(0, 0.15, -6.9).applyAxisAngle(new THREE.Vector3(0, 1, 0), -S.state.orient * DEG)), { partId: "monture", visible: surBoussole });
+const lblEcartBoussole = S.label("", () => gBoussole.localToWorld(new THREE.Vector3(2.6, 0.1, -0.4)), { lumiere: true, visible: surBoussole });
+const posBoussole = () => (S.state?.metal ? BOUSSOLE_PRES : BOUSSOLE_LOIN).clone();
+S.label("Boussole", () => posBoussole().add(new THREE.Vector3(0, 0.5, 0)), { partId: "boussole" });
+S.label("Nord magnétique", () => gBoussole.localToWorld(new THREE.Vector3(Math.sign(angleAiguille()) * 0.9, 0.15, -4.8).applyAxisAngle(new THREE.Vector3(0, 1, 0), -angleAiguille() * DEG)), { lumiere: true, visible: () => S.state.reperes && sim.methode === "boussole" });
+S.label("Nord géographique", () => gBoussole.localToWorld(new THREE.Vector3(-Math.sign(angleAiguille()) * 1.1, 0.15, -4.8)), { lumiere: true, visible: () => S.state.reperes && sim.methode === "boussole" });
+const angleAiguille = () => DECL_MAG + (S.state.metal ? DEVIATION : 0);   // azimut où pointe l'aiguille
+
+// ---------- Ciel : sphère céleste, étoiles, Soleil ----------
+const cielRacine = new THREE.Group(); S.scene.add(cielRacine);   // suit la caméra
+const sphere = new THREE.Group(), voute = new THREE.Group();
+sphere.add(voute); cielRacine.add(sphere);
+{
+  const p = LAT * DEG;
+  sphere.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(
+    new THREE.Vector3(0, Math.cos(p), Math.sin(p)),     // équateur céleste au méridien sud
+    new THREE.Vector3(0, Math.sin(p), -Math.cos(p)),    // pôle nord céleste
+    new THREE.Vector3(-1, 0, 0)));                      // équateur céleste à l'ouest
+}
+const surVoute = (ad, dec, r = R_CIEL) => new THREE.Vector3(Math.cos(dec * DEG) * Math.cos(ad * DEG), Math.sin(dec * DEG), -Math.cos(dec * DEG) * Math.sin(ad * DEG)).multiplyScalar(r);
+const U = { nuit: { value: 1 }, echelle: { value: 1 } };
+function teinteBV(bv) {
+  const P = [[-0.3, 0.62, 0.72, 1], [0, 0.8, 0.86, 1], [0.6, 1, 0.96, 0.88], [1.0, 1, 0.85, 0.65], [1.6, 1, 0.7, 0.45]];
+  let k = 0; while (k < P.length - 2 && bv > P[k + 1][0]) k++;
+  const [a, b] = [P[k], P[k + 1]], t = Math.min(1, Math.max(0, (bv - a[0]) / (b[0] - a[0])));
+  return new THREE.Color().setRGB(a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t, THREE.SRGBColorSpace);
+}
+const ETOILES_2026 = ETOILES.map(([ad, dec, m, bv, hip]) => [...precession(ad, dec), m, bv, hip]);
+{
+  const n = ETOILES_2026.length, pos = new Float32Array(n * 3), col = new Float32Array(n * 3), mag = new Float32Array(n);
+  ETOILES_2026.forEach(([ad, dec, m, bv], i) => {
+    pos.set(surVoute(ad, dec, R_CIEL * 0.99).toArray(), i * 3);
+    const c = teinteBV(bv); col.set([c.r, c.g, c.b], i * 3);
+    mag[i] = m;
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("teinte", new THREE.BufferAttribute(col, 3));
+  g.setAttribute("mag", new THREE.BufferAttribute(mag, 1));
+  const etoiles = new THREE.Points(g, new THREE.ShaderMaterial({
+    uniforms: U,
+    vertexShader: `attribute float mag; attribute vec3 teinte; uniform float nuit, echelle; varying vec3 vC; varying float vA;
+      void main() {
+        vA = clamp(1.3 - 0.16 * mag, 0.4, 1.0) * clamp(nuit * 7.0 - (mag + 1.5), 0.0, 1.0);
+        vC = teinte;
+        gl_PointSize = max(2.4, 10.0 - 1.6 * mag) * echelle;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `varying vec3 vC; varying float vA;
+      void main() {
+        float d = length(gl_PointCoord - 0.5) * 2.0; if (d > 1.0 || vA < 0.003) discard;
+        float c = pow(1.0 - d, 1.6) + 0.6 * (1.0 - smoothstep(0.0, 0.35, d));
+        gl_FragColor = vec4(vC, min(1.0, c) * vA * 1.4);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  }));
+  etoiles.frustumCulled = false;
+  voute.add(etoiles);
+}
+const etoile = (hip) => { const e = ETOILES_2026.find((x) => x[4] === hip); return { ad: e[0], dec: e[1], pos: surVoute(e[0], e[1], R_CIEL * 0.985) }; };
+const MERAK = etoile(53910), DUBHE = etoile(54061), POLAIRE = etoile(11767);
+const MD = ecart(MERAK.ad, MERAK.dec, DUBHE.ad, DUBHE.dec), DP = ecart(DUBHE.ad, DUBHE.dec, POLAIRE.ad, POLAIRE.dec);
+const MP = ecart(MERAK.ad, MERAK.dec, POLAIRE.ad, POLAIRE.dec), POLE_ECART = 90 - POLAIRE.dec;
+
+// tracés de la Grande Ourse et de la Petite Ourse
+const matDessin = new THREE.LineBasicMaterial({ color: 0x8b9ab0, transparent: true, opacity: 0.6, depthWrite: false });
+{
+  const chemins = [[67301, 65378, 62956, 59774, 54061, 53910, 58001, 59774], [11767, 85822, 82080, 77055, 79822, 75097, 72607, 77055]];
+  for (const c of chemins) voute.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(c.map((h) => etoile(h).pos)), matDessin));
+}
+// alignement Merak → Dubhe prolongé jusqu'à la Polaire, gradué tous les « Merak-Dubhe »
+const matAlign = new THREE.LineDashedMaterial({ color: COULEURS.orange, dashSize: 1.2, gapSize: 0.8, transparent: true, opacity: 0.9, depthWrite: false });
+const crans = [];
+function surArc(t) {   // point du grand cercle Merak → Dubhe, à t fois l'écart Merak-Dubhe
+  const a = MERAK.pos.clone().normalize(), b = DUBHE.pos.clone().normalize();
+  const u = b.clone().addScaledVector(a, -a.dot(b)).normalize();
+  const ang = t * MD * DEG;
+  return a.multiplyScalar(Math.cos(ang)).addScaledVector(u, Math.sin(ang)).multiplyScalar(R_CIEL * 0.985);
+}
+{
+  const fin = MP / MD, pts = [];
+  for (let i = 0; i <= 120; i++) pts.push(surArc(i / 120 * fin));
+  const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), matAlign);
+  l.computeLineDistances();
+  voute.add(l);
+  for (let k = 1; k <= 5; k++) { const c = halo(COULEURS.orange, 1.6); c.position.copy(surArc(k)); voute.add(c); crans.push(c); }
+}
+const visibleLaNuit = () => U.nuit.value > 0.5;
+const lblCinq = S.label("× 5", () => voute.localToWorld(surArc(3.2)), { lumiere: true, visible: () => visibleLaNuit() && S.state.reperes });
+
+const pOurse = S.part("ourse", "Grande Ourse", {
+  parent: voute, etiquette: false,
+  texte: "Sept étoiles brillantes dessinent une casserole. Chez nous, elle ne se couche jamais : haute au-dessus de la tête les soirs de printemps, basse sur l'horizon nord les soirs d'automne. Les deux étoiles du bord de la casserole, Merak et Dubhe, pointent vers la Polaire.",
+  chiffres: `Merak → Dubhe : ${fmt(MD, 1)}° · Dubhe → Polaire : ${fmt(DP, 1)}°, soit ${fmt(DP / MD, 1)} fois plus`,
+  extra: () => `<p class="spec">${positionGrandeOurse()}</p>`,
+});
+const pPolaire = S.part("polaire", "Polaire", {
+  parent: voute, etiquette: false,
+  texte: "Une étoile moyennement brillante, seule dans son coin de ciel, au bout du manche de la Petite Ourse. Elle est tout près du pôle nord céleste : elle semble immobile pendant que tout le ciel tourne autour. Le point de l'horizon juste en dessous d'elle est le nord, à moins de 1° près.",
+  chiffres: `Magnitude 2,0 · à ${fmt(POLE_ECART, 2)}° du pôle en ${ANNEE} · hauteur ≈ latitude du lieu · à ≈ 430 années-lumière`,
+});
+for (const [p, e] of [[pOurse, MERAK], [pOurse, DUBHE], [pPolaire, POLAIRE]]) {
+  const c = S.add(p, mesh(new THREE.SphereGeometry(2.2, 12, 8), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })));
+  c.position.copy(e.pos);
+}
+for (const [nom, e, id] of [["Merak", MERAK, "ourse"], ["Dubhe", DUBHE, "ourse"], ["Polaire", POLAIRE, "polaire"]]) {
+  S.label(nom, () => voute.localToWorld(e.pos.clone()), { partId: id, visible: visibleLaNuit });
+}
+const MILIEU_OURSE = etoile(59774).pos.clone().lerp(etoile(62956).pos, 0.5).multiplyScalar(1.06);
+S.label("Grande Ourse", () => voute.localToWorld(MILIEU_OURSE.clone()), { partId: "ourse", visible: visibleLaNuit });
+
+// pôle nord céleste, et sa hauteur au-dessus de l'horizon nord
+const pPole = S.part("pole", "Pôle nord céleste", {
+  parent: sphere, etiquette: false,
+  texte: "Le point du ciel visé par l'axe de rotation de la Terre. Tout le ciel tourne autour de lui en 23 h 56 min. Sa hauteur au-dessus de l'horizon est égale à la latitude du lieu. Juste en dessous, sur l'horizon, c'est le nord géographique.",
+  chiffres: `Hauteur ${fmt(LAT, 1)}° à Rouvroy · Polaire à ${fmt(POLE_ECART, 2)}° · un peu plus que le diamètre de la pleine Lune (0,52°)`,
+});
+{
+  const pts = [];
+  for (let i = 0; i <= 48; i++) { const a = i / 48 * 2 * Math.PI; pts.push(new THREE.Vector3(Math.cos(a) * 0.9, R_CIEL * 0.985, Math.sin(a) * 0.9)); }
+  pPole.group.add(ligne(pts, COULEURS.corail, 0.9));
+  const c = S.add(pPole, mesh(new THREE.SphereGeometry(1.2, 12, 8), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })));
+  c.position.set(0, R_CIEL * 0.985, 0);
+}
+const arcLatitude = new THREE.Group(); cielRacine.add(arcLatitude);
+{
+  const pts = [];
+  for (let i = 0; i <= 40; i++) pts.push(dirHoriz(0, i / 40 * LAT).multiplyScalar(R_CIEL * 0.97));
+  arcLatitude.add(ligne(pts, COULEURS.corail, 0.7));
+  arcLatitude.add(ligne([new THREE.Vector3(0, 0.3, -R_CIEL * 0.97), new THREE.Vector3(0, 0.3, -R_CIEL * 0.6)], COULEURS.corail, 0.7));
+}
+S.label(`${fmt(LAT, 1)}° = latitude`, () => cielRacine.localToWorld(dirHoriz(0, LAT * 0.5).multiplyScalar(R_CIEL * 0.97)), { lumiere: true, visible: () => visibleLaNuit() && S.state.reperes });
+S.label("Pôle nord céleste", () => sphere.localToWorld(new THREE.Vector3(0, R_CIEL * 0.985, 0)).add(new THREE.Vector3(0, -8, 0)), { partId: "pole", visible: () => visibleLaNuit() && S.state.reperes });
+
+// Soleil et ciel de jour
+const pSoleil = S.part("soleil", "Soleil", {
+  parent: cielRacine, etiquette: false,
+  texte: "Il passe plein sud au midi solaire, à mi-chemin entre son lever et son coucher. Ce n'est pas midi à la montre : il faut ajouter 1 h (hiver) ou 2 h (été), retirer 4 minutes par degré de longitude à l'est de Greenwich (9 min pour Rouvroy), et tenir compte de l'équation du temps, qui varie de −14 à +16 min dans l'année.",
+  extra: () => ficheSoleil(),
+});
+const gSoleil = new THREE.Group(); pSoleil.group.add(gSoleil);
+S.add(pSoleil, mesh(new THREE.SphereGeometry(2.4, 32, 16), M.lumineux(0xffd98a)));
+gSoleil.add(pSoleil.group.children.at(-1));
+gSoleil.add(halo(COULEURS.ambre, 16));
+S.label("Soleil", () => gSoleil.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 4, 0)), { partId: "soleil", visible: () => soleilVisible() });
+const cielJour = new THREE.Mesh(new THREE.SphereGeometry(R_CIEL + 4, 48, 24), M.lumineux(0x5d8fc4, 0.5));
+cielJour.material.side = THREE.BackSide; cielJour.renderOrder = -1;
+cielRacine.add(cielJour);
+
+// ---------- Outils de lecture ----------
+const centrePlanche = () => station.localToWorld(CENTRE.clone());
+const haut = () => station.localToWorld(ATTACHE.clone());
+const soleilVisible = () => soleil(sim.j, sim.h).alt > 1;
+/** Angle lu sur la planche, dans la direction d'azimut az (le repère 0° vise l'azimut « orient »). */
+const lecture = (az) => mod(az - S.state.orient, 360);
+
+function fichePlanche() {
+  const s = soleil(sim.j, sim.h);
+  if (s.alt <= 1) return `<p class="spec">Le Soleil est couché à ${fmtHeure(sim.h)} : pas d'ombre. Choisissez une heure de jour.</p>`;
+  const cible = mod(s.az + 180, 360), lu = lecture(cible), o = S.state.orient;
+  const reglage = o === 0 ? "elle tombe bien sur la marque, le repère N vise le nord." : `elle tombe sur ${fmt(lu)}°, tournez le trépied de ${fmt(Math.abs(o))}° vers l'${o > 0 ? "ouest" : "est"}.`;
+  return `<p class="spec">Le ${fmtDate(sim.j)} à ${fmtHeure(sim.h)} (${heureLegale(sim.j)}) : Soleil à l'azimut ${fmt(s.az)}°, ${fmt(s.alt)}° de haut. L'ombre doit tomber sur ${fmt(cible)}° : ${reglage}</p>`;
+}
+function vitesseOmbre() {   // degrés par minute
+  const a = soleil(sim.j, sim.h - 1 / 120).az, b = soleil(sim.j, sim.h + 1 / 120).az;
+  return Math.abs(mod(b - a + 180, 360) - 180);
+}
+function ficheOmbre() {
+  const s = soleil(sim.j, sim.h);
+  if (s.alt <= 1) return `<p class="spec">Le Soleil est couché : pas d'ombre.</p>`;
+  const v = vitesseOmbre(), L = 1 / Math.tan(s.alt * DEG);
+  return `<p class="spec">En ce moment, elle tourne de ${fmt(v, 2)}° par minute : 5 minutes d'erreur sur l'heure donnent ${fmt(5 * v, 1)}° d'erreur sur le nord. Longueur : ${fmt(L, 1)} fois la hauteur du fil.</p>`;
+}
+function ficheTrace() {
+  const hm = midiSolaire(sim.j), s0 = soleil(sim.j, hm), s1 = soleil(sim.j, hm + 1 / 3);
+  const L0 = 1 / Math.tan(s0.alt * DEG), L1 = 1 / Math.tan(s1.alt * DEG);
+  return `<p class="spec">Le ${fmtDate(sim.j)} : ombre la plus courte à ${fmtHeure(hm)} (${heureLegale(sim.j)}), ${fmt(L0, 2)} fois la hauteur du fil. 20 minutes plus tard, elle n'est que ${fmt(100 * (L1 / L0 - 1), 1)} % plus longue, mais a déjà tourné de ${fmt(s1.az - 180)}° : difficile de saisir le minimum à l'œil, d'où l'intérêt de connaître l'heure du midi solaire.</p>`;
+}
+function ficheSoleil() {
+  const s = soleil(sim.j, sim.h), hm = midiSolaire(sim.j);
+  const eqt = (12 + decalage(sim.j) - LON / 15 - hm) * 60;
+  return `<p class="spec">Le ${fmtDate(sim.j)} : midi solaire à ${fmtHeure(hm)} (${heureLegale(sim.j)}) · équation du temps ${eqt >= 0 ? "+" : "−"}${fmt(Math.abs(eqt))} min. À ${fmtHeure(sim.h)} : azimut ${fmt(s.az)}°, hauteur ${fmt(s.alt)}°${s.alt < 0 ? " (sous l'horizon)" : ""}.</p>`;
+}
+function positionGrandeOurse() {
+  const d = jours(sim.j, sim.h), T = tsl(d);
+  const a = etoile(59774), H = T - a.ad;  // Megrez, au centre de la constellation
+  const h = hauteur(a.dec, H), az = azimut(a.dec, H);
+  const nuit = soleil(sim.j, sim.h).alt < -12;
+  return `Le ${fmtDate(sim.j)} à ${fmtHeure(sim.h)} : Grande Ourse à ${fmt(h)}° de haut, vers le ${direction(az)}${nuit ? "" : " (encore cachée par le jour)"}.`;
+}
+
+// ---------- Ombres portées ----------
+station.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+gPlanche.traverse((o) => { if (o.isMesh) o.castShadow = false; });
+
+// ---------- Animation ----------
+const _v = new THREE.Vector3(), _w = new THREE.Vector3();
+let tPrec = 0, infoTemps = 0, cleInfo = "";
+S.onFrame(({ time, dt }) => {
+  const dtt = time - tPrec; tPrec = time;
+  if (dtt > 0) sim.h = mod(sim.h + dtt * VITESSE, 24);
+  recaler(sim.h);
+  station.rotation.y = -S.state.orient * DEG;
+  station.updateMatrixWorld(true);
+
+  // ciel : il suit la caméra (à l'infini) et tourne avec l'heure
+  cielRacine.position.copy(S.camera.position);
+  const d = jours(sim.j, sim.h);
+  voute.rotation.y = -tsl(d) * DEG;
+  const s = soleil(sim.j, sim.h);
+  gSoleil.position.copy(s.dir).multiplyScalar(R_CIEL * 0.95);
+  const jour = Math.min(1, Math.max(0, (s.alt + 6) / 12));
+  U.nuit.value = Math.min(1, Math.max(0, -s.alt / 14));
+  U.echelle.value = S.renderer.getPixelRatio() * (S.camera.position.distanceTo(new THREE.Vector3(0, 16.5, 17)) < 1 ? 1 : 0.85);
+  cielJour.visible = jour > 0;
+  cielJour.material.opacity = 0.5 * jour;
+  gSoleil.visible = s.alt > -2;
+  matDessin.opacity = 0.6 * U.nuit.value;
+  matAlign.opacity = 0.9 * U.nuit.value * (S.state.reperes ? 1 : 0);
+  for (const c of crans) c.visible = S.state.reperes && visibleLaNuit();
+  pPole.group.visible = S.state.reperes;
+  arcLatitude.visible = S.state.reperes && visibleLaNuit();
+  axeLigne.visible = S.state.reperes && sim.methode === "etoiles";
+
+  // éclairage : le Soleil, ou une faible lumière de nuit
+  if (s.alt > 0) {
+    lumiere.position.copy(lumiere.target.position).addScaledVector(s.dir, 60);
+    lumiere.intensity = 2.6 * Math.min(1, s.alt / 8);
+    lumiere.color.setHex(0xfff4e0);
+    lumiere.castShadow = true;
+  } else {
+    lumiere.position.set(-20, 40, 30);
+    lumiere.intensity = 0.35;
+    lumiere.color.setHex(0x9fb3d9);
+    lumiere.castShadow = false;
+  }
+  S.lumieres.ambiance.intensity = 0.3 + 0.5 * jour;
+
+  // ombre du fil, sur la planche
+  const E = haut(), B = centrePlanche();
+  const vis = s.alt > 1;
+  ombre.visible = ombrePlomb.visible = vis;
+  if (vis) {
+    const yP = H_PLANCHE + 0.01;
+    const p0 = _v.set(B.x, Y_PLOMB + 0.15, B.z).addScaledVector(s.dir, -(Y_PLOMB + 0.15 - yP) / s.dir.y);
+    const p1 = _w.copy(E).addScaledVector(s.dir, -(E.y - yP) / s.dir.y);
+    const L = Math.min(p0.distanceTo(p1), 60);
+    const u = p1.clone().sub(p0).setY(0).normalize();
+    ombre.scale.set(0.05, 1, L);
+    ombre.position.copy(p0).addScaledVector(u, L / 2).setY(yP);
+    ombre.rotation.y = Math.atan2(u.x, u.z);
+    ombrePlomb.position.copy(p0).setY(yP);
+  }
+  // marque calculée sur la planche
+  marque.visible = vis && S.state.reperes;
+  marque.rotation.y = -mod(s.az + 180, 360) * DEG;
+  const o = S.state.orient;
+  lblEcart.el.textContent = o === 0 ? "Repère N au nord" : `Écart : ${fmt(Math.abs(o))}° vers l'${o > 0 ? "est" : "ouest"}`;
+
+  // trace du bout de l'ombre
+  majTrace();
+  trace.visible = pointMidi.visible = S.state.trace && sim.methode === "soleil";
+
+  // boussole
+  gBoussole.position.copy(posBoussole());
+  aiguille.rotation.y = -angleAiguille() * DEG;
+  ligneMag.rotation.y = -angleAiguille() * DEG;
+  ligneMag.visible = ligneVraie.visible = S.state.reperes;
+  ligneMonture.visible = surBoussole();
+  ligneMonture.rotation.y = -o * DEG;
+  {
+    const a = angleAiguille();
+    lblEcartBoussole.el.textContent = o === 0 ? "Repère N sur le nord géographique"
+      : o === a ? `Repère N sur l'aiguille : ${fmtOrient(o)} du vrai nord`
+      : `Repère N : ${fmtOrient(o)} du nord géographique`;
+  }
+
+  // bandeau
+  let alerte = null;
+  if (sim.methode === "soleil" && !vis) alerte = "Le Soleil est couché : pas d'ombre. Choisissez une heure de jour, ou la méthode « Étoiles ».";
+  if (sim.methode === "etoiles" && s.alt > -8) alerte = "Il fait encore jour : la Grande Ourse et la Polaire sont là, mais le ciel est trop clair. Avancez l'heure.";
+  S.notice(alerte);
+
+  // raccourcis actifs
+  for (const m of METHODES) document.getElementById("r-" + m.id).setAttribute("aria-pressed", String(m.id === sim.methode));
+  for (const x of SAISONS) document.getElementById("r-" + x.id).setAttribute("aria-pressed", String(x.j === sim.j));
+  document.getElementById("r-midi").setAttribute("aria-pressed", String(Math.abs(sim.h - midiSolaire(sim.j)) < 1 / 60));
+
+  // fiches : mises à jour au plus 4 fois par seconde
+  infoTemps += dt;
+  const cle = [sim.methode, sim.j, Math.round(sim.h * 60), o, S.state.metal, S.state.selected].join("|");
+  if ((dateSale || infoSale || cle !== cleInfo) && (infoTemps > 0.25 || dateSale || infoSale)) {
+    cleInfo = cle; infoTemps = 0;
+    const sel = S.state.selected;
+    if (dateSale || infoSale || !sel || ["planche", "ombre", "trace", "soleil", "ourse", "monture", "boussole"].includes(sel)) S.refreshInfo();
+    if (dateSale) affiche = null;
+    dateSale = infoSale = false;
+  }
+});
+
+S.start();
+</script>
+</body>
+</html>
