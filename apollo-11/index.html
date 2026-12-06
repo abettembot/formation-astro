@@ -1,0 +1,1086 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>La mission Apollo 11</title>
+<meta name="description" content="Schéma 3D interactif de la mission Apollo 11 : orbite d'attente, injection vers la Lune, retournement et arrimage du LEM, trajectoire de retour libre, orbite lunaire, alunissage, décollage, rendez-vous et retour sur Terre.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, textures, mesh, halo, legende } from "../commun/schema.js";
+import { Line2 } from "three/addons/lines/Line2.js";
+import { LineGeometry } from "three/addons/lines/LineGeometry.js";
+import { LineMaterial } from "three/addons/lines/LineMaterial.js";
+
+// ---------- Échelles ----------
+// Vue d'ensemble : 1 unité = 8 000 km. Terre, Lune, distances et trajectoires à l'échelle ; les engins sont des points lumineux.
+// Vue « Vaisseau » : 1 unité = 1 m, centrée sur l'engin suivi, dans son repère local : X vers l'avant le long de l'orbite,
+// Y vers le haut (verticale du lieu). La Terre et la Lune y sont dessinées par materiaux.astreLointain, à leur vraie taille apparente.
+// Calcul : tout se passe dans le plan de l'orbite de la Lune, Terre fixe, Lune sur une orbite circulaire de 384 400 km.
+// Les trajets aller et retour sont intégrés pas à pas (gravité de la Terre et de la Lune), avec des départs réglés pour
+// retrouver la mission : injection à 10,84 km/s, retour libre passant à 111 km de la Lune, rentrée à 11 km/s sous 6,5°.
+// Dans ce plan, le retour libre arrive à la Lune en 68,6 h au lieu de 73 h : l'horloge de la mission est donc étirée
+// de 6,5 % pendant le trajet aller, pour garder les heures réelles de tous les événements.
+const DEG = Math.PI / 180;
+const MU_T = 398600.4418, MU_L = 4902.8, D_TL = 384400, R_T = 6371, R_L = 1737.4; // km, km³/s²
+const N_L = Math.sqrt((MU_T + MU_L) / D_TL ** 3);   // mouvement de la Lune (rad/s) : un tour en 27,3 jours
+const H = (h, m = 0, s = 0) => h * 3600 + m * 60 + s;
+
+// ---------- Chronologie réelle (temps écoulé depuis le décollage, 16 juillet 1969 à 13 h 32 min UTC) ----------
+const T = {
+  ins: H(0, 11, 49), ign: H(2, 44, 16), tli: H(2, 50, 3), sep: H(3, 17, 5), dock1: H(3, 24, 4), ext: H(4, 17, 3),
+  mcc2: H(26, 44, 58), loi: H(75, 49, 50), peri: H(75, 52, 49), loiFin: H(75, 55, 47), loi2: H(80, 11, 36), loi2Fin: H(80, 11, 53),
+  jambes: H(99, 30), undock: H(100, 12), sepCsm: H(100, 39, 52), doi: H(101, 36, 14), doiFin: H(101, 36, 44),
+  pdi: H(102, 33, 5), alu: H(102, 45, 40), ecoutille: H(109, 7, 33), pas1: H(109, 24, 15), pas2: H(109, 43, 16),
+  drapeau: H(110, 9), experiences: H(110, 50), evaFin: H(111, 39, 13),
+  lift: H(124, 22), ins2: H(124, 29, 15), dock2: H(128, 3), jet: H(130, 9, 31),
+  tei: H(135, 23, 42), teiMil: H(135, 24, 56), teiFin: H(135, 26, 10), mcc5: H(150, 29, 57),
+  cmsm: H(194, 49, 12), ei: H(195, 3, 6), dro: H(195, 12, 6), main: H(195, 12, 55), spl: H(195, 18, 35), fin: H(195, 21),
+};
+T.loi2m = (T.loi2 + T.loi2Fin) / 2;
+const LANCEMENT = Date.UTC(1969, 6, 16, 13, 32, 0);
+
+// ---------- Mécanique : Terre fixe, Lune sur une orbite circulaire ----------
+const V0 = 10.837006461226942, PSI = 2.0659972950113126;   // injection : vitesse (km/s), angle de la Lune à la fin (rad)
+const TAU_P = 257168.8781972769;                            // périlune de l'aller, en temps de calcul (s)
+const BD = 345.70370399712795, DV = 1.0174202812851845;     // départ vers la Terre : position sur l'orbite (°), impulsion (km/s)
+const R0 = R_T + 334, G0 = 7 * DEG;                         // fin de l'injection : 334 km d'altitude, montée de 7°
+const RP = R_L + 111;                                       // orbite lunaire, 111 km
+const TH0 = PSI - N_L * T.tli;
+const thL = (tau) => TH0 + N_L * tau;
+function lune(tau) { const a = thL(tau); return [D_TL * Math.cos(a), D_TL * Math.sin(a), -D_TL * N_L * Math.sin(a), D_TL * N_L * Math.cos(a)]; }
+function acc(tau, x, y) {
+  const [mx, my] = lune(tau);
+  const r3 = Math.pow(x * x + y * y, 1.5), dx = x - mx, dy = y - my, d3 = Math.pow(dx * dx + dy * dy, 1.5), D3 = D_TL ** 3;
+  return [-MU_T * x / r3 - MU_L * dx / d3 - MU_L * mx / D3, -MU_T * y / r3 - MU_L * dy / d3 - MU_L * my / D3];
+}
+/** Intégration (Runge-Kutta d'ordre 4, pas adapté à la distance aux astres). Renvoie [[τ, x, y, vx, vy], …]. */
+function integrer(t0, s0, tMax, arret) {
+  let t = t0, [x, y, vx, vy] = s0;
+  const out = [[t, x, y, vx, vy]];
+  const f = (tt, X, Y, VX, VY) => { const [ax, ay] = acc(tt, X, Y); return [VX, VY, ax, ay]; };
+  while (t < tMax) {
+    const [mx, my] = lune(t);
+    const h = Math.min(tMax - t, Math.min(300, Math.max(0.5, 0.01 * Math.min(Math.sqrt(Math.hypot(x, y) ** 3 / MU_T), Math.sqrt(Math.hypot(x - mx, y - my) ** 3 / MU_L)))));
+    const k1 = f(t, x, y, vx, vy);
+    const k2 = f(t + h / 2, x + h / 2 * k1[0], y + h / 2 * k1[1], vx + h / 2 * k1[2], vy + h / 2 * k1[3]);
+    const k3 = f(t + h / 2, x + h / 2 * k2[0], y + h / 2 * k2[1], vx + h / 2 * k2[2], vy + h / 2 * k2[3]);
+    const k4 = f(t + h, x + h * k3[0], y + h * k3[1], vx + h * k3[2], vy + h * k3[3]);
+    x += h / 6 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]); y += h / 6 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1]);
+    vx += h / 6 * (k1[2] + 2 * k2[2] + 2 * k3[2] + k4[2]); vy += h / 6 * (k1[3] + 2 * k2[3] + 2 * k3[3] + k4[3]);
+    t += h;
+    out.push([t, x, y, vx, vy]);
+    if (arret && arret(x, y)) break;
+  }
+  return out;
+}
+/** Position interpolée (Hermite) sur une trajectoire intégrée. */
+function surTrajet(tr, tau, out) {
+  let lo = 0, hi = tr.length - 1;
+  if (tau <= tr[0][0]) { out[0] = tr[0][1]; out[1] = tr[0][2]; return out; }
+  if (tau >= tr[hi][0]) { out[0] = tr[hi][1]; out[1] = tr[hi][2]; return out; }
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (tr[m][0] <= tau) lo = m; else hi = m; }
+  const a = tr[lo], b = tr[hi], h = b[0] - a[0], s = (tau - a[0]) / h;
+  const h00 = 2 * s ** 3 - 3 * s * s + 1, h10 = s ** 3 - 2 * s * s + s, h01 = -2 * s ** 3 + 3 * s * s, h11 = s ** 3 - s * s;
+  out[0] = h00 * a[1] + h10 * h * a[3] + h01 * b[1] + h11 * h * b[3];
+  out[1] = h00 * a[2] + h10 * h * a[4] + h01 * b[2] + h11 * h * b[4];
+  return out;
+}
+const gT = (x, y) => MU_T / (x * x + y * y);
+const gL = (x, y, tau) => { const [mx, my] = lune(tau); return MU_L / ((x - mx) ** 2 + (y - my) ** 2); };
+
+// trajet aller (de la fin de l'injection au périlune), puis retour libre (sans freinage)
+const ALLER = integrer(T.tli, [R0, 0, V0 * Math.sin(G0), V0 * Math.cos(G0)], TAU_P);
+const K = (T.peri - T.tli) / (TAU_P - T.tli), DECAL = T.peri - TAU_P;
+const tau = (t) => (t <= T.tli ? t : t < T.peri ? T.tli + (t - T.tli) / K : t - DECAL);
+const getAller = (tt) => T.tli + (tt - T.tli) * K;
+const PERI = ALLER[ALLER.length - 1];
+const LIBRE = integrer(TAU_P, PERI.slice(1), TAU_P + 100 * 3600, (x, y) => Math.hypot(x, y) < R_T + 45);
+// trajet retour (de l'injection vers la Terre à l'entrée dans l'atmosphère, 122 km)
+const TAU_TEI = tau(T.teiMil);
+const BETA = thL(TAU_TEI) + BD * DEG;
+const RETOUR = (() => {
+  const [mx, my, mvx, mvy] = lune(TAU_TEI), v = Math.sqrt(MU_L / RP) + DV;
+  return integrer(TAU_TEI, [mx + RP * Math.cos(BETA), my + RP * Math.sin(BETA), mvx + v * Math.sin(BETA), mvy - v * Math.cos(BETA)],
+    TAU_TEI + 80 * 3600, (x, y) => Math.hypot(x, y) < R_T + 122);
+})();
+const EI = RETOUR[RETOUR.length - 1];
+const SENS_EI = Math.sign(EI[1] * EI[4] - EI[2] * EI[3]);
+
+// ---------- Autour de la Lune (angles dans le repère de la Lune, sans rotation) ----------
+const kepler = (M, e) => { let E = M; for (let k = 0; k < 8; k++) E -= (E - e * Math.sin(E) - M) / (1 - e * Math.cos(E)); return E; };
+/** Orbite képlérienne rétrograde autour de la Lune : périlune à l'angle a0 à l'instant t0. Renvoie [r, angle]. */
+function orbite(o, t, M = o.n * (t - o.t0)) {
+  const E = kepler(M, o.e), nu = 2 * Math.atan2(Math.sqrt(1 + o.e) * Math.sin(E / 2), Math.sqrt(1 - o.e) * Math.cos(E / 2));
+  return [o.a * (1 - o.e * Math.cos(E)), o.a0 - nu];
+}
+const ellipse = (rp, ra, t0, a0) => { const a = (rp + ra) / 2; return { a, e: (ra - rp) / (ra + rp), n: Math.sqrt(MU_L / a ** 3), t0, a0 }; };
+const wrap = (a) => a - 2 * Math.PI * Math.round(a / (2 * Math.PI));
+const lambdaSite = 23.47 * DEG;                                           // mer de la Tranquillité : 0,67° N, 23,47° E
+const angleSite = (t) => thL(tau(t)) + Math.PI + lambdaSite;              // la face visible regarde la Terre
+const ALPHA_P = (() => { const [mx, my] = lune(TAU_P); return Math.atan2(PERI[2] - my, PERI[1] - mx); })();
+const LOI1 = ellipse(RP, R_L + 313, T.peri, ALPHA_P);                     // 111 × 313 km
+const RD = R_L + 15;                                                     // orbite de descente : 15 km au plus bas
+const D_PD = 1.695 * (T.alu - T.pdi) / 2 / RD;                           // arc parcouru pendant la descente propulsée (rad)
+const ALPHA_PDI = angleSite(T.alu) + D_PD;
+const DESC = ellipse(RD, RP, T.pdi, ALPHA_PDI);
+const ALPHA_DOI = ALPHA_PDI + Math.PI;
+// orbite circulaire de Columbia : des points de passage imposés, reliés à vitesse presque constante
+const W0 = -Math.sqrt(MU_L / RP ** 3);
+const ANCRES = [[T.loi2m, orbite(LOI1, T.loi2m)[1]], [T.doi, ALPHA_DOI], [T.lift, angleSite(T.lift) - 26 * DEG], [T.teiMil, BETA]];
+const SEGMENTS = ANCRES.slice(0, -1).map(([t0, a0], i) => {
+  const [t1, a1] = ANCRES[i + 1], dt = t1 - t0, d = a1 - a0;
+  const n = Math.round((d - W0 * dt) / (2 * Math.PI));
+  return { t0, a0, w: (d - 2 * Math.PI * n) / dt };
+});
+function angleCercle(t) { let s = SEGMENTS[0]; for (const x of SEGMENTS) if (t >= x.t0) s = x; return s.a0 + s.w * (t - s.t0); }
+// remontée d'Eagle : montée verticale 10 s, puis bascule ; orbite de 17 × 87 km à l'insertion
+const S_ASC = 1.687 * (T.ins2 - T.lift - 10) / 2;
+const ALPHA_INS = angleSite(T.lift) - S_ASC / R_L;
+const ASC = (() => { const r = R_L + 0.007 + 18, v = 1.687, a = 1 / (2 / r - v * v / MU_L); return { a, e: 1 - r / a, n: Math.sqrt(MU_L / a ** 3), t0: T.ins2, a0: ALPHA_INS }; })();
+const herm = (u, p0, m0, p1, m1) => (2 * u ** 3 - 3 * u * u + 1) * p0 + (u ** 3 - 2 * u * u + u) * m0 + (-2 * u ** 3 + 3 * u * u) * p1 + (u ** 3 - u * u) * m1;
+const lisse = (a, b, x) => { const u = Math.min(1, Math.max(0, (x - a) / (b - a))); return u * u * (3 - 2 * u); };
+
+/** Position de Columbia par rapport au centre de la Lune (km), entre le périlune de l'aller et le départ vers la Terre. */
+function relColumbia(t, out) {
+  const [r, a] = t < T.loi2m ? orbite(LOI1, t) : [RP, angleCercle(t)];
+  out[0] = r * Math.cos(a); out[1] = r * Math.sin(a); return out;
+}
+/** Position d'Eagle par rapport au centre de la Lune (km), de la séparation au largage. */
+function relEagle(t, out) {
+  let r, a;
+  if (t < T.doi || t >= T.dock2) return relColumbia(t, out);
+  if (t < T.pdi) [r, a] = orbite(DESC, t, Math.PI + Math.PI * (t - T.doi) / (T.pdi - T.doi));
+  else if (t < T.alu) { const u = (t - T.pdi) / (T.alu - T.pdi); a = ALPHA_PDI - D_PD * (2 * u - u * u); r = R_L + 0.007 + 15 * Math.pow(1 - u, 1.6); }
+  else if (t < T.lift) { a = angleSite(t); r = R_L + 0.007; }
+  else if (t < T.ins2) {
+    const ta = t - T.lift;
+    if (ta < 10) { r = R_L + 0.007 + 0.0008 * ta * ta; a = angleSite(T.lift); }
+    else { const u = (ta - 10) / (T.ins2 - T.lift - 10); r = R_L + 0.007 + herm(u, 0.08, 6.8, 18, 0); a = angleSite(T.lift) - S_ASC * u * u / R_L; }
+  } else {
+    const [rk, ak] = orbite(ASC, t), ac = angleCercle(t), w = lisse(T.ins2, T.dock2, t);
+    a = ac + (1 - w) * wrap(ak - ac); r = RP + (1 - w) * (rk - RP);
+  }
+  out[0] = r * Math.cos(a); out[1] = r * Math.sin(a); return out;
+}
+// orbite d'attente (185 km) et injection vers la Lune (5 min 47 s, de 7,79 à 10,84 km/s)
+const R_ATT = R_T + 185, N_ATT = Math.sqrt(MU_T / R_ATT ** 3);
+const TH_INJ = 9.315 * (T.tli - T.ign) / (R_ATT + 75);
+// rentrée : 2 000 km parcourus en freinant jusqu'aux parachutes, puis descente verticale
+const S_ENT = 11.05 * (T.dro - T.ei) / 3, PHI_EI = Math.atan2(EI[2], EI[1]);
+function rentree(t, out) {
+  let s = S_ENT, h;
+  if (t < T.dro) { const u = (t - T.ei) / (T.dro - T.ei); s = S_ENT * (1 - (1 - u) ** 3); h = 7.3 + 114.7 * (1 - u) ** 2; }
+  else if (t < T.main) h = 7.3 - 4.3 * (t - T.dro) / (T.main - T.dro);
+  else h = Math.max(0, 3 * (1 - (t - T.main) / (T.spl - T.main)));
+  const a = PHI_EI + SENS_EI * s / R_T, r = R_T + h + 0.003;
+  out[0] = r * Math.cos(a); out[1] = r * Math.sin(a); return out;
+}
+const _l = [0, 0], _r = [0, 0];
+/** Position de Columbia (ou de tout le vaisseau) par rapport au centre de la Terre (km). */
+function columbia(t, out = [0, 0]) {
+  if (t < T.ign) { const a = -TH_INJ + N_ATT * (t - T.ign); out[0] = R_ATT * Math.cos(a); out[1] = R_ATT * Math.sin(a); return out; }
+  if (t < T.tli) {
+    const u = (t - T.ign) / (T.tli - T.ign), a = -TH_INJ * (1 - (7.79 * u + 1.525 * u * u) / 9.315), r = R_ATT + 149 * u * u;
+    out[0] = r * Math.cos(a); out[1] = r * Math.sin(a); return out;
+  }
+  if (t < T.peri) return surTrajet(ALLER, tau(t), out);
+  if (t < T.teiMil) { const [mx, my] = lune(tau(t)); relColumbia(t, _r); out[0] = mx + _r[0]; out[1] = my + _r[1]; return out; }
+  if (t < T.ei) return surTrajet(RETOUR, tau(t), out);
+  return rentree(t, out);
+}
+function eagle(t, out = [0, 0]) {
+  if (t < T.undock || t >= T.dock2) return columbia(t, out);
+  const [mx, my] = lune(tau(t)); relEagle(t, _r); out[0] = mx + _r[0]; out[1] = my + _r[1]; return out;
+}
+const eagleSepare = (t) => t >= T.undock && t < T.jet;
+// rotation de la Terre : la capsule amerrit par 169,15° O ; Soleil : 10,8° au-dessus de l'horizon au site d'alunissage
+const TAU_SPL = tau(T.spl), TAU_ALU = tau(T.alu);
+const PHI_SPL = (() => { const p = rentree(T.spl, [0, 0]); return Math.atan2(p[1], p[0]); })();
+const rotTerre = (tt) => PHI_SPL + 169.15 * DEG + 2 * Math.PI / 86164.1 * (tt - TAU_SPL);
+const angleSoleil = (tt) => thL(TAU_ALU) + Math.PI + 102.7 * DEG + 2 * Math.PI / (365.256 * 86400) * (tt - TAU_ALU);
+// point où l'attraction de la Lune l'emporte, à l'aller et au retour ; vitesses extrêmes
+const EQ_ALLER = ALLER.find((s) => gL(s[1], s[2], s[0]) > gT(s[1], s[2]));
+const EQ_RETOUR = RETOUR.find((s) => gL(s[1], s[2], s[0]) < gT(s[1], s[2]));
+const VMIN_ALLER = Math.min(...ALLER.map((s) => Math.hypot(s[3], s[4])));
+const VMIN_RETOUR = Math.min(...RETOUR.map((s) => Math.hypot(s[3], s[4])));
+const PERIGEE_LIBRE = Math.min(...LIBRE.map((s) => Math.hypot(s[1], s[2]))) - R_T;
+const T_EQ_ALLER = getAller(EQ_ALLER[0]), T_EQ_RETOUR = EQ_RETOUR[0] + DECAL;
+
+// ---------- Mise en forme ----------
+const nb = (v, d = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: d, maximumFractionDigits: d });
+const km = (v) => nb(Math.round(v / (v > 20000 ? 1000 : v > 2000 ? 100 : 1)) * (v > 20000 ? 1000 : v > 2000 ? 100 : 1));
+function chrono(t) {
+  const s = Math.max(0, Math.round(t)), h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return `T+${h} h ${String(m).padStart(2, "0")} min`;
+}
+const JOURS = ["dimanche", "lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi"];
+function dateMission(t) {
+  const d = new Date(LANCEMENT + t * 1000), p = new Date(LANCEMENT + t * 1000 + 3600e3); // Paris : UTC + 1 h en 1969
+  const hm = (x) => `${x.getUTCHours()} h ${String(x.getUTCMinutes()).padStart(2, "0")}`;
+  return `${JOURS[d.getUTCDay()]} ${d.getUTCDate()} juillet 1969, ${hm(d)} UTC (${hm(p)} à Paris)`;
+}
+
+// ---------- Étapes de la mission ----------
+const FAM = [
+  { couleur: COULEURS.etoile, texte: "Autour de la Terre : orbite d'attente, puis injection vers la Lune." },
+  { couleur: COULEURS.ambre, texte: "Aller : trois jours en roue libre sur une trajectoire de « retour libre »." },
+  { couleur: COULEURS.orange, texte: "Autour de la Lune : mise en orbite, alunissage, sortie, décollage et rendez-vous." },
+  { couleur: COULEURS.corail, texte: "Retour : deux jours et demi de trajet, puis rentrée dans l'atmosphère à 11 km/s." },
+];
+const PHASES = [
+  { de: 0, fam: 0, nom: "Orbite d'attente", texte: "Lancée de Floride par une fusée Saturn V, la mission atteint l'orbite en 11 min 49 s. Le 3e étage et le vaisseau font près de deux tours de la Terre à 185 km d'altitude. L'équipage et le centre de contrôle de Houston vérifient tout avant de partir vers la Lune.", spec: "185 km d'altitude · 7,8 km/s · un tour en 88 min" },
+  { de: T.ign, fam: 0, nom: "Injection vers la Lune", texte: "Au-dessus du Pacifique, le 3e étage rallume son moteur pendant 5 min 47 s. La vitesse passe de 7,8 à 10,8 km/s : l'orbite devient une immense ellipse qui monte jusqu'à la distance de la Lune.", spec: "Allumage à T+2 h 44 · +3,1 km/s · 10,84 km/s à l'arrêt du moteur" },
+  { de: T.sep, fam: 1, nom: "Retournement et arrimage", texte: "Le vaisseau principal se détache du 3e étage, s'écarte d'une vingtaine de mètres et fait demi-tour. Les panneaux qui protégeaient le module lunaire s'ouvrent et s'envolent. Michael Collins revient s'arrimer, nez à nez, au sommet du module lunaire.", spec: "Séparation à T+3 h 17 · arrimage à T+3 h 24" },
+  { de: T.ext, fam: 1, nom: "Extraction du module lunaire", texte: "Le vaisseau tire le module lunaire hors de son logement. Le 3e étage, devenu inutile, est écarté, puis envoyé frôler la Lune vers une orbite autour du Soleil, où il tourne toujours. Il reste deux engins arrimés : Columbia et Eagle.", spec: "Extraction à T+4 h 17" },
+  { de: H(4, 40), fam: 1, nom: "Trajet vers la Lune", texte: `Moteurs éteints, le vaisseau monte en roue libre et la gravité de la Terre le freine : de 10,8 km/s, il tombe à ${nb(VMIN_ALLER, 1)} km/s. Vers ${km(Math.hypot(EQ_ALLER[1], EQ_ALLER[2]))} km de la Terre, l'attraction de la Lune l'emporte et il accélère de nouveau. Pour que le Soleil ne chauffe pas toujours la même face, il tourne lentement sur lui-même, « en barbecue ».`, spec: "3 jours de trajet · une seule correction de trajectoire, de 6,4 m/s · 3 tours sur lui-même par heure" },
+  { de: T.loi, fam: 2, nom: "Freinage derrière la Lune", texte: "Caché derrière la Lune, sans liaison radio avec la Terre, le vaisseau allume son moteur principal vers l'avant pendant 6 minutes. Il perd 889 m/s et se laisse capturer sur une orbite de 114 × 313 km. Si le moteur n'avait pas fonctionné, la trajectoire de retour libre l'aurait ramené vers la Terre.", spec: "T+75 h 50 · 5 min 57 s de poussée · −889 m/s" },
+  { de: T.loiFin, fam: 2, nom: "En orbite autour de la Lune", texte: "Un second freinage, à T+80 h 12, arrondit l'orbite vers 110 km d'altitude. Un tour prend 2 heures, dont 46 minutes caché derrière la Lune, sans contact avec la Terre. Armstrong et Aldrin passent dans le module lunaire, le mettent en marche et déplient ses pieds.", spec: "Orbite de 100 × 122 km · 1,6 km/s · un tour en 2 h · 30 tours en tout pour Columbia" },
+  { de: T.undock, fam: 2, nom: "Columbia et Eagle se séparent", texte: "Les deux engins se détachent. Eagle pivote sur lui-même pour que Collins inspecte ses pieds, puis Columbia s'éloigne. Michael Collins restera seul en orbite pendant plus d'une journée.", spec: "Séparation à T+100 h 12 · 20 juillet 1969" },
+  { de: T.doi, fam: 2, nom: "Orbite de descente", texte: "Derrière la Lune, Eagle freine pendant 30 secondes avec son moteur de descente. Il glisse sur une orbite plus basse qui l'amène, une demi-orbite plus loin, à 15 km seulement au-dessus du sol.", spec: "T+101 h 36 · −23 m/s · orbite de 16 × 106 km" },
+  { de: T.pdi, fam: 2, nom: "Descente propulsée et alunissage", texte: "À 15 km d'altitude, le moteur de descente se rallume pour annuler une vitesse de 1,7 km/s. L'ordinateur de bord, surchargé, affiche des alarmes, mais Houston confirme qu'on peut continuer. Le site visé est couvert de rochers : Armstrong reprend la main, le survole et se pose avec moins d'une minute de carburant de réserve.", spec: "12 min 35 s de descente · posé le 20 juillet 1969 à 20 h 17 UTC (21 h 17 à Paris)" },
+  { de: T.alu, fam: 2, nom: "Sur la mer de la Tranquillité", texte: "Eagle est posé sur une plaine de lave, au petit matin lunaire : le Soleil n'est qu'à 11° au-dessus de l'horizon et les ombres sont longues. Avant de sortir, les astronautes vérifient le module et enfilent leur équipement.", spec: "0,67° N · 23,47° E · un jour lunaire dure près de 15 jours terrestres" },
+  { de: T.ecoutille, fam: 2, nom: "Premiers pas sur la Lune", texte: "Neil Armstrong pose le pied sur la Lune le 21 juillet 1969 à 2 h 56 UTC (3 h 56 à Paris), suivi 19 minutes plus tard par Buzz Aldrin. Pendant 2 h 31 min, ils plantent le drapeau, ramassent des roches et installent des expériences, dont un réflecteur laser toujours utilisé.", spec: "21,5 kg d'échantillons · jusqu'à 60 m du module lunaire" },
+  { de: T.evaFin, fam: 2, nom: "Nuit dans le module lunaire", texte: "De retour dans Eagle, les astronautes jettent le matériel devenu inutile pour alléger le décollage, puis tentent de dormir quelques heures, à l'étroit et dans le froid.", spec: "21 h 36 min posés sur la Lune" },
+  { de: T.lift, fam: 2, nom: "Décollage de la Lune", texte: "L'étage de remontée s'allume en se servant de l'étage de descente comme rampe de lancement. Son unique moteur n'a aucun secours : il doit fonctionner du premier coup. En 7 min 15 s, il atteint l'orbite à 1,7 km/s ; son souffle renverse le drapeau.", spec: "T+124 h 22 · moteur de 15,6 kN · orbite de 17 × 87 km" },
+  { de: T.ins2, fam: 2, nom: "Rendez-vous en orbite", texte: "Sur une orbite plus basse, Eagle tourne plus vite que Columbia et la rattrape peu à peu. Quelques allumages ajustent sa trajectoire jusqu'à voler côte à côte. Collins arrime alors les deux engins, 3 h 41 min après le décollage.", spec: "Arrimage à T+128 h 03 · 21 juillet 1969 à 21 h 35 UTC" },
+  { de: T.dock2, fam: 2, nom: "Largage du module lunaire", texte: "Armstrong et Aldrin repassent dans Columbia avec leurs échantillons. L'étage de remontée d'Eagle est largué et laissé en orbite lunaire ; son sort exact reste inconnu.", spec: "Largage à T+130 h 10" },
+  { de: T.tei, fam: 3, nom: "Injection vers la Terre", texte: "Derrière la Lune, le moteur principal de Columbia s'allume 2 min 28 s et ajoute 1 km/s. Le vaisseau échappe à la Lune et prend le chemin du retour. Sans ce moteur, qui n'avait pas de secours, l'équipage serait resté en orbite lunaire.", spec: "T+135 h 24 · +1 000 m/s" },
+  { de: T.teiFin, fam: 3, nom: "Trajet de retour", texte: "En roue libre, Columbia s'éloigne de la Lune puis retombe vers la Terre en accélérant de plus en plus. Une seule petite correction, de 1,5 m/s, suffit à viser l'étroit couloir de rentrée dans l'atmosphère.", spec: `59 h 39 min de trajet · de ${nb(VMIN_RETOUR, 1)} à 11 km/s` },
+  { de: T.cmsm, fam: 3, nom: "Largage du module de service", texte: "Un quart d'heure avant la rentrée, le module de service est largué : il brûlera dans l'atmosphère. Seul le module de commande revient, son bouclier thermique tourné vers l'avant.", spec: "T+194 h 49" },
+  { de: T.ei, fam: 3, nom: "Rentrée dans l'atmosphère", texte: "La capsule entre dans l'atmosphère à 11 km/s, sous un angle de 6,5° seulement : plus raide, elle serait détruite, plus rasante, elle rebondirait vers l'espace. Le frottement de l'air la freine et chauffe le bouclier à environ 2 700 °C. Entourée de plasma, elle ne peut plus communiquer avec la Terre pendant plusieurs minutes.", spec: "122 km d'altitude · jusqu'à 6,5 g de décélération" },
+  { de: T.dro, fam: 3, nom: "Parachutes et amerrissage", texte: "Vers 7 km d'altitude, deux petits parachutes stabilisent la capsule, puis trois grands parachutes de 25 m s'ouvrent vers 3 km. Columbia touche l'océan Pacifique à environ 35 km/h, à 24 km du porte-avions USS Hornet.", spec: "Amerrissage le 24 juillet 1969 à 16 h 50 UTC · 13° 19′ N, 169° 09′ O" },
+  { de: T.spl, fam: 3, nom: "Retour sur Terre", texte: "Récupérés par hélicoptère, les trois astronautes passent 21 jours en quarantaine, par précaution contre d'éventuels microbes lunaires. Les roches rapportées aideront à comprendre l'origine de la Lune.", spec: "Mission de 8 jours 3 h 18 min" },
+];
+const phaseDe = (t) => { let k = 0; PHASES.forEach((p, i) => { if (t >= p.de) k = i; }); return k; };
+const ETAPES = [
+  { id: "e-orbite", label: "Orbite", t: H(0, 20), vue: "terre" },
+  { id: "e-injection", label: "Injection", t: H(2, 43, 40), vue: "vaisseau" },
+  { id: "e-retournement", label: "Retournement", t: H(3, 16, 45), vue: "vaisseau" },
+  { id: "e-aller", label: "Vers la Lune", t: H(4, 40), vue: "ensemble" },
+  { id: "e-lune", label: "Orbite lunaire", t: H(75, 25), vue: "lune" },
+  { id: "e-descente", label: "Descente", t: H(102, 32, 20), vue: "vaisseau" },
+  { id: "e-sortie", label: "Sur la Lune", t: H(109, 21), vue: "vaisseau" },
+  { id: "e-decollage", label: "Décollage", t: H(124, 21, 40), vue: "vaisseau" },
+  { id: "e-rendezvous", label: "Rendez-vous", t: H(127, 54), vue: "vaisseau" },
+  { id: "e-retour", label: "Retour", t: H(135, 10), vue: "lune" },
+  { id: "e-rentree", label: "Rentrée", t: H(194, 48, 30), vue: "vaisseau" },
+];
+// rythme de lecture : secondes de mission par seconde
+const RYTHME = [[0, 300], [T.ign - 90, 30], [T.tli + 60, 150], [T.sep - 40, 15], [T.dock1 + 30, 240], [T.ext - 40, 15], [T.ext + 300, 600],
+  [H(4, 40), 7200], [T.loi - 1500, 60], [T.loiFin + 600, 2400], [T.undock - 300, 60], [T.undock + 900, 240], [T.pdi - 60, 20], [T.alu + 90, 1200],
+  [T.ecoutille, 240], [T.pas1 - 60, 60], [T.pas1 + 120, 240], [T.evaFin + 60, 1200], [T.lift - 60, 5], [T.lift + 40, 15], [T.ins2 + 60, 600], [T.dock2 - 480, 20],
+  [T.dock2 + 120, 600], [T.jet - 60, 30], [T.jet + 240, 1200], [T.tei - 300, 30], [T.teiFin + 600, 7200], [T.cmsm - 900, 60], [T.ei - 60, 20], [T.spl + 20, 60]];
+const rythme = (t) => { let v = RYTHME[0][1]; for (const [d, r] of RYTHME) if (t >= d) v = r; return v; };
+
+// ---------- État ----------
+const sim = { t: H(0, 20), phase: -1, vue: "ensemble", mode: "monde", pilote: false };
+const telephone = () => innerWidth < 760; // seuil de la mise en page téléphone
+const cibleEnsemble = () => [telephone() ? 20 : vuEtoiles ? 23 : 24, 0, vuEtoiles ? -1.2 : -0.8];
+let vuEtoiles = false;
+
+const S = createSchema({
+  surtitre: "Support de formation · Exploration spatiale",
+  titre: "La mission Apollo 11",
+  sousTitre: "16 – 24 juillet 1969 · Armstrong, Aldrin, Collins",
+  distanceMin: 0.3,
+  distanceMax: 200,
+  commandes: [
+    { type: "curseur", id: "temps", label: "Temps de mission", min: 0.2, max: 195.35, pas: 0.01, valeur: sim.t / 3600,
+      format: (v) => chrono(v * 3600), onInput: (v) => { if (!sim.pilote) sim.t = v * 3600; } },
+    { type: "raccourcis", id: "etapes", label: "Étapes", boutons: ETAPES.map((e) => ({ id: e.id, label: e.label, onClick: () => { sim.t = e.t; allerVue(e.vue); } })) },
+    { type: "bascule", id: "complete", label: "Trajectoire complète", actif: true },
+    { type: "bascule", id: "libre", label: "Retour libre", actif: true },
+    { type: "bascule", id: "etoiles", label: "Vu des étoiles", actif: false, onChange: (v) => { if (v !== vuEtoiles) { vuEtoiles = v; poserLignes(); if (sim.vue === "ensemble") S.vue("ensemble"); } } },
+  ],
+  vues: [
+    // sur téléphone (écran en hauteur), la Terre est en bas et la Lune en haut
+    { id: "ensemble", label: "3/4", exacte: true, cible: () => cibleEnsemble(), haut: () => (telephone() ? [1, 0, 0] : [0, 1, 0]),
+      pos: () => { const c = cibleEnsemble(), d = telephone() ? [-10, vuEtoiles ? 215 : 185, 48] : vuEtoiles ? [9.4, 62, 48.2] : [8.4, 55, 43.4]; return c.map((v, i) => v + d[i]); } },
+    { id: "terre", label: "Terre", pos: [2.1, 1.7, 3.2], cible: [0, 0, 0] },
+    { id: "lune", label: "Lune", pos: () => luneAff().add(new THREE.Vector3(0.45, 0.42, 0.62)), cible: () => luneAff(), suivre: true },
+    { id: "vaisseau", label: "Vaisseau", pos: () => cadreVaisseau().pos, cible: () => cadreVaisseau().cible, haut: [0, 1, 0], exacte: true },
+  ],
+  apercu: { titre: "Journal de bord" },
+  intro: () => {
+    const p = PHASES[Math.max(0, sim.phase)];
+    return `
+    <div class="eyebrow">Le premier voyage vers la Lune</div>
+    <p>Huit jours de mission, étape par étape. Distances et trajectoires sont calculées à l'échelle ; le vaisseau, minuscule à cette échelle, est un point lumineux. La vue « Vaisseau » montre les manœuvres de près.</p>
+    ${legende(FAM)}
+    <p><strong>${p.nom}</strong> · ${chrono(sim.t)}<br>${p.texte}</p>
+    <p class="spec">${p.spec}</p>
+    <p>Les ellipses et la gravité : voir les supports <a class="voir" href="../canon-newton/">Le canon de Newton</a> et <a class="voir" href="../kepler/">Lois de Kepler</a>.</p>
+    <p class="spec">Pour aller sur la Lune, on ne vise pas la Lune : on vise l'endroit où elle sera trois jours plus tard.</p>`;
+  },
+  aide: "Glisser : tourner · Molette ou pincer : zoomer · Cliquer un élément : l'expliquer · Le curseur et les étapes parcourent la mission",
+});
+
+// ---------- Éclairage ----------
+const soleilScene = new THREE.Vector3();
+S.lumieres.principale.intensity = 2.6;
+S.lumieres.ambiance.intensity = 0.32;
+S.lumieres.contre.intensity = 0.25;
+S.ciel.renderOrder = -3;
+
+// =====================================================================
+// Vue d'ensemble : Terre, Lune, trajectoires (1 unité = 8 000 km)
+// =====================================================================
+const ECH = 8000;
+const monde = new THREE.Group(); S.scene.add(monde);
+const angleAff = (tt) => (vuEtoiles ? -thL(TAU_ALU) : -thL(tt));
+function aff(x, y, tt, out = new THREE.Vector3()) {
+  const a = angleAff(tt), c = Math.cos(a), s = Math.sin(a);
+  return out.set((c * x - s * y) / ECH, 0, -(s * x + c * y) / ECH);
+}
+const luneAff = (out = new THREE.Vector3()) => { const tt = tau(sim.t), [mx, my] = lune(tt); return aff(mx, my, tt, out); };
+
+const gTerre = new THREE.Group(); monde.add(gTerre);
+const pTerre = S.part("terre", "Terre", {
+  parent: gTerre, ancre: [0, R_T / ECH + 0.25, 0],
+  texte: "Point de départ et d'arrivée. Pour partir vers la Lune, il faut presque atteindre la vitesse de libération : 10,8 km/s au lieu de 11,2. Au retour, l'atmosphère sert de frein gratuit : la capsule y perd 11 km/s en un quart d'heure.",
+  chiffres: "Rayon 6 371 km · départ de Floride (28,5° N) · amerrissage dans le Pacifique (13° N)",
+});
+const globe = S.add(pTerre, mesh(new THREE.SphereGeometry(R_T / ECH, 96, 48), M.astre(textures.terre())));
+S.add(pTerre, mesh(new THREE.SphereGeometry(R_T / ECH * 1.016, 96, 48), M.air(0x9cc4ff, 0.16)));
+
+const gLune = new THREE.Group(); monde.add(gLune);
+const pLune = S.part("lune", "Lune", {
+  parent: gLune, ancre: [0, R_L / ECH + 0.12, 0],
+  texte: "Elle tourne autour de la Terre en 27,3 jours, à 1 km/s : le vaisseau vise l'endroit où elle sera trois jours plus tard. Sa pesanteur, six fois plus faible que celle de la Terre, permet d'en repartir avec un petit moteur. Le site d'alunissage est sur la face visible, près de l'équateur, dans la mer de la Tranquillité.",
+  chiffres: "Distance moyenne 384 400 km · rayon 1 737 km · pesanteur 1,62 m/s² · vitesse de libération 2,4 km/s",
+});
+const boule = S.add(pLune, mesh(new THREE.SphereGeometry(R_L / ECH, 64, 32), M.astre(textures.lune())));
+
+// ---------- Traits (épaisseur en pixels) ----------
+const RESOLUTION = new THREE.Vector2(innerWidth, innerHeight);
+function trait(couleur, op, largeur, pointille = false) {
+  const mat = new LineMaterial({ color: couleur, linewidth: largeur, transparent: true, opacity: op, depthWrite: false, dashed: pointille, dashSize: 0.5, gapSize: 0.35 });
+  mat.uniforms.resolution.value = RESOLUTION;
+  const l = new Line2(new LineGeometry(), mat);
+  l.frustumCulled = false;
+  return l;
+}
+/** Une trajectoire : un trait vif tracé au fil du temps et un trait pâle complet. pts(): [{t (temps de mission), x, y, tt (temps de calcul)}] */
+function trajet(parent, couleur, pts, relLune = false) {
+  const vif = trait(couleur, 0.95, 2.6), pale = trait(couleur, 0.28, 1.4);
+  parent.add(vif, pale);
+  const o = { vif, pale, pts, relLune, ts: [] };
+  lignes.push(o);
+  return o;
+}
+const lignes = [];
+const gLuneLignes = new THREE.Group(); monde.add(gLuneLignes);
+const echant = (t0, t1, pas, f) => { const r = []; for (let t = t0; t <= t1 + 1e-6; t += pas) r.push({ t: Math.min(t, t1), p: f(Math.min(t, t1), [0, 0]) }); return r; };
+const deTrajet = (tr, versGet) => tr.map((s) => ({ t: versGet(s[0]), p: [s[1], s[2]] }));
+
+const LIGNES = {
+  attente: trajet(monde, COULEURS.etoile, () => echant(T.ins, T.tli, 20, columbia)),
+  aller: trajet(monde, COULEURS.ambre, () => deTrajet(ALLER, getAller)),
+  retour: trajet(monde, COULEURS.corail, () => [...deTrajet(RETOUR, (x) => x + DECAL), ...echant(T.ei, T.spl, 10, columbia)]),
+  orbites: trajet(gLuneLignes, COULEURS.orange, () => echant(T.peri, T.teiMil, 60, relColumbia), true),
+  descente: trajet(gLuneLignes, COULEURS.etoile, () => echant(T.doi, T.alu, 5, relEagle), true),
+  remontee: trajet(gLuneLignes, COULEURS.etoile, () => echant(T.lift, T.dock2, 10, relEagle), true),
+};
+const libre = trait(COULEURS.ambre, 0.55, 1.6, true); monde.add(libre);
+const PTS_LIBRE = deTrajet(LIBRE, (x) => x + DECAL);
+function poserLignes() {
+  const v = new THREE.Vector3();
+  for (const o of lignes) {
+    const pts = o.pts(), pos = [];
+    o.ts = pts.map((q) => q.t);
+    for (const q of pts) { aff(q.p[0], q.p[1], tau(q.t), v); pos.push(v.x, v.y, v.z); }
+    for (const l of [o.vif, o.pale]) { l.geometry.dispose(); l.geometry = new LineGeometry(); l.geometry.setPositions(pos); }
+  }
+  const pos = [];
+  for (const q of PTS_LIBRE) { aff(q.p[0], q.p[1], q.t - DECAL, v); pos.push(v.x, v.y, v.z); }
+  libre.geometry.dispose(); libre.geometry = new LineGeometry(); libre.geometry.setPositions(pos); libre.computeLineDistances();
+}
+poserLignes();
+function avancerLignes(t) {
+  for (const o of lignes) {
+    let lo = 0, hi = o.ts.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (o.ts[m] <= t) lo = m + 1; else hi = m; }
+    o.vif.geometry.instanceCount = Math.max(0, lo - 1);
+    o.vif.visible = lo > 1;
+    o.pale.visible = S.state.complete;
+  }
+  libre.visible = S.state.libre && t >= T.tli;
+}
+
+// ---------- Fiches des trajectoires (étiquettes cliquables) ----------
+const pAttente = S.part("attente", "Orbite d'attente", { etiquette: false, texte: PHASES[0].texte, chiffres: PHASES[0].spec });
+const pAller = S.part("aller", "Trajectoire de retour libre", {
+  etiquette: false,
+  texte: "L'aller dessine la moitié d'un « 8 » : le vaisseau passe derrière la Lune, sur sa face cachée. Si le moteur n'avait pas pu freiner, la gravité de la Lune l'aurait fait contourner la Lune et renvoyé vers la Terre sans rien allumer (pointillés). Apollo 13 a dû y revenir en urgence en 1970 pour rentrer.",
+  chiffres: `Départ à 10,8 km/s · ${nb(VMIN_ALLER, 1)} km/s au plus lent · ${nb(Math.hypot(PERI[3] - lune(TAU_P)[2], PERI[4] - lune(TAU_P)[3]), 1)} km/s en arrivant à 111 km de la Lune · 73 h de trajet`,
+});
+const pLibre = S.part("libre", "Retour libre", {
+  etiquette: false,
+  texte: "Le chemin qu'aurait suivi le vaisseau sans freiner derrière la Lune : il la contourne et revient vers la Terre, prêt à rentrer dans l'atmosphère, sans aucun allumage. Une sécurité choisie dès le départ.",
+  chiffres: `Retour au plus près de la Terre à ${km(PERIGEE_LIBRE)} km d'altitude, vers T+${Math.round((LIBRE[LIBRE.length - 1][0] + DECAL) / 3600)} h`,
+});
+const pEquilibre = S.part("equilibre", "Là où la Lune l'emporte", {
+  parent: monde, etiquette: false,
+  texte: "Ici, l'attraction de la Lune devient plus forte que celle de la Terre, pourtant 81 fois plus massive, parce que le vaisseau est 9 fois plus près de la Lune. Il ralentissait depuis son départ ; il se met maintenant à accélérer en « tombant » vers la Lune. Au retour, il franchit cette limite dans l'autre sens.",
+  chiffres: `À ${km(Math.hypot(EQ_ALLER[1], EQ_ALLER[2]))} km de la Terre et ${km(Math.sqrt(MU_L / gL(EQ_ALLER[1], EQ_ALLER[2], EQ_ALLER[0])))} km de la Lune · aller vers T+${Math.round(T_EQ_ALLER / 3600)} h · retour vers T+${Math.round(T_EQ_RETOUR / 3600)} h`,
+});
+const pOrbites = S.part("orbites", "Orbites lunaires", { etiquette: false, texte: PHASES[6].texte, chiffres: PHASES[6].spec });
+const pDescente = S.part("descente", "Descente d'Eagle", { etiquette: false, texte: PHASES[9].texte, chiffres: "Orbite de descente : 57 min · descente propulsée : 12 min 35 s" });
+const pRemontee = S.part("remontee", "Remontée et rendez-vous", { etiquette: false, texte: PHASES[14].texte, chiffres: "Décollage à T+124 h 22 · arrimage à T+128 h 03" });
+const pRetour = S.part("retour", "Trajet de retour", { etiquette: false, texte: PHASES[17].texte, chiffres: PHASES[17].spec });
+const proche3 = (ref, d) => () => ref().distanceTo(S.camera.position) < d;
+const posLigne = (o, f) => () => {
+  const g = o.vif.geometry.attributes.instanceStart; const n = o.ts.length;
+  if (!g || n < 2) return new THREE.Vector3();
+  const i = Math.min(n - 2, Math.floor(f * (n - 1)));
+  return new THREE.Vector3(g.getX(i), g.getY(i), g.getZ(i)).applyMatrix4(o.vif.matrixWorld);
+};
+const enMonde = () => sim.mode === "monde";
+S.label("Orbite d'attente", posLigne(LIGNES.attente, 0.12), { partId: "attente", lumiere: true, visible: () => enMonde() && S.camera.position.length() < 8 });
+S.label("Trajet aller", posLigne(LIGNES.aller, 0.45), { partId: "aller", lumiere: true, visible: () => enMonde() && (S.state.complete || sim.t > H(40)) });
+S.label("Retour", posLigne(LIGNES.retour, 0.5), { partId: "retour", lumiere: true, visible: () => enMonde() && (S.state.complete || sim.t > H(165)) });
+const iLibre = Math.floor(PTS_LIBRE.length * 0.55);
+S.label("Retour libre", () => { const q = PTS_LIBRE[iLibre]; return aff(q.p[0], q.p[1], q.t - DECAL); }, { partId: "libre", lumiere: true, visible: () => enMonde() && libre.visible });
+const posEq = () => aff(EQ_ALLER[1], EQ_ALLER[2], EQ_ALLER[0]);
+const repereEq = mesh(new THREE.SphereGeometry(1, 16, 8), M.lumineux(COULEURS.ambre, 0.9));
+S.add(pEquilibre, repereEq);
+S.label("La Lune l'emporte", () => posEq(), { partId: "equilibre", lumiere: true, visible: () => enMonde() && (S.state.complete || sim.t > T_EQ_ALLER) });
+const presLune = () => enMonde() && luneAff().distanceTo(S.camera.position) < 4;
+S.label("Orbite lunaire", () => luneAff().add(new THREE.Vector3(0, 0, RP / ECH)), { partId: "orbites", lumiere: true, visible: () => presLune() && (S.state.complete || sim.t > T.peri) });
+S.label("Descente d'Eagle", posLigne(LIGNES.descente, 0.7), { partId: "descente", lumiere: true, visible: () => presLune() && (S.state.complete || sim.t > T.doi) });
+S.label("Remontée", posLigne(LIGNES.remontee, 0.1), { partId: "remontee", lumiere: true, visible: () => presLune() && (S.state.complete || sim.t > T.lift) });
+
+// ---------- Les engins, réduits à des points lumineux ----------
+function repere(part, couleur) {
+  const g = new THREE.Group();
+  g.add(mesh(new THREE.SphereGeometry(0.25, 16, 8), M.lumineux(couleur)), halo(couleur, 4));
+  S.add(part, g);
+  return g;
+}
+const pApollo = S.part("apollo", "Columbia", {
+  parent: monde, etiquette: false,
+  texte: "Le vaisseau est dessiné ici par un point lumineux : à l'échelle de cette vue, il serait des milliers de fois plus petit qu'un pixel. La vue « Vaisseau » le montre de près, avec ses manœuvres.",
+  chiffres: "En orbite terrestre : 3e étage, module de service, module de commande Columbia et module lunaire Eagle",
+});
+const pEagleM = S.part("eagle-m", "Eagle", {
+  parent: monde, etiquette: false,
+  texte: "Le module lunaire, séparé de Columbia. La vue « Vaisseau » le suit de près pendant la descente, le séjour sur la Lune et la remontée.",
+  chiffres: "Séparé de T+100 h 12 à T+128 h 03",
+});
+const mApollo = repere(pApollo, COULEURS.etoile), mEagle = repere(pEagleM, COULEURS.ambre);
+const lblApollo = S.label("Columbia", () => mApollo.position.clone().add(new THREE.Vector3(0, 0, mApollo.scale.y * 4.5)), { partId: "apollo", visible: enMonde });
+S.label("Eagle", () => mEagle.position.clone().add(new THREE.Vector3(0, mEagle.scale.y * 2.5, 0)), { partId: "eagle-m", visible: () => enMonde() && mEagle.visible });
+
+// =====================================================================
+// Vue « Vaisseau » : les engins de près (1 unité = 1 m)
+// =====================================================================
+const proche = new THREE.Group(); S.scene.add(proche); proche.visible = false;
+const AX = new THREE.Vector3(1, 0, 0), AY = new THREE.Vector3(0, 1, 0), AZ = new THREE.Vector3(0, 0, 1);
+const cyl = (rh, rb, h, mat, y, seg = 48, ouvert = false) => mesh(new THREE.CylinderGeometry(rh, rb, h, seg, 1, ouvert), mat, 0, y, 0);
+const recto = (m) => { m.material.side = THREE.DoubleSide; return m; };
+/** Barre (cylindre de rayon r) entre deux points, à recaler avec poser(a, b). */
+function barre(r, mat) {
+  const m = mesh(new THREE.CylinderGeometry(r, r, 1, 10), mat);
+  m.poser = (a, b) => { m.position.addVectors(a, b).multiplyScalar(0.5); m.scale.y = a.distanceTo(b); m.quaternion.setFromUnitVectors(AY, _v.subVectors(b, a).normalize()); };
+  return m;
+}
+const _v = new THREE.Vector3();
+/** Jet d'un moteur dirigé vers −Y : cône lumineux et halos, réglable de 0 à 1. */
+function jet(longueur, r0, r1, couleur) {
+  const g = new THREE.Group();
+  const cone = cyl(r1, r0, longueur, M.lumineux(couleur, 0.22), -longueur / 2, 32, true);
+  const h1 = halo(COULEURS.etoile, r0 * 5), h2 = halo(couleur, r1 * 3);
+  h1.position.y = -0.2; h2.position.y = -longueur * 0.45;
+  g.add(cone, h1, h2);
+  g.niveau = (k) => { g.visible = k > 0.01; g.scale.set(0.6 + 0.4 * k, 0.25 + 0.75 * k, 0.6 + 0.4 * k); cone.material.opacity = 0.12 * k; h1.material.opacity = 0.8 * k; h2.material.opacity = 0.3 * k; };
+  g.niveau(0);
+  return g;
+}
+
+// ---------- Module de commande et module de service (origine : pointe du nez, +Y vers l'avant) ----------
+const gCM = new THREE.Group(), gSM = new THREE.Group(); proche.add(gCM, gSM);
+const pCM = S.part("cm", "Module de commande Columbia", {
+  parent: gCM, ancre: [0, -1.6, 0],
+  texte: "La cabine des trois astronautes, et la seule partie qui revient sur Terre. Sa forme de cône est faite pour la rentrée : sa base, couverte d'un bouclier thermique qui se consume peu à peu, part en avant dans l'atmosphère. Michael Collins y reste seul pendant que ses deux collègues sont sur la Lune.",
+  chiffres: "3,2 m de haut · 3,9 m de diamètre · 5,6 t · volume habitable 6 m³",
+});
+S.add(pCM, cyl(0.05, 0.12, 0.5, M.alu(), -0.25, 12));
+S.add(pCM, cyl(0.42, 0.45, 0.32, M.alu(), -0.66));
+S.add(pCM, cyl(0.45, 1.95, 3.0, M.alu(), -2.3));
+S.add(pCM, cyl(1.95, 1.9, 0.25, M.noir(), -3.93));
+for (const a of [-0.5, 0.5]) S.add(pCM, mesh(new THREE.BoxGeometry(0.28, 0.28, 0.05), M.noir(), Math.sin(a) * 1.35, -2.5, Math.cos(a) * 1.35)).lookAt(0, -2.5, 0);
+const pSM = S.part("sm", "Module de service", {
+  parent: gSM, ancre: [0, -6.3, 2.1],
+  texte: "Il fournit tout ce dont la cabine a besoin : l'électricité de ses piles à combustible, l'oxygène, l'eau et la propulsion. Son moteur principal assure les manœuvres décisives : la mise en orbite lunaire et le départ vers la Terre. Il est largué juste avant la rentrée et brûle dans l'atmosphère.",
+  chiffres: "7,5 m avec la tuyère · 23,2 t au départ, dont 18,4 t d'ergols · moteur de 91 kN",
+});
+S.add(pSM, cyl(1.96, 1.96, 4.5, M.alu(), -6.3));
+S.add(pSM, cyl(1.975, 1.975, 1.1, M.peinture(), -5.1, 48, true));
+S.add(pSM, cyl(1.975, 1.975, 0.9, M.peinture(), -7.4, 48, true));
+for (let i = 0; i < 4; i++) {
+  const a = Math.PI / 4 + i * Math.PI / 2;
+  S.add(pSM, mesh(new THREE.BoxGeometry(0.35, 0.55, 0.35), M.alu(), 2.1 * Math.sin(a), -4.75, 2.1 * Math.cos(a)));
+}
+S.add(pSM, recto(cyl(0.55, 1.25, 2.85, M.noir(), -9.98, 40, true)));
+const antenne = new THREE.Group(); antenne.position.set(1.4, -8.5, -1.3); S.add(pSM, antenne);
+antenne.add(mesh(new THREE.CylinderGeometry(0.05, 0.05, 1.8, 8), M.alu(), 0, -0.9, 0));
+for (const [x, z] of [[-0.35, -0.35], [0.35, -0.35], [-0.35, 0.35], [0.35, 0.35]]) antenne.add(mesh(new THREE.CylinderGeometry(0.3, 0.05, 0.15, 16), M.peinture(), x, -1.9, z));
+const jetSPS = jet(9, 1.1, 2.6, COULEURS.ambre); jetSPS.position.y = -11.4; gSM.add(jetSPS);
+
+// ---------- Module lunaire Eagle (origine : sommet du tunnel d'arrimage, +Y vers le haut) ----------
+const gAsc = new THREE.Group(), gDesc = new THREE.Group(); proche.add(gAsc, gDesc);
+const pAsc = S.part("lm-asc", "Étage de remontée d'Eagle", {
+  parent: gAsc, ancre: [0, -0.6, 1.6],
+  texte: "La cabine d'Armstrong et Aldrin, qui pilotent debout devant deux petits hublots triangulaires. Pour gagner de la masse, sa paroi ne mesure par endroits que quelques dixièmes de millimètre. Son unique moteur, sans secours possible, les ramène en orbite au rendez-vous de Columbia.",
+  chiffres: "4,8 t dont 2,4 t d'ergols · moteur de 15,6 kN · volume habitable 4,5 m³",
+});
+S.add(pAsc, cyl(0.42, 0.42, 0.45, M.alu(), -0.22, 24));
+S.add(pAsc, mesh(new THREE.CylinderGeometry(1.2, 1.2, 2.0, 24).rotateZ(Math.PI / 2), M.alu(), 0.35, -1.75, 0));
+S.add(pAsc, mesh(new THREE.BoxGeometry(1.7, 2.3, 2.5), M.noir(), -0.85, -1.75, 0));
+S.add(pAsc, mesh(new THREE.BoxGeometry(0.08, 1.35, 1.9), M.noir(), 1.37, -1.7, 0));
+for (const z of [-0.45, 0.45]) {
+  const f = new THREE.Shape([new THREE.Vector2(0, 0), new THREE.Vector2(0.5, 0), new THREE.Vector2(0.1, 0.45)]);
+  const hublot = mesh(new THREE.ShapeGeometry(f), M.verre(), 1.42, -1.55, z);
+  hublot.rotation.y = Math.PI / 2; hublot.scale.x = z < 0 ? -1 : 1;
+  S.add(pAsc, recto(hublot));
+}
+for (const z of [-1.4, 1.4]) S.add(pAsc, mesh(new THREE.SphereGeometry(0.62, 20, 12), M.alu(), -0.55, -2.25, z));
+for (const [x, z] of [[1.05, 1.5], [1.05, -1.5], [-1.6, 1.5], [-1.6, -1.5]]) S.add(pAsc, mesh(new THREE.BoxGeometry(0.3, 0.3, 0.3), M.alu(), x, -0.85, z));
+S.add(pAsc, mesh(new THREE.CylinderGeometry(0.4, 0.06, 0.2, 18).rotateZ(-Math.PI / 2.6), M.peinture(), 1.0, -0.45, 0.7));
+S.add(pAsc, mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.8, 6), M.alu(), -1.2, -0.3, -0.6));
+S.add(pAsc, mesh(new THREE.CylinderGeometry(0.32, 0.05, 0.15, 16), M.peinture(), -1.2, 0.1, -0.6));
+S.add(pAsc, cyl(0.6, 0.6, 0.2, M.noir(), -2.95, 24));
+const jetAPS = jet(6, 0.45, 1.5, COULEURS.ambre); jetAPS.position.y = -3.0; gAsc.add(jetAPS);
+
+const pDesc = S.part("lm-desc", "Étage de descente d'Eagle", {
+  parent: gDesc, ancre: [0, -3.85, 2.3],
+  texte: "La partie basse du module lunaire, couverte d'isolant doré. Son moteur, dont on peut régler la poussée, a freiné Eagle jusqu'au sol. Il sert ensuite de rampe de lancement et reste sur la Lune, avec une plaque commémorative fixée sur un pied.",
+  chiffres: "10,3 t dont 8,2 t d'ergols · moteur réglable jusqu'à 45 kN · pieds écartés de 9,4 m",
+});
+S.add(pDesc, mesh(new THREE.CylinderGeometry(2.1, 2.1, 1.65, 8).rotateY(Math.PI / 8), M.feuilleOr(), 0, -3.85, 0));
+S.add(pDesc, recto(cyl(0.35, 0.75, 0.75, M.noir(), -5.05, 32, true)));
+const jambes = [];
+for (let i = 0; i < 4; i++) {
+  const d = new THREE.Vector3(Math.cos(i * Math.PI / 2), 0, Math.sin(i * Math.PI / 2));
+  const principale = barre(0.07, M.feuilleOr()), seconde = barre(0.045, M.alu()), pied = mesh(new THREE.CylinderGeometry(0.47, 0.4, 0.12, 20), M.feuilleOr());
+  S.add(pDesc, principale); S.add(pDesc, seconde); S.add(pDesc, pied);
+  jambes.push({ d, principale, seconde, pied });
+}
+const _a = new THREE.Vector3(), _b = new THREE.Vector3(), _c = new THREE.Vector3();
+function deplier(k) {
+  for (const j of jambes) {
+    const A = _a.copy(j.d).multiplyScalar(2.0).setY(-3.15);
+    const F = _b.copy(j.d).multiplyScalar(2.45 + 1.95 * k).setY(-4.9 - 1.95 * k);
+    j.principale.poser(A, F);
+    j.pied.position.copy(F).setY(F.y - 0.04);
+    const B = _c.copy(j.d).multiplyScalar(2.05).setY(-4.6);
+    j.seconde.poser(B, _v.addVectors(A, F).multiplyScalar(0.5).clone());
+  }
+}
+deplier(0);
+const jetDPS = jet(7, 0.7, 2.2, COULEURS.ambre); jetDPS.position.y = -5.42; gDesc.add(jetDPS);
+
+// ---------- 3e étage S-IVB et logement du LEM (origine : sommet du LEM rangé, +Y vers l'avant) ----------
+const gS4B = new THREE.Group(); proche.add(gS4B);
+const pS4B = S.part("s4b", "3e étage S-IVB", {
+  parent: gS4B, ancre: [0, -15, 3.4],
+  texte: "Le dernier étage de la fusée Saturn V. Il s'allume une première fois pour atteindre l'orbite, puis une seconde fois, 2 h 44 min après le décollage, pour envoyer la mission vers la Lune. Une fois le module lunaire extrait, il est écarté et part tourner autour du Soleil, où il se trouve toujours.",
+  chiffres: "17,8 m × 6,6 m · moteur J-2 de 1 000 kN (hydrogène et oxygène liquides) · injection : 5 min 47 s",
+});
+S.add(pS4B, cyl(3.3, 3.3, 17.8, M.peinture(), -15.3, 64));
+S.add(pS4B, cyl(3.315, 3.315, 2.2, M.noir(), -23.0, 64, true));
+S.add(pS4B, cyl(3.31, 3.31, 0.9, M.peinture(), -5.95, 64));
+S.add(pS4B, cyl(3.32, 3.32, 0.12, M.noir(), -6.35, 64, true));
+for (const s of [-1, 1]) S.add(pS4B, mesh(new THREE.BoxGeometry(0.9, 1.6, 1.4), M.peinture(), s * 3.55, -23.2, 0));
+S.add(pS4B, recto(cyl(0.4, 1.0, 2.2, M.noir(), -25.3, 32, true)));
+const jetJ2 = jet(14, 0.9, 3.5, COULEURS.etoile); jetJ2.position.y = -26.4; gS4B.add(jetJ2);
+const pSLA = S.part("sla", "Logement du module lunaire", {
+  parent: gS4B, ancre: [0, 0.5, 2.7],
+  texte: "Un carénage conique entre le 3e étage et le vaisseau, qui protège le module lunaire pendant le lancement. Ses quatre panneaux s'ouvrent puis s'envolent quand le vaisseau se sépare, ce qui dégage le sommet du module lunaire.",
+  chiffres: "8,5 m de haut · diamètre de 6,6 m à 3,9 m · 4 panneaux de 6,4 m",
+});
+const rSLA = (y) => 1.95 + 1.35 * (3.0 - y) / 8.5;
+S.add(pSLA, cyl(rSLA(-3.4), 3.3, 2.1, M.peinture(), -4.45, 64, true));
+const panneaux = [];
+for (let i = 0; i < 4; i++) {
+  const tm = Math.PI / 4 + i * Math.PI / 2, rb = rSLA(-3.4);
+  const pivot = new THREE.Group(); pivot.position.set(rb * Math.sin(tm), -3.4, rb * Math.cos(tm));
+  const m = mesh(new THREE.CylinderGeometry(1.95, rb, 6.4, 16, 1, true, i * Math.PI / 2, Math.PI / 2), M.peinture(), -pivot.position.x, 3.2, -pivot.position.z);
+  pivot.add(m);
+  S.add(pSLA, pivot);
+  panneaux.push({ pivot, base: pivot.position.clone(), axe: new THREE.Vector3(Math.cos(tm), 0, -Math.sin(tm)), n: new THREE.Vector3(Math.sin(tm), 0, Math.cos(tm)) });
+}
+
+// ---------- Sur la Lune : astronautes, drapeau, expériences (repère du LEM posé) ----------
+const gSite = new THREE.Group(); proche.add(gSite);
+function astronaute() {
+  const g = new THREE.Group(), blanc = M.peinture();
+  for (const z of [-0.13, 0.13]) g.add(mesh(new THREE.CylinderGeometry(0.11, 0.1, 0.85, 10), blanc, 0, 0.43, z));
+  g.add(mesh(new THREE.BoxGeometry(0.42, 0.7, 0.5), blanc, 0, 1.18, 0));
+  g.add(mesh(new THREE.BoxGeometry(0.3, 0.62, 0.48), M.peinture(), -0.34, 1.2, 0));
+  for (const z of [-0.33, 0.33]) g.add(mesh(new THREE.CylinderGeometry(0.08, 0.07, 0.7, 8), blanc, 0.05, 1.12, z));
+  g.add(mesh(new THREE.SphereGeometry(0.21, 16, 12), blanc, 0.02, 1.68, 0));
+  g.add(mesh(new THREE.SphereGeometry(0.17, 16, 12, -Math.PI / 2.5, Math.PI / 1.25, Math.PI / 4, Math.PI / 2.2), M.feuilleOr(), 0.08, 1.68, 0));
+  return g;
+}
+const gAstro = new THREE.Group(); gSite.add(gAstro);
+const pAstro = S.part("astronautes", "Neil Armstrong et Buzz Aldrin", {
+  parent: gAstro, ancre: [5, -4.6, 5],
+  texte: "Leur combinaison est un vaisseau en miniature : sac à dos de survie, oxygène, refroidissement par circulation d'eau. Avec une pesanteur six fois plus faible, ils découvrent qu'on avance plus facilement par petits bonds. La poussière, très fine, colle partout.",
+  chiffres: "Combinaison et sac à dos : 90 kg sur Terre, l'équivalent de 15 kg sur la Lune · sortie de 2 h 31 min",
+});
+const armstrong = astronaute(), aldrin = astronaute();
+S.add(pAstro, armstrong); S.add(pAstro, aldrin);
+const SOL = -7.0; // niveau du sol, sous le sommet du LEM posé
+// drapeau (dessin des États-Unis) et expériences
+const drapeauTex = (() => {
+  const cv = document.createElement("canvas"); cv.width = 190; cv.height = 100;
+  const c = cv.getContext("2d");
+  for (let i = 0; i < 13; i++) { c.fillStyle = i % 2 ? "#f4f4f4" : "#b22234"; c.fillRect(0, i * 100 / 13, 190, 100 / 13 + 1); }
+  c.fillStyle = "#3c3b6e"; c.fillRect(0, 0, 76, 54);
+  c.fillStyle = "#f4f4f4";
+  for (let j = 0; j < 9; j++) for (let i = 0; i < (j % 2 ? 5 : 6); i++) { c.beginPath(); c.arc(6 + i * 12.6 + (j % 2) * 6.3, 4 + j * 5.7, 1.6, 0, 2 * Math.PI); c.fill(); }
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
+})();
+const drapeau = new THREE.Group(); drapeau.position.set(10, SOL, 3); gSite.add(drapeau);
+const pDrapeau = S.part("drapeau", "Drapeau", {
+  parent: drapeau, ancre: [0, 2.4, 0],
+  texte: "Planté par Armstrong et Aldrin à quelques mètres du module lunaire. Une tige horizontale le maintient déplié, car il n'y a pas d'air pour le faire flotter. Le souffle du décollage l'a renversé.",
+  chiffres: "Toile de 1,5 m × 0,9 m",
+});
+S.add(pDrapeau, mesh(new THREE.CylinderGeometry(0.02, 0.02, 2.3, 8), M.alu(), 0, 1.15, 0));
+S.add(pDrapeau, mesh(new THREE.CylinderGeometry(0.015, 0.015, 1.5, 8).rotateZ(Math.PI / 2), M.alu(), 0.75, 2.27, 0));
+const toile = mesh(new THREE.PlaneGeometry(1.5, 0.9), M.astre(drapeauTex), 0.75, 1.8, 0); toile.material.side = THREE.DoubleSide;
+S.add(pDrapeau, toile);
+const experiences = new THREE.Group(); experiences.position.set(-3, SOL, 8); gSite.add(experiences);
+const pLRRR = S.part("reflecteur", "Réflecteur laser", {
+  parent: experiences, ancre: [0, 1.2, 0],
+  texte: "Un panneau de 100 coins de cube en verre, qui renvoient la lumière exactement vers sa source. Depuis 1969, des observatoires y tirent des impulsions laser et mesurent la durée de l'aller-retour, environ 2,5 s. En France, la station de l'Observatoire de la Côte d'Azur, près de Grasse, mesure ainsi la distance de la Lune au millimètre près : elle s'éloigne de 3,8 cm par an.",
+  chiffres: "Panneau de 46 cm · 100 réflecteurs de 3,8 cm · la seule expérience d'Apollo 11 encore en service",
+});
+const panneauLRRR = new THREE.Group(); panneauLRRR.position.y = 0.45; panneauLRRR.rotation.z = 0.45; S.add(pLRRR, panneauLRRR);
+panneauLRRR.add(mesh(new THREE.BoxGeometry(0.6, 0.06, 0.6), M.alu()));
+panneauLRRR.add(mesh(new THREE.BoxGeometry(0.5, 0.02, 0.5), M.noir(), 0, 0.035, 0));
+S.add(pLRRR, mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.45, 6), M.alu(), 0, 0.22, 0));
+const sismo = new THREE.Group(); sismo.position.set(3.5, 0, 1.5); experiences.add(sismo);
+S.add(pLRRR, sismo);
+sismo.add(mesh(new THREE.BoxGeometry(0.45, 0.4, 0.45), M.feuilleOr(), 0, 0.2, 0));
+for (const s of [-1, 1]) sismo.add(mesh(new THREE.BoxGeometry(0.02, 0.6, 0.9), M.noir(), s * 0.6, 0.35, 0));
+
+// ---------- Parachutes et rentrée ----------
+const gChutes = new THREE.Group(); proche.add(gChutes);
+const pChutes = S.part("parachutes", "Parachutes", {
+  parent: gChutes, ancre: [0, 34, 0],
+  texte: "Ils ne servent qu'à la toute fin : l'atmosphère a déjà ramené la capsule de 11 km/s à quelques centaines de km/h. Deux parachutes de stabilisation la redressent, puis trois grands parachutes la posent sur l'océan ; deux auraient suffi.",
+  chiffres: "2 parachutes de 5 m vers 7 km d'altitude · 3 parachutes de 25 m vers 3 km · amerrissage à ≈ 35 km/h",
+});
+const drogues = new THREE.Group(), principaux = new THREE.Group(); S.add(pChutes, drogues); S.add(pChutes, principaux);
+function voilure(r, angle) {
+  const g = new THREE.Group();
+  g.add(mesh(new THREE.SphereGeometry(r, 32, 10, 0, 2 * Math.PI, 0, angle), M.peinture()));
+  const pts = [];
+  for (let i = 0; i < 12; i++) { const a = i / 12 * 2 * Math.PI, rr = r * Math.sin(angle); pts.push(new THREE.Vector3(rr * Math.cos(a), r * Math.cos(angle), rr * Math.sin(a))); }
+  g.bord = pts;
+  return g;
+}
+const suspentes = [];
+function suspendre(groupe, v, pos) {
+  v.position.copy(pos); groupe.add(v);
+  const geo = new THREE.BufferGeometry().setFromPoints(v.bord.flatMap((p) => [new THREE.Vector3(0, -0.2 - pos.y + 0.0, 0).sub(new THREE.Vector3(pos.x, 0, pos.z)), p.clone()]));
+  const l = new THREE.LineSegments(geo, new THREE.LineBasicMaterial({ color: 0xf6f9fd, transparent: true, opacity: 0.45 }));
+  v.add(l);
+}
+for (const s of [-1, 1]) suspendre(drogues, voilure(2.5, 1.2), new THREE.Vector3(s * 1.6, 13, 0));
+for (let i = 0; i < 3; i++) { const a = i * 2 * Math.PI / 3; suspendre(principaux, voilure(12.7, 0.95), new THREE.Vector3(8.5 * Math.cos(a), 20, 8.5 * Math.sin(a))); }
+const plasma = new THREE.Group(); gCM.add(plasma);
+const halosPlasma = [[COULEURS.corail, 9, -4.6], [COULEURS.orange, 6, -4.2], [COULEURS.ambre, 4, 2], [COULEURS.corail, 7, 7]].map(([c, s, y]) => { const h = halo(c, s); h.position.y = y; plasma.add(h); return h; });
+
+// ---------- La Terre et la Lune vues du vaisseau ----------
+const domeTerre = mesh(new THREE.SphereGeometry(109, 64, 32), M.astreLointain(textures.terre(), { atmosphere: 0x7fb2ff, epaisseur: 0.014, ambiance: 0.07 }));
+const domeLune = mesh(new THREE.SphereGeometry(109, 64, 32), M.astreLointain(textures.lune(), { ambiance: 0.02 }));
+for (const d of [domeTerre, domeLune]) { d.frustumCulled = false; proche.add(d); }
+domeLune.material.uniforms.relief.value = 1;
+const lblCiel = (texte, dome) => S.label(texte, () => dome.userData.dir.clone().multiplyScalar(60).add(S.camera.position), { lumiere: true, visible: () => sim.mode === "proche" && dome.userData.dir && dome.userData.ang < 0.6 });
+domeTerre.userData.dir = null; domeLune.userData.dir = null;
+lblCiel("Terre", domeTerre); lblCiel("Lune", domeLune);
+
+// =====================================================================
+// Positions et attitudes de chaque instant
+// =====================================================================
+// repère local de l'engin suivi : f (avant), u (haut), z = f × u ; qInv : scène inertielle → repère local
+const RL = { f: new THREE.Vector3(), u: new THREE.Vector3(), z: new THREE.Vector3(), m: new THREE.Matrix4(), q: new THREE.Quaternion(), qInv: new THREE.Quaternion() };
+const corpsRef = (t) => (t >= T_EQ_ALLER && t < T_EQ_RETOUR ? "L" : "T");
+const _o = [0, 0], _o2 = [0, 0], _p = [0, 0];
+function origine(t, out) { return t >= T.undock && t < T.dock2 ? eagle(t, out) : columbia(t, out); }
+function poserRepere(t) {
+  const tt = tau(t), L = corpsRef(t) === "L", [bx, by] = L ? lune(tt) : [0, 0];
+  origine(t, _o);
+  let sens = -1;
+  if (!L) { origine(t + 1, _o2); origine(t - 1, _p); sens = Math.sign(_o[0] * (_o2[1] - _p[1]) - _o[1] * (_o2[0] - _p[0])) || 1; }
+  RL.u.set(_o[0] - bx, 0, -(_o[1] - by)).normalize();
+  RL.f.set(RL.u.z, 0, -RL.u.x).multiplyScalar(sens);
+  RL.z.crossVectors(RL.f, RL.u);
+  RL.m.makeBasis(RL.f, RL.u, RL.z);
+  RL.q.setFromRotationMatrix(RL.m); RL.qInv.copy(RL.q).invert();
+}
+/** Écart (m) dans le repère local entre deux positions inertielles (km). */
+const ecart = (a, b, out) => out.set(a[0] - b[0], 0, -(a[1] - b[1])).applyQuaternion(RL.qInv).multiplyScalar(1000);
+function qDir(dir, ref = AZ, out = new THREE.Quaternion()) {
+  const y = _a.copy(dir).normalize(), z = _b.copy(ref).addScaledVector(y, -ref.dot(y));
+  if (z.lengthSq() < 1e-6) z.copy(AX).addScaledVector(y, -y.x);
+  z.normalize();
+  return out.setFromRotationMatrix(new THREE.Matrix4().makeBasis(_c.crossVectors(y, z), y, z));
+}
+const RZPI = new THREE.Quaternion().setFromAxisAngle(AZ, Math.PI);
+const Q_K = qDir(AX);                                // 3e étage : nez vers l'avant
+const Q_AR = qDir(AX.clone().negate());              // nez vers l'arrière (moteur principal vers l'avant)
+const Q_AV = qDir(AX);
+const Q_HAUT = qDir(AY);
+const qPTC = (out) => qDir(AZ, AX, out).multiply(new THREE.Quaternion().setFromAxisAngle(AY, S.time * 0.35));
+const melange = (qa, qb, a, b, t, out = new THREE.Quaternion()) => out.copy(qa).slerp(qb, lisse(a, b, t));
+// direction d'approche finale d'Eagle (vers Columbia), figée juste avant l'arrimage
+const D_ARRIMAGE = (() => {
+  const t = T.dock2 - 40; poserRepere(t);
+  const d = ecart(eagle(t, [0, 0]), columbia(t, [0, 0]), new THREE.Vector3());
+  return d.lengthSq() > 1e-6 ? d.normalize() : AX.clone().negate();
+})();
+const Q_ARRIME = qDir(D_ARRIMAGE);                   // Columbia, nez vers Eagle
+/** Attitude de Columbia (et de l'ensemble arrimé, repère du module de commande) dans le repère local. */
+function attitudeColumbia(t, out) {
+  if (t < H(4, 25)) return out.copy(Q_K).multiply(RZPI);
+  if (t < T.loi - 1800) return melange(Q_AR, qPTC(new THREE.Quaternion()), H(4, 25), H(4, 45), t, out);
+  if (t < T.ins2) return melange(qPTC(new THREE.Quaternion()), Q_AR, T.loi - 1800, T.loi - 600, t, out);
+  if (t < T.dock2) return melange(Q_AR, Q_ARRIME, T.dock2 - 600, T.dock2 - 60, t, out);
+  if (t < T.tei) return melange(Q_ARRIME, Q_AV, T.jet + 1200, T.jet + 3000, t, out);
+  if (t < T.cmsm - 1800) return melange(Q_AV, qPTC(new THREE.Quaternion()), T.teiFin + 600, T.teiFin + 1800, t, out);
+  if (t < T.dro) return melange(qPTC(new THREE.Quaternion()), Q_AR, T.cmsm - 1500, T.cmsm - 300, t, out);
+  return melange(Q_AR, Q_HAUT, T.dro, T.dro + 25, t, out);
+}
+const _q1 = new THREE.Quaternion(), _q2 = new THREE.Quaternion();
+/** Attitude d'Eagle une fois séparé. */
+function attitudeEagle(t, out) {
+  if (t < T.doi) {
+    // pirouette pour l'inspection par Collins, puis bascule, sommet vers l'arrière, prêt à freiner
+    _q1.copy(Q_AR).multiply(RZPI).multiply(_q2.setFromAxisAngle(AY, 2 * Math.PI * lisse(T.undock + 120, T.undock + 480, t)));
+    return melange(_q1, Q_AR, T.undock + 1800, T.undock + 4200, t, out);
+  }
+  if (t < T.pdi) return out.copy(qDir(AX.clone().negate()));
+  if (t < T.alu) {
+    const u = (t - T.pdi) / (T.alu - T.pdi), phi = Math.PI / 2 * lisse(0.05, 0.7, u);
+    return qDir(_v.set(-Math.cos(phi), Math.sin(phi), 0), AZ, out);
+  }
+  if (t < T.lift) return out.copy(Q_HAUT);
+  if (t < T.ins2) {
+    const ta = t - T.lift, phi = ta < 10 ? 0 : 0.9 * lisse(10, 40, ta) + 0.6 * lisse(40, T.ins2 - T.lift, ta);
+    return qDir(_v.set(Math.sin(phi), Math.cos(phi), 0), AZ, out);
+  }
+  return melange(Q_AV, qDir(D_ARRIMAGE.clone().negate()), T.dock2 - 600, T.dock2 - 60, t, out);
+}
+const Q_LM_ARRIME = (q) => q.clone().multiply(RZPI);
+// transposition : position du nez et attitude de Columbia dans le repère du 3e étage
+function transposition(t) {
+  const u = t - T.sep;
+  let cy = 6.0, phi = 0;
+  if (u < 100) cy = 6.0 + 20 * lisse(0, 100, u);
+  else if (u < 190) { cy = 26; phi = Math.PI * lisse(100, 190, u); }
+  else { cy = 26 - 20.5 * lisse(190, T.dock1 - T.sep, u); phi = Math.PI; }
+  const dir = new THREE.Vector3(-Math.sin(phi), Math.cos(phi), 0);
+  return { nez: new THREE.Vector3(0, cy, 0).addScaledVector(dir, 5.5), q: new THREE.Quaternion().setFromAxisAngle(AZ, phi) };
+}
+const MAX_PROCHE = 48; // au-delà, un objet passerait derrière la sphère des astres (109 m)
+const _e = [0, 0], _f = [0, 0], _s = [0, 0];
+const sitePos = (t, out) => { const tt = tau(t), [mx, my] = lune(tt), a = angleSite(t), r = R_L + 0.007; out[0] = mx + r * Math.cos(a); out[1] = my + r * Math.sin(a); return out; };
+function poserProche(t) {
+  poserRepere(t);
+  const o = origine(t, _o);
+  const qC = attitudeColumbia(t, new THREE.Quaternion());
+  // 3e étage
+  gS4B.visible = t < T.ext + 400;
+  gS4B.position.set(0, 0, 0); gS4B.quaternion.copy(Q_K);
+  if (t >= T.ext) { const d = 0.3 * Math.max(0, t - T.ext) * lisse(0, 20, t - T.ext); gS4B.position.copy(_v.set(0, -d, 0).applyQuaternion(Q_K)); gS4B.visible = d < MAX_PROCHE; }
+  jetJ2.niveau(t >= T.ign && t < T.tli ? lisse(T.ign, T.ign + 4, t) : 0);
+  for (const p of panneaux) {
+    const u = t - T.sep;
+    p.pivot.visible = u < 240;
+    p.pivot.position.copy(p.base).addScaledVector(p.n, Math.max(0, u - 6) * 0.6);
+    p.pivot.quaternion.setFromAxisAngle(p.axe, u < 0 ? 0 : Math.PI / 4 * lisse(0, 6, u) + Math.max(0, u - 6) * 0.01);
+    if (u > 6 && p.base.clone().addScaledVector(p.n, (u - 6) * 0.6).length() > MAX_PROCHE) p.pivot.visible = false;
+  }
+  // Columbia (module de commande et module de service)
+  let pC = new THREE.Vector3(), qCM = qC.clone();
+  if (t < T.sep) { pC.set(0, 11.5, 0).applyQuaternion(Q_K); qCM.copy(Q_K); }
+  else if (t < T.dock1) { const tr = transposition(t); pC.copy(tr.nez).applyQuaternion(Q_K); qCM.copy(Q_K).multiply(tr.q); }
+  else if (t >= T.undock && t < T.dock2) ecart(columbia(t, _e), o, pC);
+  if (t >= T.undock && t < T.doi) {
+    // séparation : Columbia recule, garde ses distances puis s'éloigne
+    const d = 12 * lisse(T.undock, T.undock + 240, t) + 0.8 * Math.max(0, t - T.sepCsm);
+    pC.set(d, -0.25 * Math.max(0, t - T.sepCsm), 0); qCM.copy(Q_AR);
+  }
+  gCM.position.copy(pC); gCM.quaternion.copy(qCM);
+  gSM.position.copy(pC); gSM.quaternion.copy(qCM);
+  const visC = pC.length() < MAX_PROCHE;
+  gCM.visible = visC;
+  gSM.visible = visC && t < T.cmsm + 300;
+  if (t >= T.cmsm) {
+    const u = t - T.cmsm;
+    gSM.position.add(_v.set(0.7 * u, -0.25 * u, 0.1 * u));
+    gSM.quaternion.multiply(new THREE.Quaternion().setFromAxisAngle(AX, u * 0.01));
+    if (gSM.position.length() > MAX_PROCHE) gSM.visible = false;
+  }
+  const brule = (a, b) => (t >= a && t < b ? lisse(a, a + 2, t) * (1 - lisse(b - 1, b, t)) : 0);
+  jetSPS.niveau(Math.max(brule(T.loi, T.loiFin), brule(T.loi2, T.loi2Fin), brule(T.tei, T.teiFin), brule(T.mcc2, T.mcc2 + 3), brule(T.mcc5, T.mcc5 + 11)));
+  // Eagle
+  let pE = new THREE.Vector3(), qE = new THREE.Quaternion(), k = lisse(T.jambes, T.jambes + 60, t);
+  if (t < T.ext) qE.copy(Q_K);
+  else if (t < T.undock || (t >= T.dock2 && t < T.jet)) qE.copy(qC).multiply(RZPI);
+  else if (t < T.dock2) attitudeEagle(t, qE);
+  else { qE.copy(Q_ARRIME).multiply(RZPI); pE.copy(D_ARRIMAGE).multiplyScalar(0.4 * (t - T.jet)); }
+  if (t >= T.undock && t < T.dock2) pE.set(0, 0, 0);
+  gAsc.position.copy(pE); gAsc.quaternion.copy(qE);
+  gAsc.visible = t > T.sep + 3 && (t < T.jet || pE.length() < MAX_PROCHE); // caché dans son logement avant l'ouverture
+  deplier(k);
+  // étage de descente et site d'alunissage : restent sur la Lune après le décollage
+  const posSite = new THREE.Vector3(), qSite = new THREE.Quaternion();
+  if (t >= T.lift) {
+    ecart(sitePos(t, _s), o, posSite);
+    const a = angleSite(t);
+    qSite.copy(qDir(_v.set(Math.cos(a), 0, -Math.sin(a)).applyQuaternion(RL.qInv), AZ));
+  } else { posSite.copy(pE); qSite.copy(qE); }
+  gDesc.position.copy(posSite); gDesc.quaternion.copy(qSite);
+  gDesc.visible = t < T.lift ? gAsc.visible : posSite.length() < MAX_PROCHE;
+  gSite.position.copy(posSite); gSite.quaternion.copy(qSite);
+  gSite.visible = t >= T.alu && posSite.length() < MAX_PROCHE;
+  jetDPS.niveau(t >= T.doi && t < T.doiFin ? 0.5 : t >= T.pdi && t < T.alu ? (t < T.pdi + 26 ? 0.25 : t < T.pdi + 400 ? 1 : 0.6 - 0.25 * lisse(T.pdi + 400, T.alu, t)) * (1 - lisse(T.alu - 2, T.alu, t)) : 0);
+  jetAPS.niveau(t >= T.lift && t < T.ins2 ? lisse(T.lift, T.lift + 1, t) * (1 - lisse(T.ins2 - 1, T.ins2, t)) : 0);
+  // sortie sur la Lune
+  const dehors = (debut, fin) => t >= debut && t < fin;
+  armstrong.visible = dehors(T.pas1 - 150, T.evaFin - 120);
+  aldrin.visible = dehors(T.pas2 - 120, T.evaFin - 600);
+  gAstro.visible = armstrong.visible || aldrin.visible;
+  marcher(armstrong, t, T.pas1, 1.0);
+  marcher(aldrin, t, T.pas2, 2.3);
+  drapeau.visible = t >= T.drapeau;
+  drapeau.rotation.z = t >= T.lift + 2 ? -1.45 * lisse(T.lift + 2, T.lift + 4, t) : 0;
+  experiences.visible = t >= T.experiences;
+  // capsule : plasma, parachutes
+  const ent = t - T.ei;
+  const kp = ent > 0 && ent < 420 ? lisse(10, 80, ent) * (1 - lisse(200, 400, ent)) : 0;
+  plasma.visible = kp > 0.01;
+  halosPlasma.forEach((h, i) => { h.material.opacity = kp * (i < 2 ? 0.95 : 0.55); });
+  gChutes.visible = t >= T.dro && t < T.spl + 40;
+  gChutes.position.copy(pC); gChutes.quaternion.copy(Q_HAUT);
+  drogues.visible = t < T.main + 3;
+  drogues.scale.setScalar(lisse(T.dro, T.dro + 3, t));
+  principaux.visible = t >= T.main;
+  principaux.scale.setScalar(0.25 + 0.35 * lisse(T.main, T.main + 4, t) + 0.4 * lisse(T.main + 10, T.main + 16, t));
+}
+// marche des astronautes : descente de l'échelle (pied avant, +X), puis petits bonds devant le LEM
+function marcher(a, t, debut, graine) {
+  if (t < debut) { const k = Math.min(1, Math.max(0, 1 - (debut - t) / 120)); a.position.set(2.6 + 1.6 * k, SOL + 2.4 * (1 - k), 0.5); a.rotation.y = Math.PI; return; }
+  const u = t - debut, r = Math.min(1, u / 300);
+  const x = 4.4 + r * (2.5 + 2.5 * Math.sin(u * 0.0021 * graine + graine)), z = 0.5 + r * (4 + 3 * Math.sin(u * 0.0033 + graine * 2));
+  const dx = Math.cos(u * 0.0021 * graine + graine), dz = Math.cos(u * 0.0033 + graine * 2);
+  a.position.set(x, SOL + Math.abs(Math.sin(u * 2.4)) * 0.18, z);
+  a.rotation.y = Math.atan2(-dz, dx);
+}
+function cadreVaisseau() {
+  const t = sim.t, q = attitudeColumbia(t, new THREE.Quaternion());
+  // sur téléphone, l'écran est étroit : on recule, sans dépasser 58 m (la sphère des astres est à 109 m)
+  const c = (v, d) => { const e = new THREE.Vector3(...d); if (telephone()) e.setLength(Math.min(58, e.length() * 2.6)); return { cible: v, pos: v.clone().add(e) }; };
+  if (t < T.sep) return c(new THREE.Vector3(-6, 0, 0), [10, 16, 53]);
+  if (t < T.ext + 120) return c(new THREE.Vector3(8, 0, 0), [10, 16, 53]);
+  if ((t > H(4, 45) && t < T.loi - 1800) || (t > T.teiFin + 1800 && t < T.cmsm - 1500)) return c(new THREE.Vector3(0, 0, 0), [19, 8, 9]); // rotation « barbecue », vue de côté
+  if (t < T.undock) return c(new THREE.Vector3(0, 0, 0), [8, 7, 21]);
+  if (t < T.dock2) {
+    if (t >= T.alu - 30 && t < T.lift) return c(new THREE.Vector3(1, -4.5, 0), [11, 2.2, 15]);
+    if (t >= T.lift && t < T.lift + 60) return c(new THREE.Vector3(0, -3, 0), [9, 3, 15]);
+    if (t >= T.dock2 - 900) { poserRepere(t); const m = ecart(columbia(t, [0, 0]), eagle(t, [0, 0]), new THREE.Vector3()); if (m.length() < 40) return c(m.multiplyScalar(0.5).add(_v.set(0, -2, 0)), [10, 6, 30]); }
+    return c(new THREE.Vector3(0, -3.5, 0), [7, 4, 14]);
+  }
+  if (t < T.jet) return c(new THREE.Vector3(0, 0, 0), [8, 7, 21]);
+  if (t < T.cmsm) return c(_v.set(0, -5.5, 0).applyQuaternion(q).clone(), [7, 6, 16]);
+  if (t < T.dro) return c(_v.set(0, -2, 0).applyQuaternion(q).clone(), [7, 4, 13]);
+  return c(new THREE.Vector3(0, 14, 0), [30, 2, 49]);
+}
+
+// ---------- Les deux astres vus du vaisseau ----------
+const _m3 = new THREE.Matrix3(), _m4 = new THREE.Matrix4(), _cent = new THREE.Vector3();
+function poserDome(d, t, bx, by, rayon, angleAstre, sol) {
+  const u = d.material.uniforms, o = _o;
+  const dx = bx - o[0], dy = by - o[1], dist = Math.hypot(dx, dy);
+  _cent.set(dx, 0, -dy).applyQuaternion(RL.qInv);
+  u.centre.value.copy(_cent).divideScalar(rayon);
+  u.altitude.value = dist / rayon - 1;
+  u.rayon.value = rayon * 1000;
+  u.soleil.value.copy(soleilScene).applyQuaternion(RL.qInv);
+  _m4.makeRotationY(-angleAstre).multiply(RL.m);
+  u.orientation.value.setFromMatrix4(_m4);
+  if (sol) ecart(o, sol, u.local.value);
+  d.position.copy(S.camera.position);
+  d.userData.dist = dist;
+  d.userData.dir = _cent.clone().normalize();
+  d.userData.ang = Math.asin(Math.min(1, rayon / dist));
+  // le Soleil est-il caché par cet astre ?
+  const s = _cent.dot(u.soleil.value);
+  return s > 0 && Math.sqrt(Math.max(0, dist * dist - s * s)) < rayon;
+}
+
+// =====================================================================
+// Encart : journal de bord et frise de la mission
+// =====================================================================
+const ap = S.apercu;
+const FIN = T.fin;
+const frise = { x0: 8, x1: 0, y: 26, h: 12 };
+function dessinerFrise() {
+  const cv = ap.canvas, dpr = Math.min(devicePixelRatio, 2), W = cv.clientWidth;
+  if (!W) return;
+  const Hh = 64;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(Hh * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(Hh * dpr); cv.style.height = Hh + "px"; }
+  const c = cv.getContext("2d");
+  c.setTransform(dpr, 0, 0, dpr, 0, 0); c.clearRect(0, 0, W, Hh);
+  frise.x1 = W - 8;
+  const X = (t) => frise.x0 + (frise.x1 - frise.x0) * t / FIN;
+  // familles d'étapes
+  const bornes = [0, T.sep, T.loi, T.tei, FIN];
+  for (let i = 0; i < 4; i++) {
+    c.fillStyle = "#" + FAM[i].couleur.toString(16).padStart(6, "0");
+    c.globalAlpha = sim.t >= bornes[i] ? 0.95 : 0.35;
+    c.fillRect(X(bornes[i]), frise.y, X(bornes[i + 1]) - X(bornes[i]) - 1, frise.h);
+  }
+  c.globalAlpha = 1;
+  // jours (minuit UTC)
+  c.font = "10.5px Arial"; c.fillStyle = "#c4d0e0";
+  c.textAlign = "left"; c.fillText("juil.", frise.x0, frise.y + frise.h + 15);
+  let libre = frise.x0 + c.measureText("juil.").width + 4;
+  c.textAlign = "center";
+  for (let j = 17; j <= 24; j++) {
+    const t = (Date.UTC(1969, 6, j) - LANCEMENT) / 1000, x = X(t), w = c.measureText(String(j)).width;
+    c.fillStyle = "rgba(255,255,255,0.35)"; c.fillRect(x, frise.y + frise.h, 1, 4);
+    if (x - w / 2 > libre) { c.fillStyle = "#c4d0e0"; c.fillText(String(j), x, frise.y + frise.h + 15); libre = x + w / 2 + 4; }
+  }
+  // repères des étapes
+  c.fillStyle = "#f6f9fd";
+  for (const e of [T.tli, T.loi, T.alu, T.pas1, T.lift, T.tei, T.spl]) { const x = X(e); c.beginPath(); c.moveTo(x - 3, frise.y - 6); c.lineTo(x + 3, frise.y - 6); c.lineTo(x, frise.y - 1); c.fill(); }
+  // instant présent
+  const x = X(sim.t);
+  c.fillStyle = "#7eb4e8"; c.fillRect(x - 1, frise.y - 14, 2, frise.h + 16);
+  c.beginPath(); c.arc(x, frise.y - 16, 4, 0, 2 * Math.PI); c.fill();
+  c.textAlign = x > W / 2 ? "right" : "left"; c.font = "11.5px Arial"; c.fillStyle = "#f6f9fd";
+  c.fillText(chrono(sim.t), x + (x > W / 2 ? -8 : 8), frise.y - 12);
+}
+// clic ou glisser sur la frise : aller à cet instant
+(() => {
+  let appui = false;
+  const aller = (ev) => { const r = ap.canvas.getBoundingClientRect(); const k = (ev.clientX - r.left - frise.x0) / (frise.x1 - frise.x0); sim.t = Math.min(FIN, Math.max(T.ins, k * FIN)); };
+  ap.canvas.style.cursor = "pointer"; ap.canvas.style.touchAction = "none";
+  ap.canvas.addEventListener("pointerdown", (e) => { appui = true; ap.canvas.setPointerCapture(e.pointerId); aller(e); });
+  ap.canvas.addEventListener("pointermove", (e) => { if (appui) aller(e); });
+  ap.canvas.addEventListener("pointerup", () => { appui = false; });
+})();
+let legendePrec = "";
+function legendeJournal() {
+  const t = sim.t, p = PHASES[phaseDe(t)];
+  const qui = t < T.ext ? "Apollo 11 et 3e étage" : t < T.undock ? "Columbia et Eagle" : t < T.dock2 ? "Eagle" : t < T.jet ? "Columbia et Eagle" : "Columbia";
+  const tt = tau(t), pos = origine(t, [0, 0]), [mx, my] = lune(tt);
+  const dT = Math.hypot(pos[0], pos[1]), dL = Math.hypot(pos[0] - mx, pos[1] - my);
+  const a = origine(t + 1, [0, 0]), b = origine(t - 1, [0, 0]), dtt = tau(t + 1) - tau(t - 1);
+  let v, ref;
+  if (corpsRef(t) === "L") { const la = lune(tau(t + 1)), lb = lune(tau(t - 1)); v = Math.hypot(a[0] - la[0] - b[0] + lb[0], a[1] - la[1] - b[1] + lb[1]) / dtt; ref = "la Lune"; }
+  else { v = Math.hypot(a[0] - b[0], a[1] - b[1]) / dtt; ref = "la Terre"; }
+  const posee = t >= T.alu && t < T.lift && qui === "Eagle";
+  const lieu = posee ? "Posé sur la Lune, mer de la Tranquillité"
+    : t >= T.ei && t < T.fin ? `Altitude ${km(Math.max(0, dT - R_T))} km`
+    : dT - R_T < 40000 ? `Altitude ${km(dT - R_T)} km · Lune à ${km(dL)} km`
+    : dL - R_L < 20000 ? `Altitude ${km(dL - R_L)} km au-dessus de la Lune · Terre à ${km(dT)} km`
+    : `Terre à ${km(dT)} km · Lune à ${km(dL)} km`;
+  const vit = posee ? "" : t >= T.spl ? " · à l'arrêt sur l'océan" : ` · ${nb(v, v < 10 ? 2 : 1)} km/s par rapport à ${ref}`;
+  const html = `<h2>${p.nom}</h2><p class="spec">${dateMission(t)}</p><p>${qui} · ${lieu}${vit}</p>`;
+  if (html !== legendePrec) { ap.legende.innerHTML = html; legendePrec = html; }
+}
+
+// =====================================================================
+// Vues et animation
+// =====================================================================
+function allerVue(id) { sim.vue = id; changerMode(); S.vue(id); }
+document.addEventListener("click", (ev) => { const b = ev.target.closest?.("[data-view]"); if (b) { sim.vue = b.dataset.view; changerMode(); } }, true);
+function changerMode() {
+  const m = sim.vue === "vaisseau" ? "proche" : "monde";
+  if (m === sim.mode) return;
+  sim.mode = m;
+  monde.visible = m === "monde"; proche.visible = m === "proche";
+  S.controls.minDistance = m === "proche" ? 2 : 0.3;
+  S.controls.maxDistance = m === "proche" ? 60 : 200;
+}
+
+const _cam = new THREE.Vector3(), _l2 = [0, 0];
+let tPrec = 0;
+S.onFrame(({ dt, time }) => {
+  S.renderer.getSize(RESOLUTION);
+  const dtt = time - tPrec; tPrec = time;
+  if (dtt > 0 && sim.t < FIN) sim.t = Math.min(FIN, sim.t + dtt * rythme(sim.t));
+  const t = sim.t, tt = tau(t);
+  // curseur du temps
+  if (Math.abs(S.state.temps - t / 3600) >= 0.01) { sim.pilote = true; S.regler("temps", Math.round(t / 36) / 100); sim.pilote = false; }
+  // étape en cours : fiche et bouton d'étape
+  const ph = phaseDe(t);
+  if (ph !== sim.phase) {
+    sim.phase = ph;
+    if (!S.state.selected) S.refreshInfo();
+    let k = -1; ETAPES.forEach((e, i) => { if (t >= e.t - 60) k = i; });
+    ETAPES.forEach((e, i) => document.getElementById("r-" + e.id)?.setAttribute("aria-pressed", String(i === k)));
+  }
+  const sigma = angleSoleil(tt);
+  soleilScene.set(Math.cos(sigma), 0, -Math.sin(sigma));
+  const [mx, my] = lune(tt);
+  if (sim.mode === "monde") {
+    const a = angleAff(tt);
+    _v.set(Math.cos(sigma + a), 0, -Math.sin(sigma + a));
+    S.lumieres.principale.position.copy(_v).multiplyScalar(60);
+    S.lumieres.principale.intensity = 2.0;
+    globe.rotation.y = rotTerre(tt) + a;
+    aff(mx, my, tt, gLune.position);
+    boule.rotation.y = thL(tt) + Math.PI + a;
+    gLuneLignes.position.copy(gLune.position);
+    S.ciel.position.copy(S.camera.position); S.ciel.quaternion.setFromAxisAngle(AY, a);
+    avancerLignes(t);
+    // engins
+    columbia(t, _l2); aff(_l2[0], _l2[1], tt, mApollo.position);
+    const ech = (p) => 0.008 * p.distanceTo(S.camera.position);
+    mApollo.scale.setScalar(ech(mApollo.position));
+    mEagle.visible = eagleSepare(t);
+    if (mEagle.visible) { eagle(t, _l2); aff(_l2[0], _l2[1], tt, mEagle.position); mEagle.scale.setScalar(ech(mEagle.position)); }
+    repereEq.position.copy(posEq()); repereEq.scale.setScalar(0.0025 * repereEq.position.distanceTo(S.camera.position));
+    repereEq.visible = S.state.complete || t > T_EQ_ALLER;
+    lblApollo.el.textContent = t < T.ext ? "Apollo 11" : t < T.undock || (t >= T.dock2 && t < T.jet) ? "Columbia et Eagle" : "Columbia";
+  } else {
+    poserProche(t);
+    const o = _o;
+    const ombreT = poserDome(domeTerre, t, 0, 0, R_T, rotTerre(tt), null);
+    const ombreL = poserDome(domeLune, t, mx, my, R_L, thL(tt) + Math.PI, sitePos(t, _s));
+    // l'astre le plus proche passe devant l'autre
+    const lunePres = domeLune.userData.dist - R_L < domeTerre.userData.dist - R_T;
+    domeLune.renderOrder = lunePres ? -1 : -2; domeTerre.renderOrder = lunePres ? -2 : -1;
+    _v.copy(soleilScene).applyQuaternion(RL.qInv);
+    S.lumieres.principale.position.copy(_v).multiplyScalar(60);
+    S.lumieres.principale.intensity = ombreT || ombreL ? 0.04 : 2.6;
+    S.ciel.position.copy(S.camera.position); S.ciel.quaternion.copy(RL.qInv);
+  }
+  dessinerFrise();
+  legendeJournal();
+});
+
+S.start();
+</script>
+</body>
+</html>

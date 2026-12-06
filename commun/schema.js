@@ -62,6 +62,81 @@ export const materiaux = {
   // astre éclairé par une seule source (planète, Lune) : mat. Pour une face de nuit vraiment sombre,
   // le schéma met aussi scene.environment à null (l'environnement éclaire sinon tout l'objet).
   astre: (map) => new THREE.MeshStandardMaterial({ map, roughness: 1, metalness: 0, envMapIntensity: 0 }),
+  // feuille d'isolation dorée (étage de descente du LEM, sondes spatiales) : or métallique, satiné
+  feuilleOr: () => new THREE.MeshStandardMaterial({ color: 0xd9a441, roughness: 0.4, metalness: 0.9 }),
+  // astre vu depuis un vaisseau, du ras du sol à des centaines de milliers de km (Terre, Lune).
+  // Se pose sur une sphère d'environ 100 unités de rayon qui suit la caméra (copier sa position à chaque image),
+  // à l'intérieur du ciel étoilé : chaque pixel lance un rayon depuis la caméra et le croise avec l'astre réel,
+  // si bien que l'astre est à la bonne taille et dans la bonne direction, sans dépasser la portée de la caméra.
+  // Les objets de la scène doivent rester plus près de la caméra que cette sphère. Mettre un renderOrder négatif
+  // (le ciel avant, puis l'astre le plus lointain, puis le plus proche) pour passer avant les autres objets transparents.
+  // Uniforms à tenir à jour (repère de la scène) :
+  //  centre : centre de l'astre vu de l'origine de la scène, en rayons de l'astre · altitude : |centre| − 1, calculée à part
+  //  en double précision · rayon : rayon de l'astre en unités de la scène · soleil : direction du Soleil ·
+  //  orientation (Matrix3) : scène → repère de l'astre (longitude 0 sur +X, comme textures.terre et textures.lune) ·
+  //  local : origine de la scène par rapport à un point du sol (unités de la scène) et relief (0 à 1) : grain fin du sol, de près.
+  // o : atmosphere (couleur du limbe, ex. Terre ; absente pour la Lune) · epaisseur (de l'atmosphère, en rayons) · ambiance (nuit)
+  astreLointain: (map, o = {}) => new THREE.ShaderMaterial({
+    uniforms: {
+      carte: { value: map }, centre: { value: new THREE.Vector3(0, -2, 0) }, altitude: { value: 1 }, rayon: { value: 1 },
+      soleil: { value: new THREE.Vector3(1, 0, 0) }, orientation: { value: new THREE.Matrix3() },
+      local: { value: new THREE.Vector3() }, relief: { value: 0 },
+      couleurAtm: { value: new THREE.Color(o.atmosphere ?? 0x000000) }, atm: { value: o.atmosphere ? o.epaisseur ?? 0.02 : 0 },
+      ambiance: { value: o.ambiance ?? 0.02 },
+    },
+    vertexShader: `varying vec3 vMonde;
+      void main() { vec4 m = modelMatrix * vec4(position, 1.0); vMonde = m.xyz; gl_Position = projectionMatrix * viewMatrix * m; }`,
+    fragmentShader: `uniform sampler2D carte; uniform vec3 centre, soleil, local, couleurAtm; uniform mat3 orientation;
+      uniform float altitude, rayon, relief, atm, ambiance;
+      varying vec3 vMonde;
+      float hache(vec3 p) { p = fract(p * 0.3183099 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+      float bruit(vec3 x) {
+        vec3 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+        return mix(mix(mix(hache(i), hache(i + vec3(1, 0, 0)), f.x), mix(hache(i + vec3(0, 1, 0)), hache(i + vec3(1, 1, 0)), f.x), f.y),
+                   mix(mix(hache(i + vec3(0, 0, 1)), hache(i + vec3(1, 0, 1)), f.x), mix(hache(i + vec3(0, 1, 1)), hache(i + vec3(1, 1, 1)), f.x), f.y), f.z);
+      }
+      void main() {
+        vec3 d = normalize(vMonde - cameraPosition);
+        vec3 cam = cameraPosition / rayon;
+        vec3 C = centre - cam;                          // centre de l'astre vu de la caméra (rayons de l'astre)
+        float h = altitude - dot(cam, normalize(centre)); // altitude de la caméra, sans perte de précision
+        float b = dot(d, C), c = h * (h + 2.0), disc = b * b - c;
+        vec3 col; float a = 1.0;
+        if (disc >= 0.0 && (b > 0.0 || c < 0.0)) {
+          float t = c < 0.0 ? b + sqrt(disc) : c / (b + sqrt(disc)); // premier point touché (forme stable)
+          vec3 n = normalize(d * t - C), p = orientation * n;
+          vec2 uv = vec2(0.5 + atan(-p.z, p.x) / 6.2831853, 0.5 + asin(clamp(p.y, -1.0, 1.0)) / 3.1415927);
+          // pas de couture à la longitude 180° : dérivées prises sur la coordonnée la plus continue
+          vec2 dx = dFdx(uv), dy = dFdy(uv);
+          float u2 = fract(uv.x + 0.5), dx2 = dFdx(u2), dy2 = dFdy(u2);
+          if (abs(dx2) + abs(dy2) < abs(dx.x) + abs(dy.x)) { dx.x = dx2; dy.x = dy2; }
+          vec3 alb = textureGrad(carte, uv, dx, dy).rgb;
+          if (relief > 0.0) {
+            float dist = t * rayon;
+            vec3 g = local + cameraPosition + d * dist;
+            float grain = (bruit(g / 1.7) - 0.5) * 0.18 + (bruit(g / 7.0) - 0.5) * 0.34 + (bruit(g / 45.0) - 0.5) * 0.3;
+            alb *= 1.0 + grain * relief * (1.0 - smoothstep(120.0, 2500.0, dist));
+          }
+          float lum = max(dot(n, soleil), 0.0);
+          col = alb * (ambiance + 1.3 * lum);
+          if (atm > 0.0) {
+            float bord = pow(1.0 - max(dot(n, -d), 0.0), 3.0);
+            col = mix(col, couleurAtm * (0.1 + lum), 0.7 * bord * smoothstep(-0.25, 0.3, dot(n, soleil)));
+          }
+        } else {
+          if (atm <= 0.0 || b <= 0.0) discard;
+          float q = sqrt(max(1.0 - disc, 0.0));          // distance du rayon au centre (rayons de l'astre)
+          float g = 1.0 - smoothstep(1.0, 1.0 + atm, q);
+          a = g * g * 0.85 * smoothstep(-0.3, 0.4, dot(normalize(d * b - C), soleil));
+          if (a < 0.004) discard;
+          col = couleurAtm;
+        }
+        gl_FragColor = vec4(col, a);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, side: THREE.BackSide,
+  }),
   // noir absolu qui ne renvoie aucune lumière (horizon d'un trou noir) : seule la surbrillance de sélection le révèle
   vide: () => new THREE.MeshStandardMaterial({ color: 0x000000, roughness: 1, metalness: 0, envMapIntensity: 0 }),
   // objet lumineux par lui-même (Soleil, repère toujours visible) : insensible à l'éclairage
