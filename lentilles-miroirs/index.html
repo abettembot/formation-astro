@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Lentilles et miroirs</title>
+<meta name="description" content="Banc d'optique 3D interactif : lentille convergente, divergente, doublet achromatique, miroir plan et miroir concave. Foyers, focale, vergence en dioptries, image réelle ou virtuelle, loupe.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeX, mesh, legende, faisceau, lentille, objectifLunette } from "../commun/schema.js";
+
+// ---------- Échelle : 1 unité = 25 mm, le long de l'axe comme en hauteur ----------
+// Les angles des rayons sont donc exacts. Seules les épaisseurs et les courbures des lentilles sont exagérées.
+// Les éléments sont idéaux (optique de Gauss) : tous les rayons issus d'un point passent par son image.
+// L'élément est en x = 0, la lumière arrive de la gauche (x < 0).
+const U = 25;                    // mm par unité
+const DIAM = 50, R = DIAM / 2 / U; // élément de 50 mm de diamètre (R = 1)
+const H_OBJ = 12.5 / U;          // hauteur de l'objet (12,5 mm)
+const P_INF = 650;               // curseur « Objet » : 650 mm = à l'infini (étoile)
+const RAIL = -2.0;               // dessus du banc
+const T_MIR = 0.15;              // épaisseur des miroirs
+// Doublet : verres crown BK7 (ν = 64,2) et flint F2 (ν = 36,4). Achromatisme : V_c/ν_c + V_f/ν_f = 0.
+const NU_C = 64.2, NU_F = 36.4;
+// Crown seul : focale par couleur (indices BK7 : F 486 nm 1,5224 · d 588 nm 1,5168 · C 656 nm 1,5143), écarts agrandis EXAG fois.
+const EXAG = 8;
+const COUL_CROWN = [
+  { c: COULEURS.bleu, k: 0.5168 / 0.5224 },
+  { c: COULEURS.vert, k: 1 },
+  { c: COULEURS.rouge, k: 0.5168 / 0.5143 },
+];
+
+const ELEMENTS = {
+  conv:    { bouton: "Convergente", nom: "Lentille convergente" },
+  div:     { bouton: "Divergente", nom: "Lentille divergente" },
+  doublet: { bouton: "Doublet", nom: "Doublet achromatique" },
+  plan:    { bouton: "Miroir plan", nom: "Miroir plan", miroir: true },
+  concave: { bouton: "Miroir concave", nom: "Miroir concave", miroir: true },
+};
+let type = "conv", fmm = 100, pmm = Infinity, inc = 30;
+let cadre = { cx: 0, span: 30 };
+let vueCourante = "iso";
+// écran étroit (téléphone) : le banc est très allongé, on recule davantage
+const etroit = () => (innerWidth < 760 ? 1.5 : 1);
+
+// ---------- Nombres à la française ----------
+const nb = (x, d = 2) => String(+x.toFixed(d)).replace(".", ",").replace("-", "−");
+const sg = (x, d = 2) => (x > 0 ? "+" : "") + nb(x, d);
+const mm = (x) => `${nb(x, 0)} mm`;
+const miroir = () => !!ELEMENTS[type].miroir;
+const lentilleConv = () => type === "conv" || type === "doublet";
+const sansFlint = () => type === "doublet" && S.state.sansFlint;
+const fCrown = () => fmm * (NU_C - NU_F) / NU_C;
+const fFlint = () => -fmm * (NU_C - NU_F) / NU_F;
+/** Focale effective (mm, négative si divergente, Infinity pour le miroir plan). */
+function fEff() {
+  if (type === "plan") return Infinity;
+  if (type === "div") return -fmm;
+  if (sansFlint()) return fCrown();
+  return fmm;
+}
+const vergence = (f) => 1000 / f;
+/** Image d'un objet à pmm : p′ (mm, compté positivement du côté où repart la lumière) et grandissement. */
+function image() {
+  const f = fEff(), p = pmm;
+  if (!isFinite(p)) return { inf: true };
+  if (!isFinite(f)) return { pp: -p, g: 1 };
+  if (Math.abs(p - f) < 0.5) return { pp: Infinity, g: Infinity };
+  const pp = p * f / (p - f);
+  return { pp, g: -pp / p };
+}
+
+const S = createSchema({
+  surtitre: "Support de formation · Optique",
+  titre: "Lentilles et miroirs",
+  sousTitre: "Exemple : lentille convergente Ø 50 mm · f = 100 mm · f/2",
+  distanceMin: 2,
+  distanceMax: 110,
+  commandes: [
+    { type: "raccourcis", id: "elements", label: "Élément", boutons: Object.entries(ELEMENTS).map(([id, e]) => ({ id, label: e.bouton, onClick: () => choisir(id) })) },
+    { type: "curseur", id: "focale", label: "Focale", min: 50, max: 300, pas: 5, valeur: 100,
+      format: (v) => (type === "div" ? `−${v} mm` : `${v} mm`), onInput: (v) => { fmm = v; maj(); } },
+    { type: "curseur", id: "incidence", label: "Incidence", min: 0, max: 60, pas: 1, valeur: 30,
+      format: (v) => `${v}°`, onInput: (v) => { inc = v; maj(); } },
+    { type: "curseur", id: "objet", label: "Objet", min: -P_INF, max: -25, pas: 5, valeur: -P_INF, retour: "Revenir à l'étoile",
+      format: (v) => (v <= -P_INF ? "∞ (étoile)" : `${-v} mm`), onInput: (v) => { pmm = v <= -P_INF ? Infinity : -v; maj(); } },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+    { type: "bascule", id: "speciaux", label: "Rayons particuliers", actif: true, onChange: () => maj() },
+    { type: "bascule", id: "prolong", label: "Prolongements", actif: true },
+    { type: "bascule", id: "sansFlint", label: "Sans le flint", actif: false, onChange: () => { maj(); recadrer(); } },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => [cadre.cx + 0.12 * cadre.span, (0.34 * cadre.span + 2) * etroit(), (0.82 * cadre.span + 3) * etroit()], cible: () => [cadre.cx, -0.5, 0] },
+    { id: "profil", label: "Profil", pos: () => [cadre.cx, 0.2, (1.02 * cadre.span + 3) * etroit()], cible: () => [cadre.cx, -0.3, 0] },
+    { id: "face", label: "Face à l'élément", pos: [-6.5, 1.3, 2.4], cible: [0, -0.2, 0] },
+  ],
+  intro: () => `
+    <div class="eyebrow">Les bases de l'optique</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "La lumière arrive de l'objet. D'une étoile, très lointaine, les rayons arrivent parallèles entre eux." },
+      { couleur: COULEURS.ambre, texte: "La lentille dévie la lumière en la traversant (réfraction), le miroir la renvoie (réflexion). Les pointillés prolongent les rayons vers l'arrière." },
+      { couleur: COULEURS.orange, texte: "Les rayons particuliers suffisent à construire l'image d'un objet proche : parallèle à l'axe, par le centre, par un foyer." },
+      { couleur: COULEURS.corail, texte: "L'image est réelle là où les rayons se croisent vraiment, virtuelle là où seuls leurs prolongements se croisent." },
+    ])}
+    <p><strong>${ELEMENTS[type].nom}.</strong> ${BILANS[type]()}</p>
+    <p class="spec">${ligneChiffres()}</p>
+    <p>${situation()}</p>
+    ${loupe()}
+    <p>${RENVOIS[type]}</p>
+    <p class="spec">Banc gradué tous les 25 mm · vergence V = 1/f, f en mètres, en dioptries (δ) · déplacez l'objet avec le curseur « Objet ».</p>`,
+});
+const sousTitre = document.querySelector("#panel header p");
+
+// ---------- Textes ----------
+const BILANS = {
+  conv: () => "Plus épaisse au centre qu'au bord, elle fait converger la lumière. Les rayons d'une étoile se croisent en un point réel, le foyer F′ : on peut y placer un écran ou un capteur.",
+  div: () => "Plus mince au centre qu'au bord, elle fait diverger la lumière. Les rayons semblent venir d'un point situé devant elle : son foyer F′ est virtuel.",
+  doublet: () => "Deux lentilles collées : une convergente en verre crown, une divergente en verre flint. Leurs vergences s'additionnent et leurs défauts de couleur se compensent : toutes les couleurs ont le même foyer. Essayez « Sans le flint ».",
+  plan: () => "Il renvoie la lumière sans la concentrer : l'angle de réflexion est égal à l'angle d'incidence, tous deux mesurés depuis la normale.",
+  concave: () => "Creux comme une cuillère, il renvoie la lumière vers l'avant en la faisant converger : son foyer F est réel, à mi-chemin entre le miroir et son centre de courbure C.",
+};
+const RENVOIS = {
+  conv: `L'objectif d'une <a class="voir" href="../lunette-astronomique/">lunette astronomique</a> est une lentille convergente, en pratique un doublet.`,
+  div: `Une lentille divergente placée avant le foyer allonge la focale : c'est la <a class="voir" href="../barlow-reducteur/">lentille de Barlow</a>.`,
+  doublet: `Pour aller plus loin : <a class="voir" href="../chromatisme-objectifs/">Chromatisme des objectifs</a> (doublet ED, triplet apochromatique).`,
+  plan: `Dans un <a class="voir" href="../telescope-newton/">télescope de Newton</a>, le miroir secondaire, plan et incliné à 45°, renvoie la lumière sur le côté du tube.`,
+  concave: `Le miroir primaire d'un <a class="voir" href="../telescope-newton/">télescope de Newton</a> est concave, mais parabolique : une sphère très ouverte ne renvoie pas tous les rayons exactement au même point (aberration de sphéricité).`,
+};
+function ligneChiffres() {
+  const f = fmm, V = vergence(f), FD = nb(f / DIAM, 1);
+  switch (type) {
+    case "conv": return `f = ${mm(f)} · V = ${sg(V)} δ · D = ${DIAM} mm · F/D = ${FD}`;
+    case "div": return `f = ${mm(-f)} · V = ${sg(-V)} δ · D = ${DIAM} mm`;
+    case "doublet": return sansFlint()
+      ? `Crown seul : f = ${mm(fCrown())} · V = ${sg(vergence(fCrown()))} δ · F/D = ${nb(fCrown() / DIAM, 1)}`
+      : `f = ${mm(f)} · V = ${sg(V)} δ = crown ${sg(vergence(fCrown()))} δ + flint ${sg(vergence(fFlint()))} δ · F/D = ${FD}`;
+    case "concave": return `R = ${mm(2 * f)} · f = R/2 = ${mm(f)} · V = ${sg(V)} δ · D = ${DIAM} mm · F/D = ${FD}`;
+    default: return isFinite(pmm)
+      ? `Objet à ${mm(pmm)} devant le miroir → image à ${mm(pmm)} derrière · même taille`
+      : `i = ${inc}° · r = ${inc}° · déviation = 180° − 2i = ${180 - 2 * inc}°`;
+  }
+}
+const COTE = () => (miroir() ? { reel: "devant le miroir", virt: "derrière le miroir", voir: "dans le miroir" }
+  : { reel: "derrière la lentille", virt: "devant la lentille, du côté de l'objet", voir: "à travers la lentille" });
+function taille(g) {
+  const a = Math.abs(g);
+  return a > 1.02 ? `agrandie ${nb(a, 2)} fois` : a < 0.98 ? `réduite (× ${nb(a, 2)})` : "de même taille";
+}
+function situation() {
+  const f = fEff(), im = image(), c = COTE();
+  if (im.inf) {
+    switch (type) {
+      case "conv": return `Objet à l'infini (une étoile) : les rayons convergent au foyer F′, à ${mm(f)} derrière la lentille. C'est là que se forme l'image de l'étoile.`;
+      case "div": return `Objet à l'infini : les rayons ressortent en s'écartant, comme s'ils venaient de F′, à ${mm(-f)} devant la lentille. Aucun écran ne peut recueillir cette image : elle est virtuelle.`;
+      case "doublet": return sansFlint()
+        ? `Sans le flint, le crown seul converge plus court (${mm(f)}) et chaque couleur a son foyer : le bleu avant le rouge. L'écart réel est de ${nb(fCrown() * (COUL_CROWN[2].k - COUL_CROWN[0].k), 1)} mm (agrandi ${EXAG} fois sur le schéma).`
+        : `Objet à l'infini : le bleu, le vert et le rouge convergent au même foyer F′, à ${mm(f)} derrière le doublet.`;
+      case "concave": return `Objet à l'infini : après réflexion, les rayons se concentrent au foyer F, à ${mm(f)} devant le miroir, à mi-chemin du centre C (${mm(2 * f)}).`;
+      default: return `Les rayons repartent parallèles entre eux : le miroir plan change la direction de la lumière sans la concentrer. Angle de réflexion r = angle d'incidence i = ${inc}°.`;
+    }
+  }
+  if (!isFinite(im.pp)) return miroir()
+    ? `Objet au foyer : les rayons repartent parallèles, l'image est rejetée à l'infini. C'est le principe du phare.`
+    : `Objet au foyer : les rayons ressortent parallèles, l'image est rejetée à l'infini. C'est le réglage d'un oculaire : l'œil observe sans effort d'accommodation.`;
+  const hors = !imageVisible(im) ? " (hors du schéma)" : "";
+  if (type === "plan") return `Objet à ${mm(pmm)} : image virtuelle, droite, de même taille, à ${mm(pmm)} derrière le miroir. On la voit dans le miroir, mais aucun écran ne peut la recueillir.`;
+  if (im.pp > 0) return `Objet à ${mm(pmm)} → image réelle à ${mm(im.pp)} ${c.reel}${hors}, renversée, ${taille(im.g)}. Un écran posé à cet endroit la recueille.`;
+  return `Objet à ${mm(pmm)} → image virtuelle à ${mm(-im.pp)} ${c.virt}${hors}, droite, ${taille(im.g)}. On la voit ${c.voir}, mais aucun écran ne peut la recueillir.`;
+}
+function loupe() {
+  if (!lentilleConv() || !isFinite(pmm) || pmm >= fEff()) return "";
+  const f = fEff();
+  return `<p>C'est la <strong>loupe</strong> : l'œil placé juste derrière la lentille voit l'objet agrandi. Grossissement commercial G = 250 mm ÷ f = ${nb(250 / f, 2)}×. Un <a class="voir" href="../oculaires/">oculaire</a> fonctionne de la même façon.</p>`;
+}
+
+// ---------- Banc d'optique ----------
+const banc = S.part("banc", "Banc d'optique", {
+  ancre: [-6, RAIL + 0.1, 0.3],
+  texte: "Rail sur lequel on fixe l'objet, la lentille ou le miroir, puis un écran, pour mesurer leurs distances. Pour mesurer une focale, on cherche la position de l'écran où l'image d'un objet très lointain est nette : elle est à la distance f.",
+  chiffres: "Graduations tous les 25 mm · éléments de 50 mm de diamètre",
+});
+{
+  const X0 = -28, X1 = 34;
+  S.add(banc, mesh(new THREE.BoxGeometry(X1 - X0, 0.18, 0.5), M.alu(), (X0 + X1) / 2, RAIL - 0.09, 0));
+  for (let x = X0 + 1; x < X1; x++) {
+    const l = x % 4 === 0 ? 0.36 : x % 2 === 0 ? 0.24 : 0.14;
+    S.add(banc, mesh(new THREE.BoxGeometry(0.035, 0.012, l), M.noir(), x, RAIL + 0.006, 0.25 - l / 2));
+  }
+  // support de l'élément (cavalier, tige, fourche)
+  S.add(banc, mesh(new THREE.BoxGeometry(0.6, 0.16, 0.7), M.noir(), 0.05, RAIL + 0.08, 0));
+  S.add(banc, mesh(new THREE.CylinderGeometry(0.06, 0.06, -R - 0.1 - RAIL, 16), M.alu(), 0.05, (RAIL - R - 0.1) / 2, 0));
+  S.add(banc, mesh(new THREE.BoxGeometry(0.34, 0.08, 0.18), M.noir(), 0.05, -R - 0.08, 0));
+}
+
+// ---------- Axe optique ----------
+const axe = S.part("axe", "Axe optique", {
+  ancre: [8, -0.25, 0],
+  texte: "Droite qui passe par le centre de l'élément et lui est perpendiculaire. Dans un instrument, tous les éléments sont centrés sur le même axe : c'est le but de la collimation. Un rayon qui suit l'axe n'est jamais dévié.",
+  chiffres: "Ici : l'axe du banc, à 50 mm au-dessus du rail",
+});
+S.add(axe, mesh(axeX(new THREE.CylinderGeometry(0.012, 0.012, 62, 8)), M.lumineux(0x8b9ab0, 0.45), 3));
+
+// ---------- L'élément optique (lentille ou miroir, reconstruit à chaque changement) ----------
+const elem = S.part("elem", "Élément", { etiquette: false, ancre: [0, R + 0.3, 0] });
+const crown = S.part("crown", "Lentille crown", { etiquette: false, ancre: [-0.15, R + 0.3, 0] });
+const flint = S.part("flint", "Lentille flint", { etiquette: false, ancre: [0.15, -R - 0.42, 0] });
+for (const p of [elem, crown, flint]) {
+  p.lbl = S.label("", () => p.group.localToWorld(p.ancre.clone()), { partId: p.id, visible: () => p.group.visible && p.group.children.length > 0 });
+}
+function construire() {
+  for (const p of [elem, crown, flint]) S.viderElement(p);
+  const s = Math.min(0.7, 36 / fmm); // flèche des faces (exagérée)
+  if (type === "conv") S.add(elem, lentille(R, s + 0.03, 2 * s + 0.06, s, s));
+  else if (type === "div") S.add(elem, lentille(R, 0.03, 0.06, -s, -s));
+  else if (type === "doublet") {
+    // la fabrique est prévue pour une lumière venant de +X : on retourne l'objectif (crown devant, côté lumière)
+    objectifLunette("achro", R, 0).forEach((l, i) => {
+      const m = lentille(R, l.xv, l.t, l.sf, l.sb);
+      m.scale.x = -1;
+      S.add(i === 0 ? crown : flint, m);
+    });
+  } else if (type === "plan") {
+    S.add(elem, mesh(axeX(new THREE.CylinderGeometry(R, R, T_MIR, 64)), M.miroir(), T_MIR / 2));
+  } else {
+    const Rc = 2 * fmm / U, pts = [];
+    for (let i = 0; i <= 24; i++) { const r = Math.max(0.001, (i / 24) * R); pts.push(new THREE.Vector2(r, -(Rc - Math.sqrt(Rc * Rc - r * r)))); }
+    pts.push(new THREE.Vector2(R, T_MIR), new THREE.Vector2(0.001, T_MIR));
+    const g = new THREE.LatheGeometry(pts, 72);
+    g.rotateZ(-Math.PI / 2);
+    const m = S.add(elem, mesh(g, M.miroir()));
+    m.material.side = THREE.DoubleSide;
+  }
+  if (miroir()) S.add(elem, mesh(axeX(new THREE.CylinderGeometry(R + 0.01, R + 0.01, T_MIR * 0.9, 64, 1, true)), M.verre(), T_MIR / 2));
+}
+const FICHES = {
+  conv: () => ({
+    texte: "Lentille plus épaisse au centre qu'au bord. Elle dévie les rayons vers l'axe, d'autant plus qu'ils passent loin du centre : les rayons parallèles d'une étoile se rejoignent au foyer F′. Un rayon qui passe par le centre n'est pas dévié. Plus la lentille est bombée, plus sa focale f est courte et sa vergence V = 1/f grande.",
+    chiffres: `f = ${mm(fmm)} · V = ${sg(vergence(fmm))} δ · F/D = ${nb(fmm / DIAM, 1)} · objectif d'une lunette 80/600 : +1,67 δ · loupe de 50 mm : +20 δ`,
+  }),
+  div: () => ({
+    texte: "Lentille plus mince au centre qu'au bord. Elle écarte les rayons de l'axe : ils semblent venir d'un foyer F′ virtuel, situé devant elle. Sa focale et sa vergence sont négatives. Placée avant le foyer d'un instrument, elle allonge la focale : c'est le principe de la lentille de Barlow.",
+    chiffres: `f = ${mm(-fmm)} · V = ${sg(-vergence(fmm))} δ · lentille d'une Barlow : f de l'ordre de −100 mm, soit −10 δ`,
+  }),
+  plan: () => ({
+    texte: "Surface plane qui réfléchit la lumière. Le rayon réfléchi fait avec la normale le même angle que le rayon incident : i = r. Il ne concentre pas la lumière : l'image d'un objet est virtuelle, droite, de même taille, symétrique de l'objet par rapport au miroir.",
+    chiffres: `i = r = ${inc}° · déviation ${180 - 2 * inc}° · secondaire d'un Newton : i = 45°, déviation 90°`,
+  }),
+  concave: () => ({
+    texte: "Miroir creux, en calotte de sphère, aluminé sur sa face avant. Il fait converger la lumière comme une lentille convergente, mais en la renvoyant vers l'avant. Son foyer F est à mi-distance entre le miroir et son centre de courbure C : f = R/2. Un miroir n'a pas de chromatisme : toutes les couleurs sont réfléchies de la même façon.",
+    chiffres: `R = ${mm(2 * fmm)} · f = ${mm(fmm)} · V = ${sg(vergence(fmm))} δ · F/D = ${nb(fmm / DIAM, 1)} · primaire d'un Newton 200/1000 : R = 2000 mm, f/5`,
+  }),
+};
+function majFichesElement() {
+  if (type === "doublet") {
+    crown.nom = "Lentille crown"; crown.lbl.el.textContent = "Crown";
+    crown.texte = "Lentille convergente en verre crown, peu dispersif. Elle fait la plus grande partie de la convergence. Seule, elle donnerait un foyer différent pour chaque couleur : le bleu plus près que le rouge.";
+    crown.chiffres = `f = ${mm(fCrown())} · V = ${sg(vergence(fCrown()))} δ · verre type BK7 : n ≈ 1,52, constringence ν ≈ 64 (plus ν est grand, moins le verre disperse)`;
+    flint.nom = "Lentille flint"; flint.lbl.el.textContent = "Flint";
+    flint.texte = "Lentille divergente en verre flint, plus dispersif. Elle reprend une partie de la convergence, mais disperse les couleurs en sens inverse du crown : le rouge et le bleu retrouvent le même foyer. Les vergences s'additionnent : V = V crown + V flint.";
+    flint.chiffres = `f = ${mm(fFlint())} · V = ${sg(vergence(fFlint()))} δ · verre type F2 : n ≈ 1,62, ν ≈ 36 · doublet : ${sg(vergence(fmm))} δ`;
+  } else {
+    const fi = FICHES[type]();
+    elem.nom = ELEMENTS[type].nom; elem.lbl.el.textContent = elem.nom;
+    elem.texte = fi.texte; elem.chiffres = fi.chiffres;
+    elem.ancre.set(miroir() ? T_MIR / 2 : 0, R + 0.3, 0);
+  }
+}
+
+// ---------- Foyers et centre de courbure ----------
+function point(id, nom) {
+  const p = S.part(id, nom, { etiquette: false });
+  S.add(p, mesh(new THREE.SphereGeometry(0.07, 16, 12), M.lumineux(0xe8eef6)));
+  S.add(p, mesh(new THREE.CylinderGeometry(0.008, 0.008, 0.36, 6), M.lumineux(0xe8eef6, 0.6)));
+  p.lbl = S.label("", () => p.group.children[0].position.clone().add(new THREE.Vector3(0, -0.22, 0)), { partId: id, visible: () => p.group.visible });
+  p.placer = (x) => p.group.children.forEach((m) => m.position.set(x, 0, 0));
+  return p;
+}
+const pFi = point("fimage", "Foyer image F′");
+const pFo = point("fobjet", "Foyer objet F");
+const pC = point("centre", "Centre de courbure C");
+function majPoints() {
+  const f = fEff() / U;
+  pFi.group.visible = type !== "plan";
+  pFo.group.visible = !miroir();
+  pC.group.visible = type === "concave";
+  if (type === "concave") {
+    pFi.placer(-f); pFi.nom = "Foyer F"; pFi.lbl.el.textContent = "F";
+    pFi.texte = "Point où se croisent, après réflexion, les rayons arrivés parallèles à l'axe : ceux d'une étoile. Il est à mi-distance entre le miroir et le centre C : f = R/2. C'est là qu'on place l'oculaire ou le capteur (après un miroir secondaire dans un Newton).";
+    pFi.chiffres = `f = ${mm(fmm)} devant le miroir`;
+    pC.placer(-2 * f); pC.lbl.el.textContent = "C";
+    pC.texte = "Centre de la sphère dont le miroir est une calotte. Un rayon qui passe par C frappe le miroir perpendiculairement et revient sur lui-même. Un objet placé en C donne une image renversée, de même taille, au même endroit.";
+    pC.chiffres = `Rayon de courbure R = ${mm(2 * fmm)} = 2 f`;
+    return;
+  }
+  pFi.nom = "Foyer image F′"; pFi.lbl.el.textContent = "F′"; pFi.placer(f);
+  pFo.lbl.el.textContent = "F"; pFo.placer(-f);
+  if (type === "div") {
+    pFi.texte = "Point d'où semblent venir, après la lentille, les rayons arrivés parallèles à l'axe. Il est devant la lentille, du côté de la lumière : c'est un foyer virtuel, aucune lumière n'y passe vraiment.";
+    pFi.chiffres = `f = ${mm(-fmm)} (négative : foyer image devant la lentille)`;
+    pFo.texte = "Foyer objet, symétrique de F′ par rapport à la lentille, donc derrière elle. Un rayon qui se dirige vers F ressort parallèle à l'axe.";
+    pFo.chiffres = `À ${mm(fmm)} derrière la lentille`;
+  } else {
+    pFi.texte = "Point où se croisent, après la lentille, les rayons arrivés parallèles à l'axe : ceux d'une étoile. Sa distance à la lentille est la focale f. C'est là que se forme l'image du ciel et qu'on place l'oculaire ou le capteur.";
+    pFi.chiffres = `f = ${mm(fEff())} derrière la lentille${sansFlint() ? " (crown seul, couleur verte)" : ""}`;
+    pFo.texte = "Foyer objet, symétrique de F′ par rapport à la lentille. Un rayon qui passe par F ressort parallèle à l'axe. Un objet placé en F donne une image rejetée à l'infini : c'est ainsi qu'on règle un oculaire.";
+    pFo.chiffres = `À ${mm(fEff())} devant la lentille`;
+  }
+}
+
+// ---------- Objet et image (flèches) ----------
+function fleche(mat) {
+  const g = new THREE.Group();
+  g.add(mesh(new THREE.CylinderGeometry(0.035, 0.035, 0.72, 12), mat, 0, 0.36, 0));
+  g.add(mesh(new THREE.ConeGeometry(0.1, 0.28, 16), mat, 0, 0.86, 0));
+  return g;
+}
+const objet = S.part("objet", "Objet AB", {
+  texte: "Petite flèche lumineuse posée sur l'axe. Chacun de ses points envoie de la lumière dans toutes les directions ; les rayons qui passent par l'élément forment l'image de ce point. Déplacez-la avec le curseur « Objet ».",
+});
+const flObjet = S.add(objet, fleche(M.lumineux(COULEURS.etoile)));
+flObjet.scale.y = H_OBJ;
+const piedObjet = S.add(objet, mesh(new THREE.CylinderGeometry(0.03, 0.03, -RAIL, 8), M.noir(), 0, RAIL / 2, 0));
+const imageP = S.part("image", "Image A′B′", { etiquette: false });
+imageP.lbl = S.label("Image A′B′", () => imageP.ancre.clone(), { partId: "image", visible: () => imageP.group.visible });
+const matImage = M.lumineux(COULEURS.corail, 0.9);
+const flImage = S.add(imageP, fleche(matImage));
+const imageVisible = (im) => isFinite(im.pp) && Math.abs(im.pp / U) < 34 && Math.abs(im.g * H_OBJ) < 6;
+
+// ---------- Normale du miroir plan (tirets) et angles ----------
+const normale = S.part("normale", "Normale", {
+  ancre: [-3.1, 0.12, 0],
+  texte: "Droite perpendiculaire au miroir, au point où arrive le rayon. Les angles d'incidence i et de réflexion r se mesurent depuis elle, pas depuis la surface du miroir. Un rayon qui arrive le long de la normale repart sur lui-même.",
+  chiffres: "Loi de la réflexion : i = r, le rayon réfléchi reste dans le plan formé par le rayon incident et la normale",
+});
+for (let k = 0; k < 9; k++) S.add(normale, mesh(axeX(new THREE.CylinderGeometry(0.014, 0.014, 0.2, 6)), M.lumineux(0xe8eef6, 0.85), -0.15 - k * 0.35));
+const angles = new THREE.Group();
+S.scene.add(angles);
+const arcI = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: COULEURS.etoile, transparent: true, opacity: 0.8 }));
+const arcR = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: COULEURS.ambre, transparent: true, opacity: 0.8 }));
+angles.add(arcI, arcR);
+const RA = 1.5;
+function arc(ligne, signe) {
+  const pts = [], a = inc * Math.PI / 180;
+  for (let k = 0; k <= 24; k++) { const t = a * k / 24; pts.push(new THREE.Vector3(-RA * Math.cos(t), signe * RA * Math.sin(t), 0)); }
+  ligne.geometry.dispose(); ligne.geometry = new THREE.BufferGeometry().setFromPoints(pts);
+}
+const posAngle = (signe) => { const a = Math.max(inc, 8) * Math.PI / 360, r = RA + 0.75; return new THREE.Vector3(-r * Math.cos(a), signe * r * Math.sin(a) - 0.1, 0); };
+const lblI = S.label("", () => posAngle(1), { lumiere: true, visible: () => angles.visible });
+const lblR = S.label("", () => posAngle(-1), { lumiere: true, visible: () => angles.visible });
+
+// ---------- Rayons ----------
+const fan = faisceau(0.42, 0.3, 220);
+const spec = faisceau(0.9, 0.38, 64);
+S.scene.add(fan.group, spec.group);
+const tirets = (couleur, op) => new THREE.LineSegments(new THREE.BufferGeometry(),
+  new THREE.LineDashedMaterial({ color: couleur, dashSize: 0.16, gapSize: 0.12, transparent: true, opacity: op, depthWrite: false }));
+const dashFan = tirets(COULEURS.ambre, 0.5), dashSpec = tirets(COULEURS.corail, 0.75);
+S.scene.add(dashFan, dashSpec);
+function poserTirets(obj, segs) {
+  const pos = [];
+  for (const [a, b] of segs) pos.push(...a, ...b);
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  obj.geometry.dispose(); obj.geometry = g;
+  obj.computeLineDistances();
+}
+/** Flèche (abscisse x) du miroir concave au point de hauteur (y, z). */
+function fleche3(y, z) {
+  if (type !== "concave") return 0;
+  const Rc = 2 * fmm / U;
+  return -(Rc - Math.sqrt(Math.max(0, Rc * Rc - y * y - z * z)));
+}
+/** Point du trajet après l'élément, à l'abscisse « dépliée » xs (> 0 dans le sens où repart la lumière). */
+function apres(H, u, xs) {
+  const y = H[1] + u[0] * xs, z = H[2] + u[1] * xs;
+  return miroir() ? [H[0] - xs, y, z] : [xs, y, z];
+}
+/** Trace un rayon : de « depart » jusqu'à l'élément en (y, z), puis sur une longueur Lout.
+ *  Élément idéal de focale fu (unités) : pentes sortantes u′ = u − h/f. virt : abscisse dépliée où prolonger en pointillés. */
+function rayon(depart, y, z, fu, Lout, virt, cols, aim) {
+  const uy = (y - depart[1]) / -depart[0], uz = (z - depart[2]) / -depart[0];
+  const k = isFinite(fu) ? 1 / fu : 0;
+  const u = [uy - y * k, uz - z * k];
+  const H = [fleche3(y, z), y, z];
+  const r = { pts: [depart, H, apres(H, u, Lout)], cols, dash: [] };
+  if (virt != null) r.dash.push([H, apres(H, u, Math.max(virt, -34))]);
+  if (aim) { // rayon particulier visant un foyer ou C situé hors du trajet réel : prolongement de l'incident
+    if (aim[0] < depart[0]) r.dash.push([aim, depart]);
+    else if (aim[0] > H[0]) r.dash.push([H, aim]);
+  }
+  return r;
+}
+let lumVisible = false;
+function poserRayons() {
+  const f = fEff(), fu = f / U, im = image(), fanR = [], specR = [];
+  const xsVals = [];
+  if (im.inf) {
+    if (type === "plan") {
+      const t = Math.tan(inc * Math.PI / 180), Lx = 9 * Math.cos(inc * Math.PI / 180);
+      for (const [y, z] of [[-0.8, 0], [-0.4, 0], [0, 0], [0.4, 0], [0.8, 0], [0, 0.6], [0, -0.6]]) {
+        fanR.push(rayon([-Lx, y + t * Lx, z], y, z, Infinity, Lx, null, [COULEURS.etoile, COULEURS.ambre]));
+      }
+    } else {
+      const L0 = type === "concave" ? Math.max(10, 2 * fu + 3) : Math.min(14, Math.max(8, 1.2 * Math.abs(fu) + 4));
+      const Lout = type === "div" ? Math.min(20, Math.max(6, 1.3 * -fu)) : Math.min(30, Math.max(6, 1.5 * fu));
+      const virt = type === "div" ? fu : null;
+      const H = [[0.9, 0], [0.6, 0], [0.3, 0], [0, 0], [-0.3, 0], [-0.6, 0], [-0.9, 0], [0, 0.6], [0, -0.6], [0, 0.9], [0, -0.9]];
+      if (sansFlint()) {
+        for (const c of COUL_CROWN) {
+          const fc = (fCrown() * (1 + (c.k - 1) * EXAG)) / U;
+          for (const [y, z] of H) fanR.push(rayon([-L0, y, z], y, z, fc, Math.min(30, 1.5 * fc), null, [COULEURS.etoile, c.c]));
+        }
+      } else for (const [y, z] of H) fanR.push(rayon([-L0, y, z], y, z, fu, Lout, virt, [COULEURS.etoile, COULEURS.ambre]));
+    }
+  } else {
+    const p = pmm / U, B = [-p, H_OBJ, 0];
+    let Lout = 12, virt = null;
+    if (isFinite(im.pp) && im.pp > 0) Lout = Math.min(im.pp / U + 4, 34);
+    else if (isFinite(im.pp)) virt = im.pp / U;
+    for (let k = 0; k < 7; k++) {
+      const y = -0.85 + k * 0.85 / 3;
+      fanR.push(rayon(B, y, 0, fu, Lout, virt, [COULEURS.etoile, COULEURS.ambre]));
+    }
+    // rayons particuliers : parallèle à l'axe, par le centre (ou le sommet), par F, par C
+    const vises = type === "concave" ? ["par", "C", "F"] : type === "plan" ? ["par", "centre"] : ["par", "centre", "F"];
+    for (const v of vises) {
+      let y, aim = null;
+      if (v === "par") y = H_OBJ;
+      else {
+        const ax = v === "centre" ? 0 : v === "F" ? -fu : -2 * fu;
+        if (Math.abs(ax + p) < 1e-3) continue;      // objet sur le point visé : rayon indéfini
+        y = H_OBJ - H_OBJ * p / (ax + p);
+        if (v !== "centre") aim = [ax, 0, 0];
+      }
+      if (Math.abs(y) > R) continue;                // le rayon passerait à côté de l'élément
+      specR.push(rayon(B, y, 0, fu, Lout, virt, [COULEURS.orange, COULEURS.corail], aim));
+    }
+  }
+  fan.poser(fanR); spec.poser(specR);
+  poserTirets(dashFan, fanR.flatMap((r) => r.dash));
+  poserTirets(dashSpec, specR.flatMap((r) => r.dash));
+  // cadrage : étendue de tout ce qui est tracé
+  for (const r of [...fanR, ...specR]) { for (const q of r.pts) xsVals.push(q[0]); for (const d of r.dash) xsVals.push(d[0][0], d[1][0]); }
+  return xsVals;
+}
+
+// ---------- Mise à jour générale ----------
+function maj() {
+  const im = image(), xs = poserRayons();
+  majPoints();
+  majFichesElement();
+  flint.group.visible = !sansFlint();
+  // objet et image
+  objet.group.visible = !im.inf;
+  if (!im.inf) {
+    const x = -pmm / U;
+    flObjet.position.x = x; piedObjet.position.x = x;
+    objet.ancre.set(x, H_OBJ + 0.35, 0);
+    objet.chiffres = `p = ${mm(pmm)} · hauteur AB = 12,5 mm`;
+    xs.push(x);
+  }
+  imageP.group.visible = !im.inf && imageVisible(im);
+  if (imageP.group.visible) {
+    const x = miroir() ? -im.pp / U : im.pp / U, h = im.g * H_OBJ, reel = im.pp > 0;
+    flImage.position.x = x; flImage.scale.y = h;
+    matImage.opacity = reel ? 0.95 : 0.4;
+    imageP.ancre.set(x, h > 0 ? h + 0.35 : 0.3, 0);
+    imageP.nom = reel ? "Image réelle A′B′" : "Image virtuelle A′B′";
+    imageP.lbl.el.textContent = reel ? "Image réelle" : "Image virtuelle";
+    imageP.texte = reel
+      ? "Les rayons s'y croisent vraiment. Posez un écran (une feuille, un capteur) à cet endroit : l'image y apparaît, renversée. C'est ce que fait l'objectif d'un instrument avec le ciel."
+      : "Seuls les prolongements des rayons, en pointillés, s'y croisent. L'œil la voit " + COTE().voir + ", mais un écran posé là resterait noir.";
+    imageP.chiffres = `p′ = ${mm(Math.abs(im.pp))} ${reel ? COTE().reel : COTE().virt} · grandissement γ = ${sg(im.g)} · taille ${nb(Math.abs(im.g) * 12.5, 1)} mm${type === "plan" ? "" : " · 1/p + 1/p′ = 1/f"}`;
+    xs.push(x);
+  }
+  // normale et angles du miroir plan
+  const angle = type === "plan" && im.inf;
+  normale.group.visible = angle;
+  angles.visible = angle && S.state.lumiere;
+  if (angle) { arc(arcI, 1); arc(arcR, -1); lblI.el.textContent = `i = ${inc}°`; lblR.el.textContent = `r = ${inc}°`; }
+  // commandes utiles selon l'élément
+  S.afficherCommande("focale", type !== "plan");
+  S.afficherCommande("incidence", type === "plan" && im.inf);
+  S.afficherCommande("speciaux", !im.inf);
+  S.afficherCommande("sansFlint", type === "doublet");
+  // sous-titre
+  const E = ELEMENTS[type];
+  sousTitre.textContent = type === "plan" ? `Exemple : miroir plan Ø ${DIAM} mm`
+    : type === "concave" ? `Exemple : miroir concave Ø ${DIAM} mm · R = ${2 * fmm} mm · f/${nb(fmm / DIAM, 1)}`
+    : type === "div" ? `Exemple : lentille divergente Ø ${DIAM} mm · f = −${fmm} mm`
+    : `Exemple : ${E.nom.toLowerCase()} Ø ${DIAM} mm · f = ${fmm} mm · f/${nb(fmm / DIAM, 1)}`;
+  // cadrage des vues
+  xs.push(0, -2, 2);
+  const xmin = Math.max(-28, Math.min(...xs)) - 1, xmax = Math.min(34, Math.max(...xs)) + 1;
+  cadre = { cx: (xmin + xmax) / 2, span: Math.max(10, xmax - xmin) };
+  axe.ancre.set(xmin + 2.5, -0.3, 0);
+  S.refreshInfo();
+}
+function choisir(id) {
+  type = id;
+  for (const k in ELEMENTS) document.getElementById("r-" + k).setAttribute("aria-pressed", String(k === id));
+  construire();
+  S.regler("focale", fmm); // met à jour l'affichage de la focale (signe) et appelle maj()
+  recadrer();
+}
+let demarre = false;
+function recadrer() { if (demarre && vueCourante !== "face") S.vue(vueCourante); }
+document.querySelectorAll("#panel [data-view]").forEach((b) => b.addEventListener("click", () => { vueCourante = b.dataset.view; }));
+for (const id of ["objet", "focale", "incidence"]) document.getElementById("c-" + id).addEventListener("change", recadrer);
+
+// ---------- Étiquettes de la lumière ----------
+const lumOn = () => S.state.lumiere;
+S.label("Lumière d'une étoile", () => {
+  if (type === "plan") { const a = inc * Math.PI / 180; return new THREE.Vector3(-6 * Math.cos(a), 6 * Math.sin(a) + 1.1, 0); }
+  return new THREE.Vector3(Math.max(-11, cadre.cx - cadre.span / 2 + 3), 1.3, 0);
+}, { lumiere: true, visible: () => lumOn() && !isFinite(pmm) });
+S.label("Couleurs séparées", () => new THREE.Vector3(fCrown() / U, -1.1, 0), { lumiere: true, visible: () => lumOn() && sansFlint() && !isFinite(pmm) });
+
+S.onFrame(({ time }) => {
+  const on = S.state.lumiere, im = image();
+  fan.group.visible = on;
+  spec.group.visible = S.state.speciaux && !im.inf;
+  dashFan.visible = on && S.state.prolong;
+  dashSpec.visible = spec.group.visible && S.state.prolong;
+  angles.visible = on && type === "plan" && im.inf;
+  const anim = S.state.anim || S.reduced;
+  fan.photons.visible = spec.photons.visible = anim;
+  if (on) fan.animer(time, 4);
+  if (spec.group.visible) spec.animer(time, 5);
+});
+
+choisir("conv");
+S.start();
+demarre = true;
+</script>
+</body>
+</html>
