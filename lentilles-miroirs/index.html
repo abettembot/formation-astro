@@ -69,6 +69,17 @@ function fEff() {
   return fmm;
 }
 const vergence = (f) => 1000 / f;
+const couleurs = () => S.state.couleurs;
+/** L'élément disperse-t-il les couleurs ? Lentille simple oui ; doublet complet et miroirs non. */
+const chromatique = () => type === "conv" || type === "div" || sansFlint();
+/** Focale (mm) pour une couleur, écart au vert agrandi EXAG fois si l'élément disperse. */
+const fCouleur = (c) => (chromatique() ? fEff() * (1 + (c.k - 1) * EXAG) : fEff());
+/** Longueur du tracé après l'élément et prolongement virtuel, pour un objet proche et une focale donnée (mm). */
+function sortie(f) {
+  const pp = !isFinite(f) ? -pmm : Math.abs(pmm - f) < 0.5 ? Infinity : pmm * f / (pmm - f);
+  if (isFinite(pp) && pp > 0) return { Lout: Math.min(pp / U + 4, 34), virt: null };
+  return { Lout: 12, virt: isFinite(pp) ? pp / U : null };
+}
 /** Image d'un objet à pmm : p′ (mm, compté positivement du côté où repart la lumière) et grandissement. */
 function image() {
   const f = fEff(), p = pmm;
@@ -94,6 +105,7 @@ const S = createSchema({
     { type: "curseur", id: "objet", label: "Objet", min: -P_INF, max: -25, pas: 5, valeur: -P_INF, retour: "Revenir à l'étoile",
       format: (v) => (v <= -P_INF ? "∞ (étoile)" : `${-v} mm`), onInput: (v) => { pmm = v <= -P_INF ? Infinity : -v; maj(); } },
     { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+    { type: "bascule", id: "couleurs", label: "Couleurs", actif: false, onChange: () => maj() },
     { type: "bascule", id: "speciaux", label: "Rayons particuliers", actif: true, onChange: () => maj() },
     { type: "bascule", id: "prolong", label: "Prolongements", actif: true },
     { type: "bascule", id: "sansFlint", label: "Sans le flint", actif: false, onChange: () => { maj(); recadrer(); } },
@@ -114,6 +126,7 @@ const S = createSchema({
     <p><strong>${ELEMENTS[type].nom}.</strong> ${BILANS[type]()}</p>
     <p class="spec">${ligneChiffres()}</p>
     <p>${situation()}</p>
+    ${noteCouleurs()}
     ${loupe()}
     <p>${RENVOIS[type]}</p>
     <p class="spec">Banc gradué tous les 25 mm · vergence V = 1/f, f en mètres, en dioptries (δ) · déplacez l'objet avec le curseur « Objet ».</p>`,
@@ -163,7 +176,7 @@ function situation() {
       case "div": return `Objet à l'infini : les rayons ressortent en s'écartant, comme s'ils venaient de F′, à ${mm(-f)} devant la lentille. Aucun écran ne peut recueillir cette image : elle est virtuelle.`;
       case "doublet": return sansFlint()
         ? `Sans le flint, le crown seul converge plus court (${mm(f)}) et chaque couleur a son foyer : le bleu avant le rouge. L'écart réel est de ${nb(fCrown() * (COUL_CROWN[2].k - COUL_CROWN[0].k), 1)} mm (agrandi ${EXAG} fois sur le schéma).`
-        : `Objet à l'infini : le bleu, le vert et le rouge convergent au même foyer F′, à ${mm(f)} derrière le doublet.`;
+        : `Objet à l'infini : les rayons convergent au foyer F′, à ${mm(f)} derrière le doublet.${couleurs() ? "" : " Activez « Couleurs » pour comparer avec la lentille simple."}`;
       case "concave": return `Objet à l'infini : après réflexion, les rayons se concentrent au foyer F, à ${mm(f)} devant le miroir, à mi-chemin du centre C (${mm(2 * f)}).`;
       default: return `Les rayons repartent parallèles entre eux : le miroir plan change la direction de la lumière sans la concentrer. Angle de réflexion r = angle d'incidence i = ${inc}°.`;
     }
@@ -175,6 +188,19 @@ function situation() {
   if (type === "plan") return `Objet à ${mm(pmm)} : image virtuelle, droite, de même taille, à ${mm(pmm)} derrière le miroir. On la voit dans le miroir, mais aucun écran ne peut la recueillir.`;
   if (im.pp > 0) return `Objet à ${mm(pmm)} → image réelle à ${mm(im.pp)} ${c.reel}${hors}, renversée, ${taille(im.g)}. Un écran posé à cet endroit la recueille.`;
   return `Objet à ${mm(pmm)} → image virtuelle à ${mm(-im.pp)} ${c.virt}${hors}, droite, ${taille(im.g)}. On la voit ${c.voir}, mais aucun écran ne peut la recueillir.`;
+}
+function noteCouleurs() {
+  if (!couleurs() || type === "plan") return "";
+  const ecart = Math.abs(fEff() * (COUL_CROWN[2].k - COUL_CROWN[0].k));
+  const txt = {
+    conv: `En réalité, une lentille simple n'a pas un seul foyer : le bleu, plus dévié, converge avant le rouge. L'écart réel est de ${nb(ecart, 1)} mm (agrandi ${EXAG} fois sur le schéma). C'est le chromatisme, que corrige le doublet.`,
+    div: `Une lentille divergente simple disperse aussi les couleurs : chacune semble venir d'un foyer virtuel différent. Écart réel ${nb(ecart, 1)} mm (agrandi ${EXAG} fois).`,
+    doublet: sansFlint()
+      ? `Sans le flint, chaque couleur a son foyer : écart réel ${nb(ecart, 1)} mm (agrandi ${EXAG} fois).`
+      : "Le bleu, le vert et le rouge se rejoignent au même foyer : le flint compense la dispersion du crown. C'est tout l'intérêt du doublet.",
+    concave: "Un miroir réfléchit toutes les couleurs de la même façon : un seul foyer, aucun chromatisme. C'est un grand atout des télescopes.",
+  }[type];
+  return `<p><strong>Couleurs.</strong> ${txt}</p>`;
 }
 function loupe() {
   if (!lentilleConv() || !isFinite(pmm) || pmm >= fEff()) return "";
@@ -243,7 +269,7 @@ function construire() {
 }
 const FICHES = {
   conv: () => ({
-    texte: "Lentille plus épaisse au centre qu'au bord. Elle dévie les rayons vers l'axe, d'autant plus qu'ils passent loin du centre : les rayons parallèles d'une étoile se rejoignent au foyer F′. Un rayon qui passe par le centre n'est pas dévié. Plus la lentille est bombée, plus sa focale f est courte et sa vergence V = 1/f grande.",
+    texte: "Lentille plus épaisse au centre qu'au bord. Elle dévie les rayons vers l'axe, d'autant plus qu'ils passent loin du centre : les rayons parallèles d'une étoile se rejoignent au foyer F′. Un rayon qui passe par le centre n'est pas dévié. Plus la lentille est bombée, plus sa focale f est courte et sa vergence V = 1/f grande. Seule, elle dévie un peu plus le bleu que le rouge : chaque couleur a son foyer (bouton « Couleurs »).",
     chiffres: `f = ${mm(fmm)} · V = ${sg(vergence(fmm))} δ · F/D = ${nb(fmm / DIAM, 1)} · objectif d'une lunette 80/600 : +1,67 δ · loupe de 50 mm : +20 δ`,
   }),
   div: () => ({
@@ -411,10 +437,17 @@ function poserRayons() {
       }
     } else {
       const L0 = type === "concave" ? Math.max(10, 2 * fu + 3) : Math.min(14, Math.max(8, 1.2 * Math.abs(fu) + 4));
-      const Lout = type === "div" ? Math.min(20, Math.max(6, 1.3 * -fu)) : Math.min(30, Math.max(6, 1.5 * fu));
+      const sortieInf = (fc) => (type === "div" ? Math.min(20, Math.max(6, 1.3 * -fc)) : Math.min(30, Math.max(6, 1.5 * fc)));
+      const Lout = sortieInf(fu);
       const virt = type === "div" ? fu : null;
       const H = [[0.9, 0], [0.6, 0], [0.3, 0], [0, 0], [-0.3, 0], [-0.6, 0], [-0.9, 0], [0, 0.6], [0, -0.6], [0, 0.9], [0, -0.9]];
-      if (sansFlint()) {
+      if (couleurs()) {
+        // un rayon sur trois par couleur, chacune avec sa propre focale
+        H.forEach(([y, z], i) => {
+          const c = COUL_CROWN[i % 3], fc = fCouleur(c) / U;
+          fanR.push(rayon([-L0, y, z], y, z, fc, sortieInf(fc), type === "div" ? fc : null, [COULEURS.etoile, c.c]));
+        });
+      } else if (sansFlint()) {
         for (const c of COUL_CROWN) {
           const fc = (fCrown() * (1 + (c.k - 1) * EXAG)) / U;
           for (const [y, z] of H) fanR.push(rayon([-L0, y, z], y, z, fc, Math.min(30, 1.5 * fc), null, [COULEURS.etoile, c.c]));
@@ -428,7 +461,10 @@ function poserRayons() {
     else if (isFinite(im.pp)) virt = im.pp / U;
     for (let k = 0; k < 7; k++) {
       const y = -0.85 + k * 0.85 / 3;
-      fanR.push(rayon(B, y, 0, fu, Lout, virt, [COULEURS.etoile, COULEURS.ambre]));
+      if (couleurs()) {
+        const c = COUL_CROWN[k % 3], s = sortie(fCouleur(c));
+        fanR.push(rayon(B, y, 0, fCouleur(c) / U, s.Lout, s.virt, [COULEURS.etoile, c.c]));
+      } else fanR.push(rayon(B, y, 0, fu, Lout, virt, [COULEURS.etoile, COULEURS.ambre]));
     }
     // rayons particuliers : parallèle à l'axe, par le centre (ou le sommet), par F, par C
     const vises = type === "concave" ? ["par", "C", "F"] : type === "plan" ? ["par", "centre"] : ["par", "centre", "F"];
@@ -523,7 +559,9 @@ S.label("Lumière d'une étoile", () => {
   if (type === "plan") { const a = inc * Math.PI / 180; return new THREE.Vector3(-6 * Math.cos(a), 6 * Math.sin(a) + 1.1, 0); }
   return new THREE.Vector3(Math.max(-11, cadre.cx - cadre.span / 2 + 3), 1.3, 0);
 }, { lumiere: true, visible: () => lumOn() && !isFinite(pmm) });
-S.label("Couleurs séparées", () => new THREE.Vector3(fCrown() / U, -1.1, 0), { lumiere: true, visible: () => lumOn() && sansFlint() && !isFinite(pmm) });
+const posFoyer = () => new THREE.Vector3((miroir() ? -1 : 1) * fEff() / U, -1.1, 0);
+S.label("Couleurs séparées", posFoyer, { lumiere: true, visible: () => lumOn() && !isFinite(pmm) && (sansFlint() || (couleurs() && chromatique())) });
+S.label("Toutes les couleurs au même foyer", posFoyer, { lumiere: true, visible: () => lumOn() && !isFinite(pmm) && couleurs() && !chromatique() && type !== "plan" });
 
 S.onFrame(({ time }) => {
   const on = S.state.lumiere, im = image();
