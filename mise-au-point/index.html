@@ -1,0 +1,843 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mise au point</title>
+<meta name="description" content="Schéma 3D interactif de la mise au point en astrophoto : cône de lumière au foyer, zone critique selon le rapport F/D, masque de Bahtinov et autofocus par jalons (courbe en V).">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeX, axeZ, mesh, legende, faisceau, halo, lentille, objectifLunette, troncCone, pupille, alea, gauss, vider } from "../commun/schema.js";
+
+// ---------- Échelles ----------
+// Instrument : 1 unité = 100 mm.
+// Loupe sur le foyer : 1 unité de la loupe = 100 µm, dans un groupe réduit de moitié,
+// soit un grossissement ×500 par rapport à l'instrument (le même en long et en travers : l'angle du cône est juste).
+const LOUPE = 0.5;
+const LAMBDA = 0.55;      // longueur d'onde (µm)
+const SEEING = 2.5;       // turbulence (largeur à mi-hauteur de l'étoile, en ″)
+const PIX = 3.76;         // pixel de la caméra (µm), capteur IMX571
+const NI = 120;           // côté de l'image de la caméra (pixels)
+const DMAX = 1000;        // course du curseur de position (µm)
+const ARC = 206.265;      // θ (″) = 206,265 × x (µm) ÷ F (mm)
+const THETA = 18 * Math.PI / 180; // angle des aigrettes obliques du masque de Bahtinov
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+
+// Newton 200/1000 : la même géométrie que telescope-newton
+const F_N = 10, RM = 1.0, RT_N = 1.25, XP = -4.6, TUBE_BACK = -5.0, TUBE_FRONT = 4.6;
+const YF_N = RT_N + 1.05;          // plan focal au-dessus de l'axe (sans Barlow)
+const XS = XP + F_N - YF_N;        // centre du secondaire
+const SEC_R = 0.29;
+const YB = YF_N - 0.5;             // Barlow ×2 : 50 mm avant le foyer…
+const YF_B = YF_N + 0.5;           // …qui recule de 50 mm
+// Lunette 80/480 : objectif à l'avant (+X), foyer à l'arrière
+const R_L = 0.4, RT_L = 0.45, XO = 2.4, XF_L = XO - 4.8, TB_L = -1.55;
+const TIRAGE_CAM = 0.175;          // la caméra : capteur à 17,5 mm de sa face avant
+
+const INSTR = {
+  newton: { nom: "Newton 200/1000", bouton: "Newton 200/1000 · f/5", D: 200, N: 5, eps: 0.29, dil: 10, recul: "ressortir le porte-oculaire" },
+  lunette: { nom: "Lunette 80/480", bouton: "Lunette 80/480 · f/6", D: 80, N: 6, eps: 0, dil: 10, recul: "ressortir le porte-oculaire" },
+  barlow: { nom: "Newton 200/1000 + Barlow ×2", bouton: "Newton + Barlow ×2 · f/10", D: 200, N: 10, eps: 0.29, dil: 40, recul: "ressortir le porte-oculaire" },
+};
+const st = { inst: "newton" };
+
+// ---------- Formats ----------
+const v = (x, d = 0) => x.toFixed(d).replace(".", ",").replace(/^-/, "−");
+const signe = (x, d = 0) => (Math.round(x * 10 ** d) === 0 ? "0" : (x > 0 ? "+" : "−") + Math.abs(x).toFixed(d).replace(".", ","));
+const fdTxt = (N) => "f/" + v(N, Math.abs(N - Math.round(N)) > 0.01 ? 1 : 0);
+const um = (x) => (x < 20 && Math.abs(x - Math.round(x)) > 0.05 ? v(x, 1) : v(x));
+
+// ---------- Optique ----------
+function optique() {
+  const inst = INSTR[st.inst];
+  const N = S.state.fd, D = inst.D, F = N * D, eps = inst.eps;
+  const libre = Math.abs(N - inst.N) > 0.01;
+  const cfz = 4.88 * LAMBDA * N * N, demi = cfz / 2, rayleigh = 2 * LAMBDA * N * N;
+  const airy = 2.44 * LAMBDA * N;                       // diamètre du disque d'Airy (1er anneau noir)
+  const fwhmSee = SEEING * F / ARC, fwhmAiry = 1.03 * LAMBDA * N;
+  const fwhm = Math.hypot(fwhmSee, fwhmAiry);
+  const sigma = fwhm / 2.3548;
+  const decal = inst.dil * S.state.froid;               // le foyer s'éloigne quand le tube se raccourcit
+  const delta = S.state.pos - decal;                    // écart capteur − foyer (µm), > 0 : capteur trop loin
+  const pas = Math.min(250, Math.max(10, Math.round(N * Math.hypot(fwhm, 2 * PIX) / 5) * 5)); // pas de l'autofocus : 4 pas ≈ 4 fois la taille de l'étoile
+  return { inst, N, D, F, eps, libre, cfz, demi, rayleigh, airy, fwhmSee, fwhmAiry, fwhm, sigma, decal, delta, pas,
+    flou: Math.abs(delta) / N, ech: ARC * PIX / F };
+}
+let O = null;
+
+// demi-flux (HFR) d'une étoile, par tirage de rayons : tache géométrique (anneau) + turbulence et diffraction + pixel
+const MC = (() => {
+  const r = alea(5), n = 1001, U = new Float32Array(n), C = new Float32Array(n), Sn = new Float32Array(n), G1 = new Float32Array(n), G2 = new Float32Array(n);
+  for (let i = 0; i < n; i++) { U[i] = r(); const a = 2 * Math.PI * r(); C[i] = Math.cos(a); Sn[i] = Math.sin(a); G1[i] = gauss(r); G2[i] = gauss(r); }
+  return { n, U, C, Sn, G1, G2, d: new Float32Array(n) };
+})();
+function hfr(delta, o) {
+  const R = Math.abs(delta) / (2 * o.N), e2 = o.eps * o.eps, s = Math.hypot(o.sigma, PIX / Math.sqrt(12));
+  for (let i = 0; i < MC.n; i++) {
+    const r = R * Math.sqrt(e2 + (1 - e2) * MC.U[i]);
+    MC.d[i] = Math.hypot(r * MC.C[i] + s * MC.G1[i], r * MC.Sn[i] + s * MC.G2[i]);
+  }
+  MC.d.sort();
+  return MC.d[MC.n >> 1];
+}
+// masque de Bahtinov : décalage de l'aigrette centrale par rapport au croisement des deux autres (µm)
+function bahtinov(o, delta) {
+  const k = 4 * (1 - o.eps ** 3) / (3 * Math.PI * (1 - o.eps ** 2)); // centre de gravité d'un demi-anneau
+  const R = delta / (2 * o.N);
+  const pA = [k * R, 0], pB = [-k * R, -k * R], pC = [-k * R, k * R]; // image = −(position dans la pupille) × R
+  const dB = [Math.sin(THETA), Math.cos(THETA)], dC = [-Math.sin(THETA), Math.cos(THETA)];
+  const det = dB[0] * -dC[1] - dB[1] * -dC[0];
+  const t = ((pC[0] - pB[0]) * -dC[1] - (pC[1] - pB[1]) * -dC[0]) / det;
+  const X = pB[0] + t * dB[0];
+  return pA[0] - X;
+}
+
+// ---------- Schéma ----------
+const S = createSchema({
+  surtitre: "Support de formation · Astrophotographie",
+  titre: "Mise au point",
+  sousTitre: "Exemple : Newton 200/1000 · f/5",
+  distanceMin: 2.5,
+  commandes: [
+    { type: "raccourcis", id: "insts", label: "Instrument", boutons: Object.entries(INSTR).map(([id, o]) => ({ id: "in-" + id, label: o.bouton, onClick: () => choisir(id) })) },
+    { type: "curseur", id: "pos", label: "Position du capteur", min: -DMAX, max: DMAX, pas: 5, valeur: 300, format: (x) => signe(x) + " µm", onInput: () => { if (!auto) arreterAF(); maj(); } },
+    { type: "curseur", id: "fd", label: "Rapport F/D", min: 2, max: 12, pas: 0.1, valeur: 5, format: (x) => fdTxt(x), onInput: () => { effacerAF(false); maj(); } },
+    { type: "curseur", id: "froid", label: "Refroidissement", min: 0, max: 10, pas: 0.5, valeur: 0, format: (x) => (x ? "−" + v(x, x % 1 ? 1 : 0) : "0") + " °C", onInput: () => maj() },
+    { type: "raccourcis", id: "af", label: "Mise au point par jalons", boutons: [
+      { id: "af-go", label: "Lancer l'autofocus", onClick: () => lancerAF() },
+      { id: "af-raz", label: "Effacer la courbe", onClick: () => effacerAF(true) },
+    ] },
+    { type: "bascule", id: "bahtinov", label: "Masque de Bahtinov", actif: false, onChange: () => maj() },
+    { type: "bascule", id: "zone", label: "Zone critique", actif: true, onChange: () => maj() },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true, onChange: () => maj() },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => cadre3(G.vues.iso, 0), cible: () => cadre3(G.vues.iso, 1) },
+    { id: "foyer", label: "Loupe sur le foyer", pos: () => cadre3(G.vues.loupe, 0), cible: () => cadre3(G.vues.loupe, 1) },
+    { id: "camera", label: "Porte-oculaire", pos: () => cadre3(G.vues.cam, 0), cible: () => cadre3(G.vues.cam, 1) },
+    { id: "entree", label: "Entrée du tube", pos: () => cadre3(G.vues.entree, 0), cible: () => cadre3(G.vues.entree, 1) },
+  ],
+  apercu: [{ titre: "Image de la caméra" }, { titre: "Courbe en V" }],
+  intro: () => {
+    const o = O;
+    return `
+    <div class="eyebrow">Du beignet au point</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La lumière d'une étoile arrive en rayons parallèles sur toute l'ouverture." },
+      { couleur: SEG[1], texte: "Le miroir ou l'objectif la fait converger en un cône vers le foyer." },
+      { couleur: SEG[2], texte: "Capteur trop près ou trop loin : il coupe le cône avant ou après sa pointe. L'étoile s'étale en disque, en beignet derrière un Newton." },
+      { couleur: SEG[3], texte: "Au foyer, le cône s'étrangle : l'étoile devient un point, limité par la diffraction et la turbulence." },
+    ])}
+    <p>On peut s'écarter un peu du foyer sans voir de différence : c'est la <strong>zone critique de mise au point</strong>. Elle est d'autant plus mince que l'instrument est ouvert (F/D petit).</p>
+    <p>Ici, à ${fdTxt(o.N)}, elle mesure <strong>${um(o.cfz)} µm</strong>, soit ±${um(o.demi)} µm autour du foyer. Un cheveu fait environ 70 µm d'épaisseur.</p>
+    <p>Deux méthodes pour tomber dedans : le <strong>masque de Bahtinov</strong> sur une étoile brillante, ou la <strong>courbe en V</strong> que mesure le logiciel d'acquisition (bouton « Lancer l'autofocus »).</p>
+    <p class="spec">Zone critique = 4,88 × λ × (F/D)² · à 550 nm : 17 µm à f/2,5 · 67 µm à f/5 · 97 µm à f/6 · 268 µm à f/10</p>`;
+  },
+});
+const sousTitre = document.querySelector("#panel header p");
+
+// ---------- Matériaux et formes ----------
+const ouvert = (m) => { m.side = THREE.DoubleSide; return m; };
+/** Demi-cylindre d'axe X (moitié arrière, z ≤ 0) : instrument « en coupe ». */
+function demiX(r, x0, x1, mat) {
+  return mesh(axeX(new THREE.CylinderGeometry(r, r, Math.abs(x1 - x0), 64, 1, true, Math.PI / 2, Math.PI)), ouvert(mat), (x0 + x1) / 2);
+}
+/** Demi-cylindre d'axe Y (moitié arrière). */
+function demiY(r, y0, y1, mat, x = 0, z = 0, ferme = false) {
+  return mesh(new THREE.CylinderGeometry(r, r, Math.abs(y1 - y0), 48, 1, !ferme, Math.PI / 2, Math.PI), ouvert(mat), x, (y0 + y1) / 2, z);
+}
+
+// ---------- Éléments de l'instrument ----------
+const tube = S.part("tube", "Tube optique", {});
+const primaire = S.part("primaire", "Miroir primaire", {
+  texte: "Miroir concave parabolique. Il renvoie toute la lumière reçue vers un seul point, le foyer, en un cône. L'ouverture de ce cône dépend du rapport F/D : à f/5, ses bords font un angle de 5,7° avec l'axe. Plus le cône est ouvert, plus il s'élargit vite de part et d'autre du foyer.",
+  chiffres: "D = 200 mm · F = 1000 mm · f/5 · demi-angle du cône 5,7°",
+});
+const secondaire = S.part("secondaire", "Miroir secondaire", {
+  texte: "Petit miroir plan à 45° qui renvoie le cône sur le côté du tube. Il cache le centre du faisceau : c'est l'obstruction centrale. Hors du foyer, l'étoile n'est donc pas un disque plein mais un beignet, troué par l'ombre du secondaire. Ses branches de fixation (l'araignée) donnent les aigrettes en croix.",
+  chiffres: "Petit axe ≈ 58 mm · obstruction ≈ 29 % du diamètre",
+});
+const objectif = S.part("objectif", "Objectif", {
+  texte: "Triplet apochromatique : il ramène presque toutes les couleurs au même foyer (l'écart restant tient dans la zone critique). Sans obstruction, une étoile hors foyer est un disque plein, sans trou au centre. À f/6, le cône est un peu moins ouvert qu'à f/5 : la zone critique est plus épaisse.",
+  chiffres: "D = 80 mm · F = 480 mm · f/6 · demi-angle du cône 4,8°",
+});
+const focuser = S.part("focuser", "Porte-oculaire", {
+  texte: "Il avance ou recule tout le train photo pour amener le capteur dans le plan du foyer. Une molette démultipliée (1:10) ou un moteur pas à pas permettent de le déplacer de quelques micromètres. Attention : le foyer photo n'est pas au même endroit que le foyer visuel. Le capteur d'une caméra se trouve plus loin que le plan focal d'un oculaire : un Newton prévu pour le visuel manque parfois de course vers l'intérieur, et il faut une Barlow ou un tube « photo ».",
+  chiffres: "Course ≈ 40 à 60 mm · démultiplication 1:10 · moteur : quelques µm par pas",
+  extra: () => `<p>Première mise au point avec une nouvelle caméra : de jour sur un objet lointain (pylône, clocher), ou le soir sur la Lune. On note ensuite la graduation du porte-oculaire pour retrouver ce réglage, puis on affine sur une étoile.</p>`,
+});
+const barlow = S.part("barlow", "Barlow ×2", {
+  texte: "Lentille divergente placée avant le foyer. Elle allonge le cône : la focale double et le rapport F/D passe de 5 à 10. La zone critique devient quatre fois plus épaisse (268 µm) : la mise au point est plus facile. Mais un déplacement du foyer d'origine est lui aussi multiplié par quatre (grandissement en profondeur = 2²) : le tube qui se refroidit décale le foyer quatre fois plus vite, et le problème reste le même.",
+  chiffres: "F = 2000 mm · f/10 · zone critique 268 µm · dérive ≈ 40 µm par °C",
+});
+const camera = S.part("camera", "Caméra", {
+  texte: "Caméra astro dont le capteur, plat, doit se trouver exactement dans le plan du foyer. Le tirage de la caméra, distance entre sa face avant et le capteur, est fixé par le fabricant (17,5 mm ici). L'image de l'étoile, à droite, est celle que lit le logiciel : on y mesure sa taille pour faire la mise au point.",
+  chiffres: "Capteur IMX571 (APS-C) · pixels de 3,76 µm · tirage 17,5 mm",
+});
+const lumiere = S.part("lumiere", "Cône de lumière", {
+  texte: "Les rayons d'une étoile convergent en un cône dont la pointe est le foyer. Si le capteur coupe le cône à une distance d du foyer, l'étoile devient un disque de diamètre d ÷ (F/D). À f/5, un écart de 100 µm donne une tache de 20 µm, plus de 5 pixels : l'étoile est floue. À f/10, le même écart ne donne que 10 µm.",
+  chiffres: "Diamètre du flou = écart au foyer ÷ F/D",
+});
+const masque = S.part("masque", "Masque de Bahtinov", {
+  texte: "Masque à fentes posé devant le tube, inventé par Pavel Bahtinov en 2005. Ses trois réseaux de fentes donnent trois aigrettes : au point, l'aigrette centrale passe exactement au milieu du X formé par les deux autres. Hors du foyer, elle se décale d'un côté ou de l'autre, selon que le capteur est trop près ou trop loin.",
+  extra: () => `<p>On le pose sur une étoile brillante, en poses de 1 à 2 s. On tourne la molette jusqu'à centrer l'aigrette, puis on l'enlève avant de photographier.</p>`,
+  chiffres: "Pas des fentes ≈ focale ÷ 150 : un masque est taillé pour une focale · environ la moitié de la lumière passe",
+});
+
+// ---------- Loupe sur le foyer ----------
+const loupe = new THREE.Group();
+loupe.scale.setScalar(LOUPE);
+S.scene.add(loupe);
+const XL = 10.6, YL = 3.2;   // demi-largeur et demi-hauteur du cadre (unités de la loupe : 100 µm)
+const cone = S.part("cone", "Cône au foyer", {
+  parent: loupe, ancre: [-8.2, 1.6, 0],
+  texte: "Le même cône de lumière, grossi 500 fois. La lumière arrive par la gauche. La pointe du cône n'est pas un point parfait : la diffraction l'élargit en un petit disque, le disque d'Airy. En pratique, la turbulence l'étale encore, environ deux fois plus avec un Newton de 1000 mm.",
+  chiffres: "",
+});
+const foyer = S.part("foyer", "Foyer", {
+  parent: loupe, ancre: [0, -0.45, 0],
+  texte: "Le point où le cône est le plus étroit. Sa taille réelle est fixée par la diffraction (disque d'Airy de 2,44 × λ × F/D) et surtout, en pratique, par la turbulence : avec une turbulence (le « seeing ») de 2,5″, une étoile mesure environ 12 µm à mi-hauteur sur 1000 mm de focale.",
+  chiffres: "",
+});
+const zone = S.part("zone", "Zone critique", {
+  parent: loupe, ancre: [0, 2.3, 0],
+  texte: "Tant que le capteur reste dans cette tranche, la tache de flou est plus petite que le disque d'Airy : l'étoile paraît aussi nette qu'au foyer exact. Sa limite : écart ÷ (F/D) = 2,44 × λ × F/D, soit ±2,44 × λ × (F/D)². Elle varie comme le carré de F/D : deux fois plus ouvert, quatre fois plus mince.",
+  chiffres: "",
+  extra: () => `<p>Certains auteurs prennent le critère de Rayleigh (un quart d'onde) : ±2 × λ × (F/D)², un peu plus sévère. C'est la valeur du support sur la lunette astrographe (±0,04 mm à f/6). En pratique, la turbulence élargit la zone utile : presque du double sur le Newton avec 2,5″, car la tache de flou n'atteint la taille de l'étoile qu'à ±60 µm environ. L'ordre de grandeur reste le même.</p>`,
+});
+const capteur = S.part("capteur", "Capteur", { parent: loupe, etiquette: false,
+  texte: "Le capteur coupe le cône. Avant le foyer (écart négatif), la lumière n'a pas fini de converger ; après (écart positif), elle diverge déjà. Dans les deux cas, l'étoile est un disque flou de même taille pour le même écart. Seul l'aspect change un peu : le masque de Bahtinov et la courbe en V disent de quel côté on est.",
+  chiffres: "",
+});
+const lblCapteur = S.label("Capteur", () => loupe.localToWorld(new THREE.Vector3(O ? Math.max(-XL + 0.5, Math.min(XL - 0.3, O.delta / 100)) : 0, -2.9, 0)), { partId: "capteur" });
+
+// cadre de la loupe, échelle, liaisons vers le foyer de l'instrument
+const cadre = new THREE.Group();
+loupe.add(cadre);
+{
+  const pts = [[-XL, -YL], [XL, -YL], [XL, YL], [-XL, YL]].map(([x, y]) => new THREE.Vector3(x, y, 0));
+  cadre.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.35, depthWrite: false })));
+  const axe = [new THREE.Vector3(-XL, 0, 0), new THREE.Vector3(XL, 0, 0)];
+  cadre.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(axe), new THREE.LineBasicMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.12, depthWrite: false })));
+  const e = [new THREE.Vector3(-XL + 0.6, -YL + 0.5, 0), new THREE.Vector3(-XL + 1.6, -YL + 0.5, 0),
+    new THREE.Vector3(-XL + 0.6, -YL + 0.35, 0), new THREE.Vector3(-XL + 0.6, -YL + 0.65, 0),
+    new THREE.Vector3(-XL + 1.6, -YL + 0.35, 0), new THREE.Vector3(-XL + 1.6, -YL + 0.65, 0)];
+  cadre.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(e), new THREE.LineBasicMaterial({ color: 0xf6f9fd, transparent: true, opacity: 0.7 })));
+}
+S.label("Loupe ×500 sur le foyer", () => loupe.localToWorld(new THREE.Vector3(0, YL + 0.15, 0)));
+S.label("100 µm", () => loupe.localToWorld(new THREE.Vector3(-XL + 1.1, -YL + 0.75, 0)));
+S.label("Vers le capteur", () => loupe.localToWorld(new THREE.Vector3(XL - 2.2, 0.2, 0)), { lumiere: true });
+const liaison = new THREE.Group();
+S.scene.add(liaison);
+
+// ---------- Géométrie de l'instrument choisi ----------
+let G = null;
+// point de vue [pos, cible, décalage] : sur ordinateur, la vue est décalée pour dégager les encarts de droite
+const cadre3 = (vu, k) => {
+  const p = new THREE.Vector3(...vu[k]);
+  if (innerWidth > 760) return p.add(new THREE.Vector3(...vu[2]));
+  // téléphone : recul supplémentaire (la vue 3D est haute et étroite, les encarts en occupent le haut)
+  const c = new THREE.Vector3(...vu[1]), haut = new THREE.Vector3(0, 0.08 * c.distanceTo(new THREE.Vector3(...vu[0])), 0);
+  return (k === 0 ? p.sub(c).multiplyScalar(1.5).add(c) : p).add(haut);
+};
+function geometrie() {
+  const n = st.inst !== "lunette", b = st.inst === "barlow";
+  if (n) {
+    const yF = b ? YF_B : YF_N;
+    return { newton: true, barlow: b, foyer: new THREE.Vector3(XS, yF, 0), yC0: yF - TIRAGE_CAM,
+      loupe: new THREE.Vector3(-0.3, 6.7, 0),
+      vues: { iso: [[6.8, 8.6, 21], [0, 3.0, 0], [3, 0, 0]], cam: [[XS + 2.8, yF + 1.7, 4.6], [XS, yF - 0.25, 0], [1, 0, 0]],
+        entree: [[15, 0.5, 0], [0, 0.1, 0], [0, 0, -2.1]], loupe: [[-0.3, 7.1, 20], [-0.3, 6.4, 0], [3.2, 0, 0]] } };
+  }
+  return { newton: false, barlow: false, foyer: new THREE.Vector3(XF_L, 0, 0), xC0: XF_L + TIRAGE_CAM,
+    loupe: new THREE.Vector3(0.3, 3.8, 0),
+    vues: { iso: [[5.4, 6.8, 17], [0, 1.6, 0], [2.6, 0, 0]], cam: [[XF_L - 1.4, 1.5, 4], [XF_L + 0.4, 0, 0], [1, 0, 0]],
+      entree: [[XO + 6.5, 0.25, 0], [XO, 0.05, 0], [0, 0, -0.85]], loupe: [[0.3, 4.2, 20], [0.3, 3.5, 0], [3.2, 0, 0]] } };
+}
+
+// ---------- Masque de Bahtinov (plan YZ, en x0, rayon R) ----------
+// Coordonnées dans le masque : u horizontal (vers −Z), v vertical (Y). Moitié u < 0 : aigrette centrale (verticale) ;
+// quart u > 0, v > 0 : aigrette inclinée de +18° ; quart u > 0, v < 0 : −18°. Les fentes sont perpendiculaires à leur aigrette.
+function construireMasque(R, x0, pasFentes) {
+  const g = new THREE.Group(), mat = M.alu(), ep = 0.012, jeu = 0.02;
+  const regions = [
+    { d: [0, 1], c: [[1, 0, -jeu]] },                               // u ≤ −jeu
+    { d: [Math.sin(THETA), Math.cos(THETA)], c: [[-1, 0, -jeu], [0, -1, -jeu]] }, // u ≥ jeu, v ≥ jeu
+    { d: [-Math.sin(THETA), Math.cos(THETA)], c: [[-1, 0, -jeu], [0, 1, -jeu]] }, // u ≥ jeu, v ≤ −jeu
+  ];
+  for (const rg of regions) {
+    const d = rg.d, s = [d[1], -d[0]];                // s : direction des barreaux
+    for (let k = -R + pasFentes / 2; k < R; k += pasFentes) {
+      // points P = k·d + t·s ; |P| ≤ R et contraintes a·P ≤ c
+      const lim = R * R - k * k;
+      if (lim <= 0) continue;
+      let t0 = -Math.sqrt(lim), t1 = Math.sqrt(lim);
+      for (const [au, av, c] of rg.c) {
+        const a0 = au * k * d[0] + av * k * d[1], as = au * s[0] + av * s[1];
+        if (Math.abs(as) < 1e-9) { if (a0 > c) { t0 = 1; t1 = 0; } continue; }
+        const t = (c - a0) / as;
+        if (as > 0) t1 = Math.min(t1, t); else t0 = Math.max(t0, t);
+      }
+      if (t1 - t0 < 0.02) continue;
+      const tm = (t0 + t1) / 2, um_ = k * d[0] + tm * s[0], vm = k * d[1] + tm * s[1];
+      const bar = mesh(new THREE.BoxGeometry(ep, t1 - t0, pasFentes / 2), mat, x0, vm, -um_);
+      bar.rotation.x = Math.atan2(-s[0], s[1]);
+      g.add(bar);
+    }
+  }
+  // cadre : couronne, barre verticale (entre les deux moitiés) et barre horizontale (entre les deux quarts)
+  g.add(mesh(axeX(new THREE.CylinderGeometry(R + 0.05, R + 0.05, 0.05, 72, 1, true)), ouvert(M.noir()), x0));
+  g.add(mesh(axeX(new THREE.RingGeometry(R, R + 0.05, 72).rotateX(Math.PI / 2)), ouvert(M.noir()), x0));
+  g.add(mesh(new THREE.BoxGeometry(ep * 1.5, 2 * R, 2 * jeu), mat, x0, 0, 0));
+  g.add(mesh(new THREE.BoxGeometry(ep * 1.5, 2 * jeu, R), mat, x0, 0, -R / 2));
+  return g;
+}
+
+// ---------- Caméra (axe local Y : la lumière monte ; face avant en y = 0) ----------
+function construireCamera() {
+  const g = new THREE.Group();
+  g.add(demiY(0.27, 0, 0.06, M.alu()));
+  g.add(demiY(0.4, 0.06, 0.66, M.noir(), 0, 0, true));
+  for (const y of [0.5, 0.56, 0.62]) g.add(mesh(new THREE.CylinderGeometry(0.405, 0.405, 0.02, 48, 1, true, Math.PI / 2, Math.PI), ouvert(M.alu()), 0, y, 0));
+  g.add(demiY(0.2, 0.1, 0.13, M.verre(), 0, 0, true));                       // fenêtre de protection
+  const cap = mesh(new THREE.BoxGeometry(0.236, 0.008, 0.157), M.silicium(), 0, TIRAGE_CAM, 0); // capteur APS-C
+  cap.material.opacity = 0.9;
+  g.add(cap);
+  g.add(mesh(new THREE.BoxGeometry(0.3, 0.02, 0.2), M.noir(), 0, TIRAGE_CAM - 0.015, 0));
+  return g;
+}
+
+// ---------- Construction de l'instrument ----------
+let rayonsMain = null;
+function construire() {
+  G = geometrie();
+  for (const p of [tube, primaire, secondaire, objectif, focuser, barlow, camera, lumiere, masque]) S.viderElement(p);
+  rayonsMain = faisceau(0.55, 0.38);
+  primaire.group.visible = secondaire.group.visible = G.newton;
+  objectif.group.visible = !G.newton;
+  barlow.group.visible = G.barlow;
+  const inst = INSTR[st.inst];
+
+  if (G.newton) {
+    // tube en coupe
+    tube.ancre.set(-1.0, RT_N + 0.05, 0);
+    tube.texte = "Tube d'acier qui tient le miroir et le porte-oculaire à distance fixe. Quand la nuit fraîchit, il se raccourcit d'environ 10 µm par degré : le capteur se rapproche du miroir et sort de la zone critique en 3 °C environ. Il faut refaire la mise au point au cours de la nuit (curseur « Refroidissement »).";
+    tube.chiffres = "Miroir – porte-oculaire ≈ 0,8 m · acier : 12 µm par °C et par mètre · dérive ≈ 10 µm par °C (le miroir, plus lent à refroidir, ne compense qu'avec retard)";
+    S.add(tube, demiX(RT_N, TUBE_BACK, TUBE_FRONT, M.peinture()));
+    S.add(tube, demiX(RT_N - 0.015, TUBE_BACK, TUBE_FRONT, M.flocage()));
+    S.add(tube, mesh(axeX(new THREE.CylinderGeometry(RT_N + 0.03, RT_N + 0.03, 0.08, 72)), M.noir(), TUBE_BACK - 0.04));
+    // miroir primaire parabolique
+    primaire.ancre.set(XP - 0.1, RM + 0.1, 0);
+    {
+      const pts = [], T = 0.2;
+      for (let i = 0; i <= 24; i++) { const r = (i / 24) * RM; pts.push(new THREE.Vector2(r, r * r / (4 * F_N))); }
+      pts.push(new THREE.Vector2(RM, -T), new THREE.Vector2(0.001, -T));
+      const g = new THREE.LatheGeometry(pts, 96); g.rotateZ(-Math.PI / 2);
+      S.add(primaire, mesh(g, ouvert(M.miroir()), XP));
+      S.add(primaire, mesh(axeX(new THREE.CylinderGeometry(RM - 0.002, RM - 0.002, T - 0.01, 96, 1, true)), M.verre(), XP - T / 2));
+    }
+    // secondaire et araignée
+    secondaire.ancre.set(XS + 0.25, -0.45, 0);
+    {
+      const g = new THREE.CylinderGeometry(SEC_R, SEC_R, 0.06, 64); g.rotateX(Math.PI / 2); g.scale(Math.SQRT2, 1, 1);
+      const nn = new THREE.Vector3(-1, 1, 0).normalize(), ax = new THREE.Vector3(1, 1, 0).normalize(), ay = new THREE.Vector3().crossVectors(nn, ax);
+      const m = S.add(secondaire, mesh(g, M.miroir(), XS));
+      m.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(ax, ay, nn));
+      S.add(secondaire, mesh(axeX(new THREE.CylinderGeometry(0.11, 0.11, 0.55, 24)), M.noir(), XS + 0.36));
+      for (let k = 0; k < 4; k++) {
+        const a = Math.PI / 4 + k * Math.PI / 2, len = RT_N - 0.12;
+        if (Math.cos(a) > 0.1) continue; // tube en coupe : on ne garde que les branches de la moitié arrière
+        const br = S.add(secondaire, mesh(new THREE.BoxGeometry(0.14, len, 0.01), M.noir(), XS + 0.55));
+        br.rotation.x = Math.PI / 2 - a;
+        br.position.y = Math.sin(a) * (0.12 + len / 2); br.position.z = Math.cos(a) * (0.12 + len / 2);
+      }
+    }
+    // porte-oculaire
+    focuser.ancre.set(XS + 0.5, RT_N + 0.45, 0);
+    S.add(focuser, demiY(0.46, RT_N - 0.04, RT_N + 0.1, M.noir(), XS, 0, true));
+    S.add(focuser, demiY(0.33, RT_N + 0.1, RT_N + 0.55, M.noir(), XS));
+    S.add(focuser, demiY(0.26, RT_N + 0.3, G.yC0, M.alu(), XS));
+    S.add(focuser, mesh(axeZ(new THREE.CylinderGeometry(0.05, 0.05, 1.3, 12)), M.alu(), XS + 0.38, RT_N + 0.32, 0));
+    for (const s of [-1, 1]) S.add(focuser, mesh(axeZ(new THREE.CylinderGeometry(0.17, 0.17, 0.12, 24)), M.caoutchouc(), XS + 0.38, RT_N + 0.32, s * 0.65));
+    // Barlow ×2
+    if (G.barlow) {
+      barlow.ancre.set(XS + 0.3, YB + 0.1, 0);
+      const g = new THREE.Group();
+      g.add(demiY(0.2, -0.15, 0.45, M.noir()));
+      const lg = new THREE.Group(); lg.rotation.z = -Math.PI / 2;
+      lg.add(lentille(0.17, 0.03, 0.06, -0.02, -0.02));
+      g.add(lg);
+      g.position.set(XS, YB, 0);
+      S.add(barlow, g);
+    }
+    // caméra
+    camera.ancre.set(XS + 0.5, G.yC0 + 0.55, 0);
+    const cam = construireCamera(); cam.position.set(XS, G.yC0, 0);
+    S.add(camera, cam);
+    // masque devant le tube
+    masque.ancre.set(TUBE_FRONT + 0.05, RT_N + 0.12, 0);
+    S.add(masque, construireMasque(RT_N + 0.02, TUBE_FRONT + 0.04, (inst.N * inst.D) / 150 / 100));
+    // cône de lumière : du primaire au secondaire, puis jusqu'au foyer (via la Barlow)
+    lumiere.ancre.set(-1.2, 0.55, 0);
+    const rS = RM * (XP + F_N - XS) / F_N;
+    S.add(lumiere, troncCone(RM, rS, XP, XS, SEG[1], 0.06, 0.3));
+    const v = new THREE.Group(); v.rotation.z = Math.PI / 2; v.position.set(XS, 0, 0);
+    if (G.barlow) {
+      const rB = rS * (YF_N - YB) / YF_N;
+      v.add(troncCone(rS, rB, 0, YB, SEG[2], 0.08, 0.35));
+      v.add(troncCone(rB, 0, YB, YF_B, SEG[3], 0.1, 0.4));
+    } else v.add(troncCone(rS, 0, 0, YF_N, SEG[2], 0.08, 0.35));
+    S.add(lumiere, v);
+    // rayons
+    const P = [XP + F_N, 0, 0];
+    rayonsMain.poser([[0.85, 0], [-0.85, 0], [0, 0.72], [0, -0.72]].map(([y0, z0]) => {
+      const A = [TUBE_FRONT + 3.5, y0, z0], H = [XP + (y0 * y0 + z0 * z0) / (4 * F_N), y0, z0];
+      const d = [P[0] - H[0], P[1] - H[1], P[2] - H[2]];
+      const t = (XS - H[0] + H[1]) / (d[0] - d[1]);
+      const Sp = [H[0] + d[0] * t, H[1] + d[1] * t, H[2] + d[2] * t];
+      const P2 = [XS, YF_N, 0];
+      if (!G.barlow) return { pts: [A, H, Sp, P2], cols: [SEG[0], SEG[1], SEG[2]] };
+      const o = [P2[0] - Sp[0], P2[1] - Sp[1], P2[2] - Sp[2]], k = (YB - Sp[1]) / o[1];
+      const B = [Sp[0] + o[0] * k, YB, Sp[2] + o[2] * k];
+      return { pts: [A, H, Sp, B, [XS, YF_B, 0]], cols: [SEG[0], SEG[1], SEG[2], SEG[3]] };
+    }));
+  } else {
+    // lunette : tube et pare-buée en coupe
+    tube.ancre.set(0.2, RT_L + 0.06, 0);
+    tube.texte = "Tube d'aluminium qui tient l'objectif et le porte-oculaire à distance fixe. Quand la nuit fraîchit, il se raccourcit : le capteur se rapproche de l'objectif. À f/6, la zone critique est plus épaisse qu'à f/5 : on tient environ 5 °C avant de devoir refaire la mise au point.";
+    tube.chiffres = "Longueur ≈ 0,5 m · aluminium : 23 µm par °C et par mètre · dérive ≈ 10 µm par °C";
+    S.add(tube, demiX(RT_L, TB_L, XO - 0.05, M.peinture()));
+    S.add(tube, demiX(RT_L - 0.012, TB_L, XO - 0.05, M.flocage()));
+    S.add(tube, demiX(RT_L + 0.04, XO - 0.25, XO + 0.85, M.noir()));
+    objectif.ancre.set(XO - 0.3, RT_L + 0.1, 0);
+    const lent = objectifLunette("apo", R_L, XO);
+    for (const l of lent) S.add(objectif, lentille(R_L, l.xv, l.t, l.sf, l.sb));
+    S.add(objectif, demiX(RT_L - 0.02, lent.at(-1).xv - lent.at(-1).t - 0.05, lent[0].xv + 0.05, M.noir()));
+    // porte-oculaire (vers −X)
+    focuser.ancre.set(TB_L - 0.17, -0.75, 0.5);
+    S.add(focuser, demiX(0.5, TB_L - 0.35, TB_L, M.noir()));
+    S.add(focuser, demiX(0.33, G.xC0, TB_L - 0.1, M.alu()));
+    S.add(focuser, mesh(new THREE.BoxGeometry(0.28, 0.14, 0.7), M.noir(), TB_L - 0.17, -0.58, 0));
+    S.add(focuser, mesh(axeZ(new THREE.CylinderGeometry(0.04, 0.04, 1.1, 12)), M.alu(), TB_L - 0.17, -0.62, 0));
+    for (const s of [-1, 1]) S.add(focuser, mesh(axeZ(new THREE.CylinderGeometry(0.15, 0.15, 0.1, 24)), M.caoutchouc(), TB_L - 0.17, -0.62, s * 0.5));
+    // caméra : axe local Y tourné vers −X
+    camera.ancre.set(G.xC0 - 0.45, 0.45, 0);
+    const cam = construireCamera(); cam.rotation.z = Math.PI / 2; cam.position.set(G.xC0, 0, 0);
+    S.add(camera, cam);
+    masque.ancre.set(XO + 0.9, RT_L + 0.14, 0);
+    S.add(masque, construireMasque(RT_L + 0.04, XO + 0.88, (inst.N * inst.D) / 150 / 100));
+    lumiere.ancre.set(0.6, 0.18, 0);
+    S.add(lumiere, troncCone(0, R_L, XF_L, XO, SEG[2], 0.08, 0.35));
+    rayonsMain.poser([[0.3, 0], [-0.3, 0], [0, 0.3], [0, -0.3]].map(([y0, z0]) => (
+      { pts: [[XO + 3, y0, z0], [XO, y0, z0], [XF_L, 0, 0]], cols: [SEG[0], SEG[2]] })));
+  }
+  S.add(lumiere, rayonsMain.group);
+
+  // loupe et liaisons vers le foyer de l'instrument
+  loupe.position.copy(G.loupe);
+  vider(liaison);
+  loupe.updateMatrixWorld();
+  const pts = [];
+  for (const [x, y] of [[-XL, -YL], [XL, -YL]]) pts.push(G.foyer.clone(), loupe.localToWorld(new THREE.Vector3(x, y, 0)));
+  const l = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineDashedMaterial({ color: 0xc4d0e0, dashSize: 0.14, gapSize: 0.1, transparent: true, opacity: 0.35, depthWrite: false }));
+  l.computeLineDistances();
+  liaison.add(l, (() => { const h = halo(COULEURS.corail, 0.35); h.position.copy(G.foyer); return h; })());
+}
+// ---------- Contenu de la loupe (refait à chaque réglage) ----------
+const rayonsLoupe = faisceau(0.6, 0.22, 96);
+S.add(cone, rayonsLoupe.group);
+const coneSurf = new THREE.Group(); S.add(cone, coneSurf);
+const zoneGrp = new THREE.Group(); S.add(zone, zoneGrp);
+const foyerPt = S.add(foyer, mesh(new THREE.SphereGeometry(0.07, 16, 12), M.lumineux(COULEURS.corail)));
+const foyerHalo = halo(COULEURS.corail, 0.9); foyer.group.add(foyerHalo);
+const plaque = S.add(capteur, mesh(new THREE.BoxGeometry(0.06, 5.6, 5.6), M.silicium()));
+plaque.material.opacity = 0.55;
+const tache = mesh(new THREE.RingGeometry(0.5, 1, 64).rotateY(Math.PI / 2), M.lumineux(COULEURS.ambre, 0.85));
+tache.material.blending = THREE.AdditiveBlending;
+S.add(capteur, tache);
+const tacheHalo = halo(COULEURS.ambre, 1); capteur.group.add(tacheHalo);
+let cleLoupe = "", cleZone = "", epsTache = null;
+/** Vide un groupe d'un élément avant de le reconstruire (les matériaux libérés sortent aussi de la surbrillance). */
+function refaire(part, grp) {
+  grp.traverse((q) => { if (q.material) part.materials.delete(q.material); });
+  vider(grp);
+}
+function majLoupe(o) {
+  // capteur borné au cadre de la loupe (le texte garde la vraie valeur)
+  const x0 = -XL + 0.2, xs = Math.max(x0 + 0.3, Math.min(XL - 0.3, o.delta / 100)), k = 1 / (2 * o.N);
+  // cône (surface) : il converge jusqu'au foyer, puis diverge jusqu'au capteur
+  const cle = `${o.N}|${xs}|${o.eps}`;
+  if (cle !== cleLoupe) {
+    cleLoupe = cle;
+    refaire(cone, coneSurf);
+    const xa = Math.min(0, xs);
+    coneSurf.add(troncCone(-x0 * k, -xa * k, x0, xa, SEG[2], 0.1, 0.35));
+    if (xs > 0.001) coneSurf.add(troncCone(0, xs * k, 0, xs, SEG[3], 0.1, 0.35));
+    // rayons : bord de la pupille et mi-hauteur, dans deux plans
+    const tr = [];
+    for (const rho of [1, 0.62]) for (const [u, w] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const at = (x) => [x, -u * rho * x * k, -w * rho * x * k];
+      tr.push(xs > 0 ? { pts: [at(x0), [0, 0, 0], at(xs)], cols: [SEG[2], SEG[3]] } : { pts: [at(x0), at(xs)], cols: [SEG[2]] });
+    }
+    rayonsLoupe.poser(tr);
+    S.add(cone, coneSurf); // rend les nouvelles surfaces cliquables
+  }
+  if (`${o.N}` !== cleZone) {
+    // zone critique : tranche de ±2,44 λ N²
+    cleZone = `${o.N}`;
+    refaire(zone, zoneGrp);
+    const ep = o.cfz / 100;
+    const tranche = zoneGrp.add(mesh(axeX(new THREE.CylinderGeometry(2.2, 2.2, ep, 64)), M.lumineux(COULEURS.froid, 0.14))).children[0];
+    tranche.raycast = () => {}; // la tranche ne doit pas masquer le foyer ni le capteur (on la choisit par son étiquette)
+    const bords = [];
+    for (const s of [-1, 1]) for (let i = 0; i < 64; i++) {
+      const a = i / 64 * 2 * Math.PI, b = (i + 1) / 64 * 2 * Math.PI;
+      bords.push(new THREE.Vector3(s * ep / 2, 2.2 * Math.cos(a), 2.2 * Math.sin(a)), new THREE.Vector3(s * ep / 2, 2.2 * Math.cos(b), 2.2 * Math.sin(b)));
+    }
+    zoneGrp.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(bords), new THREE.LineBasicMaterial({ color: COULEURS.froid, transparent: true, opacity: 0.6, depthWrite: false })));
+    S.add(zone, zoneGrp);
+  }
+  zone.group.visible = S.state.zone;
+  // capteur et tache de l'étoile sur le capteur
+  plaque.position.x = xs;
+  const Rg = Math.abs(o.delta) * k / 100, rmin = o.fwhm / 200;
+  tache.visible = Rg > rmin;
+  tache.position.x = xs - 0.04;
+  tache.scale.setScalar(Math.max(Rg, 1e-3));
+  if (o.eps !== epsTache) {
+    epsTache = o.eps;
+    tache.geometry.dispose();
+    tache.geometry = new THREE.RingGeometry(Math.max(o.eps, 0.02), 1, 64).rotateY(Math.PI / 2);
+  }
+  tacheHalo.position.set(xs - 0.05, 0, 0);
+  tacheHalo.scale.setScalar(Math.max(2 * Rg, 2 * rmin) * 1.6 + 0.25);
+  tacheHalo.material.opacity = Rg > 3 * rmin ? 0.35 : 1;
+  foyerHalo.scale.setScalar(Math.max(0.5, o.airy / 100 * 6));
+}
+
+// ---------- Image de la caméra ----------
+const BRUIT = (() => { const r = alea(11), a = new Float32Array(NI * NI); for (let q = 0; q < a.length; q++) a[q] = gauss(r); return a; })();
+const PUPS = new Map();
+const pupPts = (eps, m) => { const c = eps + "|" + m; if (!PUPS.has(c)) PUPS.set(c, pupille(m, eps)); return PUPS.get(c); };
+function flouGauss(a, n, sig) {
+  const R = Math.max(1, Math.ceil(3 * sig)), k = [];
+  let s = 0;
+  for (let d = -R; d <= R; d++) { const w = Math.exp(-d * d / (2 * sig * sig)); k.push(w); s += w; }
+  for (let i = 0; i < k.length; i++) k[i] /= s;
+  const t = new Float32Array(n * n), out = new Float32Array(n * n);
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    let v = 0;
+    for (let d = -R; d <= R; d++) { const xx = x + d; if (xx >= 0 && xx < n) v += a[y * n + xx] * k[d + R]; }
+    t[y * n + x] = v;
+  }
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    let v = 0;
+    for (let d = -R; d <= R; d++) { const yy = y + d; if (yy >= 0 && yy < n) v += t[yy * n + x] * k[d + R]; }
+    out[y * n + x] = v;
+  }
+  return out;
+}
+function lire(a, n, x, y) {
+  const i = Math.floor(x), j = Math.floor(y);
+  if (i < 0 || j < 0 || i >= n - 1 || j >= n - 1) return 0;
+  const fx = x - i, fy = y - j, q = j * n + i;
+  return a[q] * (1 - fx) * (1 - fy) + a[q + 1] * fx * (1 - fy) + a[q + n] * (1 - fx) * fy + a[q + n + 1] * fx * fy;
+}
+/** Aigrette de diffraction : l'image est étalée le long de la direction (dx, dy), avec une décroissance exponentielle. */
+function aigrette(core, n, dx, dy, poids, longueur, out) {
+  const L = Math.ceil(longueur * 4), w = [];
+  let s = 0;
+  for (let t = 1; t <= L; t++) { const e = Math.exp(-t / longueur); w.push(e); s += 2 * e; }
+  for (let t = 0; t < L; t++) w[t] *= poids / s;
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) {
+    let v = 0;
+    for (let t = 1; t <= L; t++) v += w[t - 1] * (lire(core, n, x - t * dx, y - t * dy) + lire(core, n, x + t * dx, y + t * dy));
+    out[y * n + x] += v;
+  }
+}
+let imgCam = null;
+function calculerImage(o) {
+  const n = NI, h = n / 2, R = o.delta / (2 * o.N) / PIX, sig = Math.max(0.5, Math.hypot(o.sigma, PIX / Math.sqrt(12)) / PIX);
+  const m = Math.min(160, Math.max(52, 4 * Math.ceil(Math.abs(R) / (1.6 * sig)))); // assez de rayons pour une tache lisse
+  const mask = S.state.bahtinov, pts = pupPts(o.eps, m), w = 1 / pts.length;
+  const acc = [0, 1, 2].slice(0, mask ? 3 : 1).map(() => new Float32Array(n * n));
+  for (const [u, vv] of pts) {
+    const r = !mask ? 0 : u < 0 ? 0 : vv > 0 ? 1 : 2;
+    const x = h - u * R - 0.5, y = h + vv * R - 0.5; // image = −(point de la pupille) × R ; y vers le bas dans le canvas
+    const i = Math.floor(x), j = Math.floor(y), fx = x - i, fy = y - j, a = acc[r];
+    if (i < 0 || j < 0 || i >= n - 1 || j >= n - 1) continue;
+    a[j * n + i] += w * (1 - fx) * (1 - fy); a[j * n + i + 1] += w * fx * (1 - fy);
+    a[(j + 1) * n + i] += w * (1 - fx) * fy; a[(j + 1) * n + i + 1] += w * fx * fy;
+  }
+  const I = new Float32Array(n * n);
+  if (mask) {
+    const dirs = [[0, 1], [Math.sin(THETA), Math.cos(THETA)], [-Math.sin(THETA), Math.cos(THETA)]];
+    acc.forEach((a, r) => {
+      const c = flouGauss(a, n, sig);
+      for (let q = 0; q < I.length; q++) I[q] += 0.5 * 0.4 * c[q];
+      aigrette(c, n, dirs[r][0], -dirs[r][1], 0.5 * 0.6, 14, I);
+    });
+  } else {
+    const c = flouGauss(acc[0], n, sig);
+    for (let q = 0; q < I.length; q++) I[q] = c[q];
+    if (o.eps > 0) for (const a of [Math.PI / 4, 3 * Math.PI / 4]) aigrette(c, n, Math.cos(a), Math.sin(a), 0.004, 8, I);
+  }
+  // affichage : étirement « asinh » réglé sur l'étoile nette, comme un logiciel d'acquisition, plus le fond du ciel
+  const ref = 0.85 / (2 * Math.PI * sig * sig), I0 = ref / 1500, norm = Math.asinh(ref / I0);
+  const cv = document.createElement("canvas"); cv.width = cv.height = n;
+  const ctx = cv.getContext("2d"), img = ctx.createImageData(n, n);
+  for (let q = 0; q < n * n; q++) {
+    const s = Math.min(1, Math.asinh(I[q] / I0) / norm), f = Math.max(0, 0.05 + 0.014 * BRUIT[q]);
+    img.data[q * 4] = 255 * Math.min(1, s + f * 0.8); img.data[q * 4 + 1] = 255 * Math.min(1, s * 0.96 + f * 0.85); img.data[q * 4 + 2] = 255 * Math.min(1, s * 0.84 + f);
+    img.data[q * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return cv;
+}
+function dessinerImage() {
+  const ap = S.apercus[0], cv = ap.canvas, W = cv.clientWidth, o = O;
+  if (W && imgCam) {
+    const dpr = Math.min(devicePixelRatio, 2);
+    cv.width = Math.round(W * dpr); cv.height = Math.round(W * dpr); cv.style.height = W + "px";
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(imgCam, 0, 0, W, W);
+    ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.strokeRect(0.5, 0.5, W - 1, W - 1);
+    // échelle : 10 pixels
+    const p = W / NI;
+    ctx.fillStyle = "rgba(246,249,253,0.8)"; ctx.fillRect(8, W - 12, 10 * p, 2);
+    ctx.font = "11px Arial"; ctx.fillText(`10 px = ${v(10 * PIX, 1)} µm`, 8, W - 17);
+  }
+  const d = o.delta, dedans = Math.abs(d) <= o.demi;
+  const cote = d > 0 ? "trop loin" : "trop près";
+  const peu = o.flou < 2 * o.fwhm; // juste hors de la zone : la turbulence masque encore le défaut
+  const h2 = dedans ? "Net : dans la zone critique" : peu ? `Hors zone critique : capteur ${cote}` : `Flou : capteur ${cote}`;
+  const hfrPx = hfr(d, o) / PIX;
+  const forme = peu
+    ? `l'étoile grossit à peine : la turbulence et la diffraction (${um(o.fwhm)} µm) dominent encore`
+    : `l'étoile s'étale en ${o.eps > 0 ? "un beignet troué par l'ombre du secondaire" : "un disque plein"}`;
+  let txt = dedans
+    ? "Le capteur coupe le cône dans la zone critique : la tache de flou reste plus petite que le disque d'Airy. L'étoile est aussi fine qu'au foyer exact."
+    : `Le capteur coupe le cône à ${um(Math.abs(d))} µm ${d > 0 ? "après" : "avant"} sa pointe : la tache de flou géométrique mesure ${um(o.flou)} µm, et ${forme}.`;
+  if (o.flou / PIX > NI * 0.9) txt += " L'étoile déborde du champ affiché.";
+  if (S.state.bahtinov) {
+    const b = bahtinov(o, d), bp = Math.abs(b) / PIX;
+    txt += bp < 1
+      ? ` <strong>Masque :</strong> l'aigrette centrale passe au milieu du X (écart ${um(Math.abs(b))} µm, moins d'un pixel).`
+      : ` <strong>Masque :</strong> l'aigrette centrale est décalée de ${um(Math.abs(b))} µm (${v(bp, 1)} pixel${bp >= 2 ? "s" : ""}) vers la ${b > 0 ? "droite" : "gauche"} : capteur ${cote}. On tourne la molette jusqu'à la centrer.`;
+  }
+  ap.legende.innerHTML = `<h2>${h2}</h2>
+    <p class="spec">Écart au foyer ${signe(d)} µm · flou ${um(o.flou)} µm (${v(o.flou / PIX, 1)} px) · HFR ${v(hfrPx, 1)} px · zone critique ±${um(o.demi)} µm</p>
+    <p>${txt}</p>
+    <p class="spec">1 pixel = ${v(PIX, 2)} µm = ${v(o.ech, 2)}″ · turbulence ${v(SEEING, 1)}″ (${um(o.fwhmSee)} µm) · disque d'Airy ${um(o.airy)} µm</p>`;
+}
+
+// ---------- Courbe en V et autofocus par jalons ----------
+const af = { etat: "repos", pts: [], file: [], ext: 0, t: 0, de: 0, vers: 0, fit: null, msg: "", tirage: 0, pas: 0, r: null };
+let auto = false;
+function regler(x) { auto = true; S.regler("pos", Math.round(x / 5) * 5); auto = false; }
+function presseAF() { document.getElementById("r-af-go").setAttribute("aria-pressed", String(af.etat !== "repos")); }
+function lancerAF() {
+  const o = O;
+  af.pts = []; af.fit = null; af.ext = 0; af.tirage++; af.msg = ""; af.pas = o.pas;
+  af.r = alea(17 + af.tirage * 7919);
+  const c = S.state.pos;
+  af.file = [];
+  for (let k = -4; k <= 4; k++) if (Math.abs(c + k * af.pas) <= DMAX) af.file.push(c + k * af.pas);
+  af.etat = "va";
+  presseAF();
+  prochain();
+  if (S.reduced) { while (af.etat !== "repos") pas(1); }
+}
+function arreterAF() { if (af.etat !== "repos") { af.etat = "repos"; af.msg = "Autofocus interrompu : vous avez repris la main."; presseAF(); } }
+function effacerAF(redessiner) { af.etat = "repos"; af.pts = []; af.fit = null; af.msg = ""; presseAF(); if (redessiner) maj(); }
+function prochain() {
+  if (!af.file.length) return conclure();
+  af.de = S.state.pos; af.vers = af.file.shift(); af.t = 0; af.etat = "va";
+}
+function conclure() {
+  const pts = [...af.pts].sort((a, b) => a.x - b.x);
+  let i = 0;
+  pts.forEach((p, k) => { if (p.h < pts[i].h) i = k; });
+  if (i < 2 || i > pts.length - 3) { // le minimum est au bord : on prolonge de ce côté (comme NINA)
+    const cote = i < 2 ? -1 : 1, base = cote < 0 ? pts[0].x : pts.at(-1).x;
+    const neufs = [base + cote * af.pas, base + 2 * cote * af.pas].filter((x) => Math.abs(x) <= DMAX);
+    if (af.ext < 8 && neufs.length) { af.ext++; af.file = neufs; return prochain(); }
+    af.etat = "repos"; presseAF();
+    af.msg = "Échec : le minimum de la courbe est au bout de la course. Faites d'abord une mise au point grossière, puis relancez.";
+    return;
+  }
+  // ajustement d'une hyperbole HFR = √(a² + b²·(x − c)²) : HFR² est un polynôme du second degré en x
+  // (moindres carrés pondérés par 1/HFR⁴, pour que les jalons du fond du V comptent autant que ceux des flancs)
+  const m = [[0, 0, 0], [0, 0, 0], [0, 0, 0]], y = [0, 0, 0], K = 1000;
+  for (const p of pts) {
+    const u = p.x / K, w = 1 / p.h ** 4, base = [1, u, u * u];
+    for (let r = 0; r < 3; r++) { y[r] += w * base[r] * p.h * p.h; for (let c = 0; c < 3; c++) m[r][c] += w * base[r] * base[c]; }
+  }
+  const det3 = (q) => q[0][0] * (q[1][1] * q[2][2] - q[1][2] * q[2][1]) - q[0][1] * (q[1][0] * q[2][2] - q[1][2] * q[2][0]) + q[0][2] * (q[1][0] * q[2][1] - q[1][1] * q[2][0]);
+  const D = det3(m), cr = [0, 1, 2].map((k) => det3(m.map((row, r) => row.map((val, c) => (c === k ? y[r] : val)))) / D);
+  const b2 = cr[2] / (K * K), c0 = -cr[1] / (2 * cr[2]) * K, a2 = cr[0] - cr[1] * cr[1] / (4 * cr[2]);
+  if (!(b2 > 0) || !(a2 > 0) || !Number.isFinite(c0)) {
+    af.etat = "repos"; presseAF();
+    af.msg = "Échec : les jalons ne dessinent pas de V net. Relancez l'autofocus près du foyer.";
+    return;
+  }
+  const x = c0;
+  af.fit = { a: Math.sqrt(a2), b: Math.sqrt(b2), x, xs: [pts[0].x, pts.at(-1).x] };
+  af.de = S.state.pos; af.vers = Math.max(-DMAX, Math.min(DMAX, x)); af.t = 0; af.etat = "final";
+}
+function pas(dt) {
+  if (af.etat === "va" || af.etat === "final") {
+    af.t = Math.min(1, af.t + dt / 0.45);
+    const k = af.t < 0.5 ? 2 * af.t * af.t : 1 - 2 * (1 - af.t) ** 2;
+    regler(af.de + (af.vers - af.de) * k);
+    if (af.t >= 1) {
+      if (af.etat === "va") { af.etat = "pose"; af.t = 0; }
+      else {
+        af.etat = "repos"; presseAF();
+        const o = O, e = Math.round(af.vers / 5) * 5 - o.decal;
+        af.msg = `Meilleure position : ${signe(Math.round(af.vers / 5) * 5)} µm. Le vrai foyer est à ${signe(o.decal)} µm : écart de ${um(Math.abs(e))} µm, ${Math.abs(e) <= o.demi ? "bien dans la zone critique (±" + um(o.demi) + " µm)." : "hors de la zone critique : relancez."}`;
+        maj();
+      }
+    }
+  } else if (af.etat === "pose") {
+    af.t += dt / 0.35;
+    if (af.t >= 1) {
+      const o = O;
+      af.pts.push({ x: S.state.pos, h: hfr(S.state.pos - o.decal, o) / PIX * (1 + 0.03 * gauss(af.r)) });
+      prochain(); maj();
+    }
+  }
+}
+function nice(x) { const p = 10 ** Math.floor(Math.log10(x)), m = x / p; return (m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10) * p; }
+function dessinerV() {
+  const ap = S.apercus[1], cv = ap.canvas, W = cv.clientWidth, o = O;
+  const besoin = Math.max(4.6 * o.pas, Math.abs(S.state.pos) * 1.08, Math.abs(o.decal) + 3 * o.pas, ...af.pts.map((p) => Math.abs(p.x) * 1.06));
+  const xr = [100, 200, 300, 500, 750, 1000].find((x) => x >= besoin) ?? 1000;
+  if (W) {
+    const H = Math.round(W * 0.66), dpr = Math.min(devicePixelRatio, 2);
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H);
+    const courbe = [];
+    for (let i = 0; i <= 80; i++) { const x = -xr + 2 * xr * i / 80; courbe.push([x, hfr(x - o.decal, o) / PIX]); }
+    const ymax = nice(Math.max(...courbe.map((c) => c[1]), ...af.pts.map((p) => p.h)) * 1.05);
+    const l = 30, r = 8, t = 8, b = 30, X = (x) => l + (x + xr) / (2 * xr) * (W - l - r), Y = (h) => H - b - h / ymax * (H - b - t);
+    // zone critique autour du vrai foyer
+    ctx.fillStyle = "rgba(143,211,207,0.16)";
+    ctx.fillRect(X(o.decal - o.demi), t, Math.max(1, X(o.decal + o.demi) - X(o.decal - o.demi)), H - b - t);
+    // grille et graduations
+    ctx.font = "10.5px Arial"; ctx.fillStyle = "#c4d0e0"; ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 1;
+    const etroit = W < 260, gx = nice(xr / (etroit ? 1.2 : 2.5)), gy = nice(ymax / (etroit ? 2.5 : 4));
+    ctx.textAlign = "center";
+    for (let x = -Math.floor(xr / gx) * gx; x <= xr + 1e-6; x += gx) {
+      ctx.beginPath(); ctx.moveTo(X(x) + 0.5, t); ctx.lineTo(X(x) + 0.5, H - b); ctx.stroke();
+      ctx.fillText(signe(x), X(x), H - b + 12);
+    }
+    ctx.textAlign = "right";
+    for (let y = 0; y <= ymax + 1e-6; y += gy) {
+      ctx.beginPath(); ctx.moveTo(l, Y(y) + 0.5); ctx.lineTo(W - r, Y(y) + 0.5); ctx.stroke();
+      ctx.fillText(v(y, gy < 1 ? 1 : 0), l - 4, Y(y) + 3.5);
+    }
+    ctx.textAlign = "center";
+    ctx.fillText(etroit ? "Position (µm)" : "Position du porte-oculaire (µm)", l + (W - l - r) / 2, H - 4);
+    ctx.save(); ctx.translate(10, t + (H - b - t) / 2); ctx.rotate(-Math.PI / 2); ctx.fillText("HFR (px)", 0, 0); ctx.restore();
+    // courbe théorique
+    ctx.strokeStyle = "rgba(255,200,97,0.5)"; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]);
+    ctx.beginPath(); courbe.forEach(([x, h], i) => (i ? ctx.lineTo(X(x), Y(h)) : ctx.moveTo(X(x), Y(h)))); ctx.stroke();
+    ctx.setLineDash([]);
+    // droites de tendance et meilleure position
+    if (af.fit) {
+      const f = af.fit, hy = (x) => Math.hypot(f.a, f.b * (x - f.x));
+      ctx.strokeStyle = "rgba(255,154,74,0.35)"; ctx.lineWidth = 1;   // asymptotes : les deux flancs du V
+      ctx.beginPath(); ctx.moveTo(X(-xr), Y(Math.min(ymax, f.b * (f.x + xr)))); ctx.lineTo(X(f.x), Y(0)); ctx.lineTo(X(xr), Y(Math.min(ymax, f.b * (xr - f.x)))); ctx.stroke();
+      ctx.strokeStyle = "rgba(255,154,74,0.95)"; ctx.lineWidth = 1.8;  // hyperbole ajustée
+      ctx.beginPath();
+      for (let i = 0; i <= 80; i++) { const x = f.xs[0] + (f.xs[1] - f.xs[0]) * i / 80; i ? ctx.lineTo(X(x), Y(Math.min(ymax, hy(x)))) : ctx.moveTo(X(x), Y(Math.min(ymax, hy(x)))); }
+      ctx.stroke();
+      ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(X(f.x), t); ctx.lineTo(X(f.x), H - b); ctx.stroke(); ctx.setLineDash([]);
+    }
+    // jalons mesurés
+    ctx.fillStyle = "#ff6b5e";
+    for (const p of af.pts) { ctx.beginPath(); ctx.arc(X(p.x), Y(Math.min(p.h, ymax)), 3.5, 0, 2 * Math.PI); ctx.fill(); }
+    // position actuelle
+    const hc = hfr(o.delta, o) / PIX;
+    ctx.strokeStyle = "rgba(246,231,176,0.55)"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(X(S.state.pos) + 0.5, t); ctx.lineTo(X(S.state.pos) + 0.5, H - b); ctx.stroke();
+    ctx.fillStyle = "#f6e7b0"; ctx.beginPath(); ctx.arc(X(S.state.pos), Y(Math.min(hc, ymax)), 4, 0, 2 * Math.PI); ctx.fill();
+  }
+  const n = af.pts.length;
+  let txt;
+  if (af.etat === "va" || af.etat === "pose") txt = `<strong>Jalon ${n + 1}</strong> : le moteur déplace le capteur de ${Math.round(Math.abs(af.vers - af.de))} µm, la caméra fait une pose, le logiciel mesure la taille des étoiles.`;
+  else if (af.msg) txt = af.msg;
+  else txt = "Le logiciel mesure la taille des étoiles (HFR : rayon qui contient la moitié de leur lumière) à plusieurs positions, de part et d'autre du foyer. Les points dessinent un V, arrondi en bas. Le logiciel y ajuste une courbe (une hyperbole, dont les deux flancs du V sont les asymptotes) : son point le plus bas donne le foyer. C'est l'autofocus de NINA, d'ASIAIR ou d'Ekos.";
+  ap.legende.innerHTML = `<h2>${n ? `${n} jalon${n > 1 ? "s" : ""} mesuré${n > 1 ? "s" : ""}` : "Courbe en V"}</h2>
+    <p>${txt}</p>
+    <p class="spec">Pas de ${o.pas} µm · 9 jalons prévus (moins en bout de course, davantage si le minimum est au bord) · HFR au foyer ${v(hfr(0, o) / PIX, 1)} px · bande bleue : zone critique (±${um(o.demi)} µm)</p>
+    <p>Plus l'instrument est ouvert, plus le V est étroit et plus le pas doit être fin : regardez l'échelle en passant de f/10 à f/5.</p>`;
+}
+
+// ---------- Mise à jour ----------
+function choisir(id) {
+  st.inst = id;
+  effacerAF(false);
+  construire();
+  S.regler("fd", INSTR[id].N);
+}
+// maj() calcule tout de suite l'optique (lue par l'autofocus) ; le reste, plus lourd, attend l'image suivante
+let sale = false;
+function maj() { O = optique(); sale = true; }
+function majComplete() {
+  const o = O;
+  for (const id in INSTR) document.getElementById(`r-in-${id}`).setAttribute("aria-pressed", String(id === st.inst && !o.libre));
+  sousTitre.textContent = o.libre
+    ? `F/D libre : ${o.D} mm à ${fdTxt(o.N)} · focale ${Math.round(o.F)} mm`
+    : `Exemple : ${o.inst.nom} · ${fdTxt(o.N)}`;
+  S.notice(o.libre ? `F/D libre (${fdTxt(o.N)}) : l'instrument dessiné ne change pas. La loupe, l'image et la courbe suivent le F/D choisi, pour un diamètre de ${o.D} mm.` : null);
+  masque.group.visible = S.state.bahtinov;
+  lumiere.group.visible = S.state.lumiere;
+  liaison.visible = true;
+  majLoupe(o);
+  lblCapteur.el.textContent = `Capteur · ${signe(o.delta)} µm`;
+  // fiches qui dépendent des réglages
+  cone.chiffres = `${fdTxt(o.N)} · demi-angle du cône ${v(Math.atan(1 / (2 * o.N)) * 180 / Math.PI, 1)}° · flou = écart ÷ ${v(o.N, o.libre ? 1 : 0)}`;
+  foyer.chiffres = `Disque d'Airy ${um(o.airy)} µm · étoile réelle ≈ ${um(o.fwhm)} µm à mi-hauteur (turbulence ${v(SEEING, 1)}″ sur ${Math.round(o.F)} mm)`;
+  zone.chiffres = `${fdTxt(o.N)} : ±2,44 × 0,55 × ${v(o.N, o.libre ? 1 : 0)}² = ±${um(o.demi)} µm · épaisseur ${um(o.cfz)} µm · critère de Rayleigh ±${um(o.rayleigh)} µm`;
+  capteur.chiffres = `Écart au foyer ${signe(o.delta)} µm · tache de ${um(o.flou)} µm, soit ${v(o.flou / PIX, 1)} pixels de 3,76 µm`
+    + (o.decal ? ` · tube refroidi de ${v(S.state.froid, 1)} °C : foyer décalé de ${um(o.decal)} µm, il faut ${o.inst.recul}` : "");
+  imgCam = calculerImage(o);
+  dessinerImage();
+  dessinerV();
+  S.refreshInfo();
+}
+
+// ---------- Animation ----------
+let largeurs = "";
+S.onFrame(({ dt, time }) => {
+  if (af.etat !== "repos") pas(dt);
+  if (sale) { sale = false; majComplete(); }
+  const ok = S.state.anim || S.reduced;
+  rayonsMain.photons.visible = rayonsLoupe.photons.visible = ok;
+  if (ok) { rayonsMain.animer(time, 4); rayonsLoupe.animer(time * 1.6, 3); }
+  const W = S.apercus.map((a) => a.canvas.clientWidth).join("|");
+  if (W !== largeurs && imgCam) { largeurs = W; dessinerImage(); dessinerV(); }
+});
+
+construire();
+S.start();
+</script>
+</body>
+</html>
