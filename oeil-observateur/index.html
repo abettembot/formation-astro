@@ -1,0 +1,634 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>L'œil de l'observateur</title>
+<meta name="description" content="Schéma 3D interactif de l'œil de l'observateur : pupille, cônes et bâtonnets, adaptation à l'obscurité et vision décalée sur M51 au Newton 200/1000.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, css, materiaux as M, axeX, mesh, lentille, faisceau, halo, legende } from "../commun/schema.js";
+
+// ---------- Échelle : 1 unité = 1 mm ----------
+// Œil droit de l'observateur, axe optique sur X : la lumière arrive de +X (côté oculaire).
+// L'observateur regarde vers +X, la tête droite (haut = +Y) : sa droite, donc sa tempe, est du côté +Z, son nez du côté −Z.
+const DEG = Math.PI / 180;
+const R_SCL = 12;           // sclérotique : globe de Ø 24 mm, centré à l'origine
+const R_RET = 11.75;        // rétine, juste à l'intérieur
+const C_COR = 5.23, R_COR = 7.8;      // cornée : rayon de courbure 7,8 mm, sommet à x = 13
+const XI = 9.55;            // plan de l'iris (pupille)
+const N = new THREE.Vector3(5.8, 0, 0); // point nodal (≈ 7,2 mm derrière le sommet de la cornée) : fovéa à ≈ 17,5 mm
+const Y_COUPE = 1.2;        // coupe horizontale : on retire tout ce qui est au-dessus de y = 1,2 mm
+const TA = { az: 15.5, el: -1.5, da: 2.75, de: 3.75 }; // tache aveugle dans le champ de vision (degrés, + = côté tempe)
+
+// ---------- Rétine : densités de photorécepteurs (d'après Curcio et al., 1990) ----------
+const C0 = 199000, R0 = 155000;  // pics par mm² : cônes au centre de la fovéa, bâtonnets vers 18°
+const cones = (e) => 4000 + 195000 * Math.exp(-e / 0.55) - 1000 * Math.min(e / 40, 1);
+const batonnets = (e) => e < 0.6 ? 0 : e <= 18 ? R0 * (1 - Math.exp(-(e - 0.6) / 4.5)) : R0 * (1 - Math.exp(-17.4 / 4.5)) * Math.exp(-(e - 18) / 60);
+const dansTache = (az, el) => ((az - TA.az) / TA.da) ** 2 + ((el - TA.el) / TA.de) ** 2 < 1;
+
+// ---------- Adaptation à l'obscurité (t en minutes, seuils en puissances de 10) ----------
+// Seuil des cônes : plateau atteint en 7 à 10 min. Seuil des bâtonnets : passe sous celui des cônes vers 8 min
+// (« cassure »), puis descend jusqu'à 30-40 min. 0 = seuil absolu de l'œil adapté à 25 ans.
+// À 60 ans (Jackson et al. 1999) : cristallin jauni, ≈ ×2 de lumière en moins dans le bleu-vert des bâtonnets
+// (+0,3 en log), un peu moins pour les cônes (+0,15) ; rhodopsine reconstituée ≈ 1,5 fois plus lentement.
+const AGES = {
+  jeune: { c: [2.5, 1.5, 1.8], r: [0, 10.3, 5.6], rho: 6, nom: "25 ans" },
+  senior: { c: [2.65, 1.5, 2.3], r: [0.3, 10, 8.4], rho: 9, nom: "60 ans" },
+};
+const Tc = (t, a = st.age) => { const [b, k, tau] = AGES[a].c; return b + k * Math.exp(-t / tau); };
+const Tr = (t, a = st.age) => { const [b, k, tau] = AGES[a].r; return b + k * Math.exp(-t / tau); };
+const T0 = 4;                                       // seuil de l'œil ébloui (cônes à t = 0)
+const cassure = (a = st.age) => { let t = 0; while (t < 40 && Tr(t, a) > Tc(t, a)) t += 0.05; return t; }; // relais cônes → bâtonnets
+const rhodopsine = (t) => 1 - Math.exp(-t / AGES[st.age].rho);   // fraction de pigment reconstituée
+const PUP_MAX = { jeune: 7, senior: 5 };
+const pupille = (t) => { const m = PUP_MAX[st.age]; return m - (m - 2) * Math.exp(-t / 0.2); }; // ouverture en ≈ 1 min
+
+// ---------- Oculaires sur le Newton 200/1000 ----------
+const D_TEL = 200, F_TEL = 1000;
+const OCULAIRES = {
+  o25: { nom: "Plössl 25 mm", f: 25, champ: 52, degagement: 17, label: "25 mm (×40)" },
+  o40: { nom: "Plössl 40 mm", f: 40, champ: 43, degagement: 28, label: "40 mm (×25)" },
+};
+const oc = () => OCULAIRES[st.oculaire];
+const G = () => F_TEL / oc().f;
+const Ps = () => D_TEL / G();
+
+// ---------- Regard ----------
+// Position du regard dans le champ de l'oculaire (degrés apparents, + = côté tempe, vers le haut), M51 étant au centre.
+const REGARDS = {
+  direct: { g: [0, 0], label: "Direct", titre: "Regard direct" },
+  tempe: { g: [12, 0], label: "Vers la tempe", titre: "Regard décalé de 12° vers la tempe" },
+  nez: { g: [-TA.az, -TA.el], label: "Vers le nez", titre: "Regard décalé de 15° vers le nez" },
+};
+
+const st = { t: 30, regard: "direct", age: "jeune", oculaire: "o25" };
+
+// ---------- M51 : brillance de surface (minutes d'arc, nord en haut) ----------
+// Valeurs en puissances de 10 au-dessus du seuil absolu, pour une pupille de sortie de 5 mm.
+function lumM51(x, y) {
+  const r = Math.hypot(x, y), th = Math.atan2(y, x);
+  let I = 3000 * Math.exp(-(r * r) / (2 * 0.3 * 0.3));                       // noyau
+  const ph = th - Math.log(Math.max(r, 0.2) / 0.6) / Math.tan(18 * DEG);
+  const bras = Math.pow(0.5 + 0.5 * Math.cos(2 * ph), 4);                    // deux bras spiraux
+  const disque = Math.exp(-r / 1.4) * (r < 5.5 ? 1 : Math.exp(-(r - 5.5) * 3));
+  I += 18 * disque * (0.12 + bras) * Math.min(1, r / 0.8);
+  const dx = x - 0.5, dy = y - 4.5, rc = Math.hypot(dx, dy);                 // NGC 5195, au nord
+  I += 300 * Math.exp(-(rc * rc) / (2 * 0.28 * 0.28)) + 8 * Math.exp(-rc / 0.6);
+  return I;
+}
+// étoiles du champ : [x, y en minutes d'arc, éclat]
+const ETOILES = [[-21, 13, 3.6], [15, -19, 3.0], [27, 19, 2.3], [-9, -27, 1.8], [33, -6, 1.4], [-30, -11, 1.1], [7, 31, 2.0],
+  [-14, 24, 1.3], [19, 4, 1.0], [-4, -12, 0.8], [40, 30, 2.6], [-42, -25, 2.1], [-36, 18, 1.6], [24, -34, 1.2]];
+
+// seuil de perception à (az, el) du centre du regard : [seuil, seuil des cônes]
+function seuil(az, el, t) {
+  if (dansTache(az, el)) return [Infinity, Infinity];
+  const e = Math.hypot(az, el);
+  const tc = Tc(t) + 0.25 * Math.log10(C0 / cones(e));
+  const r = batonnets(e);
+  const tr = r > 0 ? Tr(t) + 1.5 * Math.log10(R0 / r) : Infinity;
+  return [Math.min(tc, tr), tc];
+}
+// éclat perçu (0 à 1) d'un point de l'objet, de brillance L, placé à (az, el) du regard
+const percu = (L, az, el, t) => { const [s] = seuil(az, el, t); return Math.max(0, Math.min(1, (L - s) / 1.3)); };
+const gainPupille = (d) => 2 * Math.log10(Math.min(d, Ps()) / 5);                // objet étendu
+const gainEtoile = (d) => 2 * Math.log10(Math.min(d, Ps()) / Ps());               // étoile : perte seule
+
+// ---------- Géométrie de révolution autour de X, coupée au-dessus de y = ycut ----------
+// profil : [[x, rayon], ...] le long d'un méridien. Chaque cercle est limité à la partie y ≤ ycut, bord net.
+function tour(profil, ycut, nb = 96) {
+  const pos = [], idx = [];
+  for (const [x, r] of profil) {
+    const b0 = ycut == null || r <= ycut ? 0 : Math.acos(Math.max(-1, ycut / r));
+    for (let j = 0; j <= nb; j++) {
+      const b = b0 + (2 * Math.PI - 2 * b0) * j / nb;
+      pos.push(x, r * Math.cos(b), r * Math.sin(b));
+    }
+  }
+  for (let i = 0; i < profil.length - 1; i++) for (let j = 0; j < nb; j++) {
+    const a = i * (nb + 1) + j, b = a + nb + 1;
+    idx.push(a, b, a + 1, b, b + 1, a + 1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+const arc = (R, cx, a0, a1, n) => Array.from({ length: n + 1 }, (_, k) => { const a = (a0 + (a1 - a0) * k / n) * DEG; return [cx + R * Math.cos(a), R * Math.sin(a)]; });
+
+// direction d'un point du champ de vision (az, el en degrés) et point de la rétine où il se forme
+const direction = (az, el) => new THREE.Vector3(Math.cos(el * DEG) * Math.cos(az * DEG), Math.sin(el * DEG), Math.cos(el * DEG) * Math.sin(az * DEG));
+function pointRetine(u) {
+  const b = N.dot(u), s = b + Math.sqrt(b * b - N.lengthSq() + R_RET * R_RET);
+  return N.clone().addScaledVector(u, -s);
+}
+
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+const VIOLET = COULEURS.violet; // pourpre rétinien (rhodopsine des bâtonnets)
+const fr = (v, d = 1) => v.toFixed(d).replace(".", ",");
+const fois = (k) => k < 10 ? fr(k, 1) : Math.round(Number(k.toPrecision(2))).toLocaleString("fr-FR");
+
+const S = createSchema({
+  surtitre: "Support de formation · Observation",
+  titre: "L'œil de l'observateur",
+  sousTitre: "Exemple : M51 au Newton 200/1000 · œil droit",
+  distanceMax: 140,
+  commandes: [
+    { type: "curseur", id: "temps", label: "Temps dans le noir", min: 0, max: 40, pas: 0.25, valeur: st.t,
+      format: (v) => `${String(v).replace(".", ",")} min`, onInput: (v) => { st.t = v; maj(); } },
+    { type: "raccourcis", id: "regard", label: "Regard", boutons: Object.entries(REGARDS).map(([k, r]) => ({ id: `rg-${k}`, label: r.label, onClick: () => { st.regard = k; maj(); } })) },
+    { type: "raccourcis", id: "lampe", label: "Lampe", boutons: [
+      { id: "la-rouge", label: "Rouge faible", onClick: () => lampe(false) },
+      { id: "la-blanche", label: "Blanche", onClick: () => lampe(true) },
+    ] },
+    { type: "raccourcis", id: "age", label: "Âge", boutons: [
+      { id: "ag-jeune", label: "25 ans", onClick: () => { st.age = "jeune"; teinterCristallin(); maj(); } },
+      { id: "ag-senior", label: "60 ans", onClick: () => { st.age = "senior"; teinterCristallin(); maj(); } },
+    ] },
+    { type: "raccourcis", id: "oculaire", label: "Oculaire", boutons: Object.entries(OCULAIRES).map(([k, o]) => ({ id: `oc-${k}`, label: o.label, onClick: () => { st.oculaire = k; construireOculaire(); maj(); } })) },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+    { type: "bascule", id: "coupe", label: "Œil en coupe", actif: true, onChange: () => construireOeil() },
+    { type: "bascule", id: "carte", label: "Cônes et bâtonnets", actif: true, onChange: () => { colorerRetine(); dessinerChamp(); if (S.state.selected === "retine") S.refreshInfo(); } },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [40, 36, 52], cible: [6, -1, 0] },
+    { id: "coupe", label: "Coupe", pos: [6, 78, 9], cible: [6, 0, 0] },
+    { id: "retine", label: "Rétine", pos: [12, 40, 10], cible: [-6, -4, 0] },
+  ],
+  apercu: [{ titre: "À l'oculaire" }, { titre: "Adaptation à l'obscurité" }],
+  intro: () => `
+    <div class="eyebrow">Voir un objet faible</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La lumière de M51 sort de l'oculaire en un faisceau large comme la pupille de sortie (5 mm avec un 25 mm) et entre par la pupille de l'œil." },
+      { couleur: SEG[1], texte: "La cornée et le cristallin la concentrent sur la rétine, ≈ 17 mm plus loin." },
+      { couleur: SEG[2], texte: "Regard direct : l'image tombe sur la fovéa, faite de cônes. Vision nette et en couleurs, mais peu sensible : seul le noyau de M51 se voit." },
+      { couleur: SEG[3], texte: "Regard décalé vers la tempe : l'image tombe à 8 à 15° de la fovéa, là où les bâtonnets sont les plus nombreux. Les bras spiraux apparaissent." },
+    ])}
+    <p class="spec">Dans le noir, la pupille s'ouvre en quelques secondes, mais la rétine met 20 à 30 minutes à atteindre sa pleine sensibilité. Une lumière blanche la ruine en quelques secondes.</p>`,
+});
+
+// ---------- Sclérotique ----------
+const sclere = S.part("sclere", "Sclérotique", {
+  ancre: [-4, -R_SCL * 0.75, -R_SCL * 0.62],
+  texte: "Enveloppe blanche et résistante de l'œil : le « blanc de l'œil ». Elle protège l'intérieur et garde au globe sa forme, pour que l'image reste à la bonne distance du cristallin.",
+  chiffres: "Globe Ø ≈ 24 mm · épaisseur ≈ 1 mm",
+});
+const mSclere = S.add(sclere, new THREE.Mesh(new THREE.BufferGeometry(), M.peinture()));
+
+// ---------- Cornée ----------
+const cornee = S.part("cornee", "Cornée", {
+  ancre: [12.6, 3, 0],
+  texte: "Fenêtre transparente et bombée à l'avant de l'œil. C'est elle qui assure l'essentiel de la mise au point : environ les deux tiers de la puissance de l'œil, le cristallin faisant le reste.",
+  chiffres: "Rayon de courbure ≈ 7,8 mm · ≈ 43 dioptries · Ø ≈ 11,5 mm",
+});
+const matCornee = M.lentille(); matCornee.opacity = 0.28; matCornee.side = THREE.DoubleSide; matCornee.depthWrite = false;
+const mCornee = S.add(cornee, new THREE.Mesh(new THREE.BufferGeometry(), matCornee));
+
+// ---------- Iris et pupille ----------
+const iris = S.part("iris", "Iris et pupille", {
+  ancre: [XI, -5.5, 0],
+  texte: "L'iris est un diaphragme coloré ; son ouverture, la pupille, règle la quantité de lumière qui entre. Dans le noir, elle s'ouvre en quelques secondes. Mais passer de 2 à 7 mm ne fait gagner qu'un facteur 12 : l'essentiel de l'adaptation se fait dans la rétine.",
+  chiffres: "Pupille ≈ 2 mm en plein jour · ≈ 7 mm la nuit vers 25 ans · ≈ 5 mm vers 60 ans",
+  extra: () => `<p class="spec">Maintenant : pupille de ${fr(pupille(st.t))} mm, pupille de sortie de l'oculaire ${fr(Ps())} mm</p>`,
+});
+const mIris = S.add(iris, new THREE.Mesh(new THREE.BufferGeometry(), M.tissu(0x5c4130)));
+
+// ---------- Cristallin ----------
+const cristallin = S.part("cristallin", "Cristallin", {
+  ancre: [7.4, 4.4, 0],
+  texte: "Lentille souple placée juste derrière la pupille. De petits muscles la bombent plus ou moins pour voir net de près ou de loin. Avec l'âge, elle jaunit et absorbe une partie de la lumière bleu-vert, celle à laquelle les bâtonnets sont le plus sensibles.",
+  chiffres: "Ø ≈ 9 mm · épaisseur ≈ 4 mm · ≈ 20 dioptries au repos · à 60 ans, ≈ 2 fois moins de lumière pour les bâtonnets qu'à 25 ans",
+  extra: () => `<p class="spec">${st.age === "senior" ? "À 60 ans : cristallin jauni, les bâtonnets reçoivent ≈ 2 fois moins de lumière." : "À 25 ans : cristallin clair, presque toute la lumière passe."}</p>`,
+});
+const profilCristallin = [];
+for (let k = 0; k <= 14; k++) { const r = 4.5 * k / 14; profilCristallin.push([9.4 - (10 - Math.sqrt(100 - r * r)), r]); }
+for (let k = 14; k >= 0; k--) { const r = 4.5 * k / 14; profilCristallin.push([5.4 + (6 - Math.sqrt(36 - r * r)), r]); }
+const matCristallin = M.lentille(); matCristallin.side = THREE.DoubleSide; matCristallin.opacity = 0.5;
+const mCristallin = S.add(cristallin, new THREE.Mesh(new THREE.BufferGeometry(), matCristallin));
+const couleurCristallin = matCristallin.color.clone(), jauni = new THREE.Color(0xe8b84a);
+function teinterCristallin() { matCristallin.color.copy(st.age === "senior" ? jauni : couleurCristallin); }
+
+// ---------- Corps vitré ----------
+const vitre = S.part("vitre", "Corps vitré", {
+  ancre: [0, -6, 4],
+  texte: "Gel transparent qui remplit l'œil derrière le cristallin et lui donne sa forme. La lumière le traverse sur ≈ 17 mm avant d'atteindre la rétine.",
+  chiffres: "≈ 4 cm³ · 99 % d'eau",
+});
+const matVitre = M.oeil(); matVitre.opacity = 0.07;
+const mVitre = S.add(vitre, new THREE.Mesh(new THREE.BufferGeometry(), matVitre));
+
+// ---------- Rétine (couleurs par sommet : cônes, bâtonnets, tache aveugle) ----------
+const retine = S.part("retine", "Rétine", {
+  ancre: [-6, -9.6, -3],
+  texte: "Fine couche de cellules sensibles à la lumière qui tapisse le fond de l'œil. Elle contient deux sortes de capteurs : les cônes, pour le jour, les détails et les couleurs, et les bâtonnets, pour la nuit. Leur répartition explique la vision décalée.",
+  chiffres: "≈ 6 millions de cônes · ≈ 100 à 120 millions de bâtonnets · épaisseur ≈ 0,25 mm",
+  extra: () => S.state.carte
+    ? `<p class="spec">Couleurs : en ambre les cônes, serrés dans la fovéa ; en violet les bâtonnets, d'autant plus vifs que la rhodopsine est reconstituée ; en blanc la tache aveugle. Les mêmes zones sont tracées sur l'encart « À l'oculaire ».</p>`
+    : `<p class="spec">Couleurs : le fond d'œil tel que le voit l'ophtalmologiste, orangé, avec la macula plus sombre et le disque pâle du nerf optique.</p>`,
+});
+const mRetine = S.add(retine, new THREE.Mesh(new THREE.BufferGeometry(), M.tissu(0xffffff, true)));
+let infoRetine = null; // par sommet : [part de cônes, part de bâtonnets, tache aveugle, fovéa]
+
+const fovea = S.part("fovea", "Fovéa", {
+  ancre: [-R_RET + 0.4, 0.3, 0],
+  texte: "Petite fossette au centre de la rétine, là où se forme l'image de ce que l'on regarde. Elle ne contient que des cônes, serrés au maximum : vision des détails et des couleurs. Mais les cônes sont peu sensibles : un objet trop faible y disparaît.",
+  chiffres: "Ø ≈ 1,5 mm (≈ 5°) · centre sans aucun bâtonnet, Ø ≈ 1° · jusqu'à ≈ 200 000 cônes par mm²",
+});
+const pFovea = pointRetine(direction(0, 0));
+S.add(fovea, mesh(new THREE.SphereGeometry(0.55, 20, 12), M.lumineux(COULEURS.ambre, 0.0), pFovea.x, pFovea.y, pFovea.z)); // zone cliquable
+
+const pBat = pointRetine(direction(-18, 0)).multiplyScalar(0.97);
+S.part("batonnets", "Zone des bâtonnets", {
+  ancre: pBat.toArray(),
+  texte: "Les bâtonnets sont absents du centre de la fovéa et sont les plus nombreux vers 15 à 20° de l'axe. Ils ne voient pas les couleurs, mais une fois adaptés, ils sont des milliers de fois plus sensibles que les cônes. Leur pigment, la rhodopsine (le « pourpre rétinien », en violet ici), se reconstitue lentement dans le noir et se décolore en quelques secondes sous une lumière blanche.",
+  chiffres: "Jusqu'à ≈ 150 000 par mm² vers 15 à 20° · sensibles surtout au bleu-vert (≈ 500 nm), presque aveugles au rouge",
+  extra: () => `<p class="spec">Maintenant : rhodopsine reconstituée à ${Math.round(100 * rhodopsine(st.t))} %</p>`,
+});
+
+// ---------- Tache aveugle et nerf optique ----------
+const uTache = direction(TA.az, TA.el), pTache = pointRetine(uTache);
+const tache = S.part("tache", "Tache aveugle", {
+  ancre: pTache.clone().multiplyScalar(0.96).toArray(),
+  texte: "Endroit où le nerf optique quitte l'œil : il n'y a là ni cônes ni bâtonnets. Elle est côté nez sur la rétine, donc à ≈ 15° côté tempe dans le champ de vision. Un objet faible qui y tombe disparaît : pour la vision décalée, on porte le regard vers la tempe, pas vers le nez.",
+  chiffres: "À ≈ 15° du centre · ≈ 5° × 7° dans le champ · ≈ 1,5 × 2 mm sur la rétine · nerf optique : ≈ 1,2 million de fibres",
+});
+{
+  const dir = pTache.clone().normalize(), L = 9;
+  const nerf = mesh(new THREE.CylinderGeometry(1.6, 1.6, L, 32), M.tissu(0xe6d6b4));
+  nerf.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir);
+  nerf.position.copy(dir).multiplyScalar(R_SCL - 0.3 + L / 2);
+  S.add(tache, nerf);
+}
+
+// ---------- Oculaire ----------
+const oculaire = S.part("oculaire", "Oculaire", {
+  ancre: [40, 13.5, 0],
+  texte: "Il sert de loupe pour regarder l'image du télescope. Toute la lumière en sort par un petit cercle, la pupille de sortie, que l'œil doit recevoir en entier. Si elle est plus large que la pupille de l'œil, une partie de la lumière tombe sur l'iris et se perd.",
+  chiffres: "Pupille de sortie = diamètre ÷ grossissement · 25 mm : ×40 et 5 mm · 40 mm : ×25 et 8 mm",
+  extra: () => {
+    const d = PUP_MAX[st.age], p = Ps(), perte = p > d ? Math.round(100 * (1 - (d / p) ** 2)) : 0;
+    return `<p class="spec">${oc().nom} : ×${Math.round(G())}, pupille de sortie ${fr(p)} mm. ${perte ? `Avec une pupille de ${d} mm, ≈ ${perte} % de la lumière est perdue.` : `Une pupille de ${d} mm la reçoit en entier.`}</p>`;
+  },
+});
+function construireOculaire() {
+  S.viderElement(oculaire);
+  const XE = XI + oc().degagement;  // lentille d'œil, au dégagement oculaire de la pupille de sortie
+  S.add(oculaire, lentille(8.5, XE + 3.6, 3, 0.7, 0.7));
+  S.add(oculaire, mesh(axeX(new THREE.CylinderGeometry(11.5, 11.5, 34, 64, 1, true)), M.noir(), XE + 2 + 17));
+  S.add(oculaire, mesh(axeX(new THREE.CylinderGeometry(9, 11.5, 0.6, 64, 1, true)), M.noir(), XE + 2));
+  S.add(oculaire, mesh(axeX(new THREE.CylinderGeometry(12.8, 12.8, 9, 64, 1, true)), M.caoutchouc(), XE + 2.5));
+  oculaire.ancre.set(XE + 20, 13.5, 0);
+}
+
+// ---------- Construction de l'œil (avec ou sans coupe) ----------
+let pupilleDessinee = -1;
+function construireIris() {
+  const d = pupille(st.t), yc = S.state.coupe ? Y_COUPE : null;
+  mIris.geometry.dispose();
+  mIris.geometry = tour([[XI, d / 2], [XI, 6.2], [XI - 0.6, 7.2]], yc, 128);
+  pupilleDessinee = d;
+}
+function construireOeil() {
+  const yc = S.state.coupe ? Y_COUPE : null;
+  const remplacer = (m, g) => { m.geometry.dispose(); m.geometry = g; };
+  remplacer(mSclere, tour(arc(R_SCL, 0, 28.6, 180, 48), yc));
+  remplacer(mCornee, tour(arc(R_COR, C_COR, 0, 47.5, 16), yc));
+  remplacer(mCristallin, tour(profilCristallin, yc));
+  remplacer(mVitre, tour(arc(R_RET - 0.15, 0, 50, 180, 30), yc));
+  const g = tour(arc(R_RET, 0, 60, 180, 90), yc, 160);
+  remplacer(mRetine, g);
+  // ce que voit chaque point de la rétine
+  const P = g.attributes.position, v = new THREE.Vector3(), d = new THREE.Vector3();
+  infoRetine = new Float32Array(P.count * 4);
+  for (let i = 0; i < P.count; i++) {
+    v.fromBufferAttribute(P, i);
+    d.subVectors(N, v).normalize(); // direction du ciel qui se forme ici
+    const e = Math.acos(Math.min(1, d.x)) / DEG, az = Math.atan2(d.z, d.x) / DEG, el = Math.asin(d.y) / DEG;
+    const t = dansTache(az, el);
+    infoRetine[i * 4] = t ? 0 : Math.max(0, Math.log10(cones(e) / 4000) / Math.log10(C0 / 4000));
+    infoRetine[i * 4 + 1] = t ? 0 : batonnets(e) / R0;
+    infoRetine[i * 4 + 2] = t ? 1 : 0;
+    infoRetine[i * 4 + 3] = Math.max(0, 1 - e / 6);
+  }
+  g.setAttribute("color", new THREE.Float32BufferAttribute(new Float32Array(P.count * 3), 3));
+  colorerRetine();
+  construireIris();
+}
+const cTissu = new THREE.Color(0x2a1216), cAmbre = new THREE.Color(COULEURS.ambre), cViolet = new THREE.Color(VIOLET),
+  cDisque = new THREE.Color(0xeadbb8), cFond = new THREE.Color(0xc0553a), cMacula = new THREE.Color(0x6e2618);
+let rhoDessinee = -1;
+function colorerRetine() {
+  if (!infoRetine) return;
+  const C = mRetine.geometry.attributes.color, c = new THREE.Color(), rh = rhodopsine(st.t);
+  for (let i = 0; i < C.count; i++) {
+    const kc = infoRetine[i * 4], kr = infoRetine[i * 4 + 1], t = infoRetine[i * 4 + 2], f = infoRetine[i * 4 + 3];
+    if (t) c.copy(cDisque);
+    else if (S.state.carte) {
+      const a = kc * 0.95, b = kr * kr * (0.2 + 0.8 * rh);
+      c.setRGB(cTissu.r + cAmbre.r * a + cViolet.r * b, cTissu.g + cAmbre.g * a + cViolet.g * b, cTissu.b + cAmbre.b * a + cViolet.b * b);
+    }
+    else c.copy(cFond).lerp(cMacula, f * f);
+    C.setXYZ(i, c.r, c.g, c.b);
+  }
+  C.needsUpdate = true;
+  rhoDessinee = rh;
+}
+
+// ---------- Trajet de la lumière ----------
+const rayons = faisceau(0.6, 0.6);
+S.scene.add(rayons.group);
+const foyer = halo(COULEURS.orange, 2.2);
+S.scene.add(foyer);
+let departRayons = new THREE.Vector3(), cibleRayons = new THREE.Vector3();
+function poserRayons() {
+  const [gx, gy] = REGARDS[st.regard].g;
+  const u = direction(-gx, -gy);                    // M51 vue depuis le centre du regard
+  const T = pointRetine(u), P0 = new THREE.Vector3(XI, 0, 0);
+  const e1 = new THREE.Vector3(-u.z, 0, u.x).normalize();
+  const XE = XI + oc().degagement, d = pupille(st.t), p = Ps(), liste = [], n = 9;
+  for (let k = 0; k < n; k++) {
+    const s = (k / (n - 1) - 0.5) * p;
+    const Q = P0.clone().addScaledVector(e1, s);
+    Q.addScaledVector(u, (XI - Q.x) / u.x);       // ramené dans le plan de l'iris
+    const Sd = Q.clone().addScaledVector(u, (XE - XI) / u.x), A = Q.clone().addScaledVector(u, (12.4 - XI) / u.x);
+    if (Math.abs(s) > d / 2) liste.push({ pts: [Sd, A, Q], cols: [SEG[0], SEG[3]] });  // arrêté par l'iris
+    else liste.push({ pts: [Sd, A, Q, T], cols: [SEG[0], SEG[1], SEG[2]] });
+  }
+  rayons.poser(liste);
+  foyer.position.copy(T).multiplyScalar(0.985);
+  departRayons.copy(P0).addScaledVector(u, (XE - XI) / u.x);
+  cibleRayons.copy(T);
+}
+S.label("Lumière de M51", () => departRayons, { lumiere: true, visible: () => S.state.lumiere });
+S.label("Image de M51", () => cibleRayons, { lumiere: true, visible: () => S.state.lumiere });
+S.label("Côté nez", () => new THREE.Vector3(2, -3, -16));
+S.label("Côté tempe", () => new THREE.Vector3(2, -3, 16));
+
+// ---------- Lampe ----------
+let minuterie = null;
+function lampe(blanche) {
+  if (blanche) {
+    S.regler("temps", 0);
+    S.notice("Lampe blanche : la rhodopsine se décolore en quelques secondes. L'adaptation est perdue, il faut recommencer à zéro.");
+  } else {
+    S.notice("Lampe rouge faible : les bâtonnets sont presque aveugles au rouge, l'adaptation est conservée. Les cônes suffisent pour lire la carte.");
+  }
+  for (const k of ["rouge", "blanche"]) document.getElementById(`r-la-${k}`).setAttribute("aria-pressed", String(blanche === (k === "blanche")));
+  clearTimeout(minuterie);
+  minuterie = setTimeout(() => {
+    S.notice(null);
+    for (const k of ["rouge", "blanche"]) document.getElementById(`r-la-${k}`).setAttribute("aria-pressed", "false");
+  }, 7000);
+}
+
+// ---------- Encart 1 : ce que l'œil perçoit à l'oculaire ----------
+const NG = 360;
+let imgChamp = null, imgLoupe = null;
+const NL = 200;
+function etatPercu() {
+  const [gx, gy] = REGARDS[st.regard].g, g = G(), d = pupille(st.t), gp = gainPupille(d);
+  const at = (xm, ym, L) => percu(L, xm / 60 * g - gx, ym / 60 * g - gy, st.t);
+  // point le plus brillant des bras, sur un cercle de 1,5′
+  let bx = 0, by = 0, bL = -9;
+  for (let k = 0; k < 72; k++) { const a = k * 5 * DEG, x = 1.5 * Math.cos(a), y = 1.5 * Math.sin(a), L = lumM51(x, y); if (L > bL) { bL = L; bx = x; by = y; } }
+  return {
+    noyau: at(0, 0, Math.log10(lumM51(0, 0)) + gp),
+    compagne: at(0.5, 4.5, Math.log10(lumM51(0.5, 4.5)) + gp),
+    bras: at(bx, by, Math.log10(bL) + gp),
+  };
+}
+function dessinerChamp() {
+  const ap = S.apercus[0], cv = ap.canvas, W = cv.clientWidth;
+  if (!W) return;
+  const dpr = Math.min(devicePixelRatio, 2);
+  cv.width = Math.round(W * dpr); cv.height = Math.round(W * dpr); cv.style.height = W + "px";
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const AF = oc().champ, g = G(), d = pupille(st.t), gp = gainPupille(d), [gx, gy] = REGARDS[st.regard].g;
+  // image de la galaxie, point par point, telle que la rétine la perçoit : carré de n px centré en (cx, cy), demi-largeur h (degrés apparents)
+  const rendre = (cnv, n, cx, cy, h) => {
+    const c2 = cnv.getContext("2d"), img = c2.createImageData(n, n);
+    for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+      const px = cx + ((i + 0.5) / n * 2 - 1) * h, py = cy + (1 - (j + 0.5) / n * 2) * h;
+      const xm = px * 60 / g, ym = py * 60 / g;
+      let v = 0, w = 0;
+      if (Math.abs(xm) < 9 && Math.abs(ym) < 9) {
+        const L = Math.log10(lumM51(xm, ym)) + gp, [s, tc] = seuil(px - gx, py - gy, st.t);
+        v = Math.pow(Math.max(0, Math.min(1, (L - s) / 1.0)), 0.7);
+        w = Math.max(0, Math.min(1, (L - tc) / 0.8)); // part vue par les cônes : un peu de couleur
+      }
+      const q = (j * n + i) * 4;
+      img.data[q] = 255 * v * (0.82 + 0.18 * w); img.data[q + 1] = 255 * v * (0.86 + 0.06 * w); img.data[q + 2] = 255 * v * (0.93 - 0.2 * w); img.data[q + 3] = 255;
+    }
+    c2.putImageData(img, 0, 0);
+  };
+  if (!imgChamp) {
+    imgChamp = document.createElement("canvas"); imgChamp.width = imgChamp.height = NG;
+    imgLoupe = document.createElement("canvas"); imgLoupe.width = imgLoupe.height = NL;
+  }
+  rendre(imgChamp, NG, 0, 0, AF / 2);
+  // loupe : M51 et sa compagne (7′ autour du milieu du couple), même perception, image agrandie
+  const lx = 0.25 / 60 * g, ly = 2.25 / 60 * g, lh = 6.5 / 60 * g;
+  rendre(imgLoupe, NL, lx, ly, lh);
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, W);
+  ctx.save();
+  ctx.beginPath(); ctx.arc(W / 2, W / 2, W / 2 - 1, 0, 2 * Math.PI); ctx.clip();
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(imgChamp, 0, 0, W, W);
+  const X = (a) => W / 2 + a / AF * W, Y = (b) => W / 2 - b / AF * W;
+  // étoiles du champ
+  const ge = gainEtoile(d);
+  for (const [xm, ym, Ls] of ETOILES) {
+    const px = xm / 60 * g, py = ym / 60 * g;
+    if (Math.hypot(px, py) > AF / 2) continue;
+    const b = percu(Ls + ge, px - gx, py - gy, st.t);
+    if (b <= 0) continue;
+    const r = 0.8 + 2.2 * b;
+    const grad = ctx.createRadialGradient(X(px), Y(py), 0, X(px), Y(py), r * 2);
+    grad.addColorStop(0, `rgba(240,244,255,${Math.min(1, 0.4 + b)})`); grad.addColorStop(1, "rgba(240,244,255,0)");
+    ctx.fillStyle = grad; ctx.beginPath(); ctx.arc(X(px), Y(py), r * 2, 0, 2 * Math.PI); ctx.fill();
+  }
+  // zones de la rétine projetées dans le champ, autour du centre du regard
+  if (S.state.carte) {
+    const R = (a) => a / AF * W;
+    ctx.lineWidth = 1.2; ctx.setLineDash([2, 3]); ctx.globalAlpha = 0.8;
+    ctx.strokeStyle = css(COULEURS.ambre); ctx.beginPath(); ctx.arc(X(gx), Y(gy), R(2.5), 0, 2 * Math.PI); ctx.stroke();
+    ctx.strokeStyle = "#c79bff";
+    for (const a of [10, 20]) { ctx.beginPath(); ctx.arc(X(gx), Y(gy), R(a), 0, 2 * Math.PI); ctx.stroke(); }
+    ctx.setLineDash([]); ctx.globalAlpha = 1;
+    ctx.font = "10.5px Arial"; ctx.textAlign = "center";
+    ctx.fillStyle = css(COULEURS.ambre); ctx.fillText("cônes", X(gx), Y(gy) - R(2.5) - 4);
+    ctx.fillStyle = "#c79bff"; ctx.fillText("bâtonnets", X(gx), Y(gy) + R(15) + 4);
+  }
+  // tache aveugle (pointillés) et centre du regard
+  ctx.strokeStyle = css(COULEURS.corail); ctx.globalAlpha = 0.75; ctx.setLineDash([4, 4]); ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.ellipse(X(gx + TA.az), Y(gy + TA.el), TA.da / AF * W, TA.de / AF * W, 0, 0, 2 * Math.PI); ctx.stroke();
+  ctx.setLineDash([]); ctx.globalAlpha = 1;
+  ctx.font = "10.5px Arial"; ctx.textAlign = "center"; ctx.fillStyle = css(COULEURS.corail);
+  if (Math.hypot(gx + TA.az, gy + TA.el) < AF / 2 - 4) ctx.fillText("tache aveugle", X(gx + TA.az), Y(gy + TA.el) + TA.de / AF * W + 12);
+  ctx.strokeStyle = "#7eb4e8"; ctx.lineWidth = 1.5;
+  const cx = X(gx), cy = Y(gy), k = 7;
+  ctx.beginPath(); ctx.moveTo(cx - k, cy); ctx.lineTo(cx - 2.5, cy); ctx.moveTo(cx + 2.5, cy); ctx.lineTo(cx + k, cy);
+  ctx.moveTo(cx, cy - k); ctx.lineTo(cx, cy - 2.5); ctx.moveTo(cx, cy + 2.5); ctx.lineTo(cx, cy + k); ctx.stroke();
+  ctx.restore();
+  ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(W / 2, W / 2, W / 2 - 1, 0, 2 * Math.PI); ctx.stroke();
+  // loupe dans le coin inférieur gauche
+  const LR = W * 0.2, LX = LR + 3, LY = W - LR - 3;
+  ctx.save();
+  ctx.beginPath(); ctx.arc(LX, LY, LR, 0, 2 * Math.PI); ctx.fillStyle = "#000"; ctx.fill(); ctx.clip();
+  ctx.drawImage(imgLoupe, LX - LR, LY - LR, 2 * LR, 2 * LR);
+  ctx.restore();
+  ctx.strokeStyle = "rgba(255,255,255,0.35)"; ctx.beginPath(); ctx.arc(LX, LY, LR, 0, 2 * Math.PI); ctx.stroke();
+  ctx.font = "10.5px Arial"; ctx.fillStyle = "#8a99ad"; ctx.textAlign = "center";
+  ctx.fillText(`M51 à la loupe (×${fr(LR / lh / (W / AF), 1)})`, LX, LY - LR - 4);
+  ctx.font = "11px Arial"; ctx.fillStyle = "#8a99ad";
+  ctx.textAlign = "left"; ctx.fillText("nez", 4, 14);
+  ctx.textAlign = "right"; ctx.fillText("tempe", W - 4, 14);
+
+  // légende, avec une hauteur réservée pour le texte le plus long : l'encart du dessous ne bouge pas
+  if (ap.legende.clientWidth !== largeurLegende) reserverLegende(ap.legende);
+  ap.legende.innerHTML = legendeChamp();
+}
+
+// texte sous le champ de l'oculaire, pour l'état st courant
+function legendeChamp() {
+  const AF = oc().champ, g = G(), d = pupille(st.t);
+  const e = etatPercu(), vu = (b) => b > 0.06;
+  const objets = [vu(e.noyau) && "le noyau de M51", vu(e.compagne) && "NGC 5195, sa compagne", vu(e.bras) && "les bras spiraux"].filter(Boolean);
+  let verdict;
+  if (st.regard === "nez") verdict = "M51 tombe dans la tache aveugle : elle disparaît ! Décalez plutôt le regard vers la tempe.";
+  else if (!objets.length) verdict = st.t < 1 ? "Rien : l'œil sort de la lumière et n'est pas adapté. Patientez dans le noir." : "Rien encore : la rétine n'est pas assez sensible. Patientez dans le noir.";
+  else {
+    verdict = "On voit " + (objets.length > 1 ? objets.slice(0, -1).join(", ") + " et " + objets.at(-1) : objets[0]) + ".";
+    if (st.regard === "direct" && !vu(e.bras) && st.t >= 15) verdict += " Essayez la vision décalée : regard vers la tempe.";
+    else if (!vu(e.bras)) verdict += " Les bras demandent une rétine mieux adaptée.";
+    else if (st.regard === "tempe") verdict += " Ce sont les bâtonnets qui les captent : sans couleurs, mais bien plus sensibles.";
+    if (st.age === "senior") verdict += " À 60 ans, tout paraît plus pâle qu'à 25 ans : cristallin jauni et pupille limitée à 5 mm.";
+  }
+  const p = Ps(), perte = p > d ? Math.round(100 * (1 - (d / p) ** 2)) : 0;
+  return `<h2>${REGARDS[st.regard].titre}</h2>
+    <p class="spec">×${Math.round(g)} · champ réel ${fr(AF / g)}° · pupille de sortie ${fr(p)} mm · pupille de l'œil ${fr(d)} mm${perte ? ` (${perte} % de la lumière perdue)` : ""}</p>
+    <p>${verdict}</p>`;
+}
+
+// mesure la légende dans tous les états possibles et garde la plus haute
+let largeurLegende = -1;
+function reserverLegende(el) {
+  largeurLegende = el.clientWidth;
+  el.style.minHeight = "";
+  const sauve = { ...st };
+  let h = 0;
+  for (const regard in REGARDS) for (const age in AGES) for (const oculaire in OCULAIRES)
+    for (const t of [0, 0.25, 0.5, 1, 2, 4, 6, 8, 10, 12, 15, 18, 20, 25, 30, 35, 40]) {
+      Object.assign(st, { regard, age, oculaire, t });
+      el.innerHTML = legendeChamp();
+      h = Math.max(h, el.getBoundingClientRect().height);
+    }
+  Object.assign(st, sauve);
+  if (h) { el.style.boxSizing = "border-box"; el.style.minHeight = Math.ceil(h) + "px"; }
+}
+
+// ---------- Encart 2 : courbe d'adaptation ----------
+function dessinerCourbe() {
+  const ap = S.apercus[1], cv = ap.canvas, W = cv.clientWidth;
+  if (!W) return;
+  const H = Math.round(W * 0.62), dpr = Math.min(devicePixelRatio, 2);
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const ml = 40, mr = 8, mt = 8, mb = 22, SMAX = 4.3;
+  const X = (t) => ml + t / 40 * (W - ml - mr), Y = (s) => mt + (1 - s / SMAX) * (H - mt - mb);
+  ctx.font = "10.5px Arial"; ctx.lineWidth = 1;
+  for (let s = 0; s <= 4; s++) {
+    ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.beginPath(); ctx.moveTo(ml, Y(s)); ctx.lineTo(W - mr, Y(s)); ctx.stroke();
+    ctx.fillStyle = "#8a99ad"; ctx.textAlign = "right"; ctx.fillText(["×1", "×10", "×100", "×1 000", "×10 000"][s], ml - 4, Y(s) + 3.5);
+  }
+  for (let t = 0; t <= 40; t += 10) { ctx.textAlign = "center"; ctx.fillText(`${t} min`, X(t), H - 6); }
+  const trace = (f, couleur, largeur, tirets = []) => {
+    ctx.strokeStyle = couleur; ctx.lineWidth = largeur; ctx.setLineDash(tirets); ctx.beginPath();
+    let debut = true;
+    for (let t = 0; t <= 40.001; t += 0.25) {
+      const s = T0 - f(t);
+      if (s < -0.05) { debut = true; continue; }
+      if (debut) ctx.moveTo(X(t), Y(s)); else ctx.lineTo(X(t), Y(s));
+      debut = false;
+    }
+    ctx.stroke(); ctx.setLineDash([]);
+  };
+  // l'autre âge, en gris, pour comparer
+  const autre = st.age === "jeune" ? "senior" : "jeune";
+  const fin = (a) => Y(T0 - Math.min(Tc(40, a), Tr(40, a))) + (a === "jeune" ? -6 : 13);
+  trace((t) => Math.min(Tc(t, autre), Tr(t, autre)), "rgba(196,208,224,0.35)", 1.5, [2, 3]);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "rgba(196,208,224,0.6)"; ctx.fillText(AGES[autre].nom, W - mr - 2, fin(autre));
+  ctx.fillStyle = "#f6f9fd"; ctx.fillText(AGES[st.age].nom, W - mr - 2, fin(st.age));
+  trace(Tc, css(COULEURS.ambre), 1.3, [4, 3]);
+  trace(Tr, css(VIOLET), 1.3, [4, 3]);
+  trace((t) => Math.min(Tc(t), Tr(t)), "#f6f9fd", 2);
+  ctx.fillStyle = css(COULEURS.ambre); ctx.textAlign = "left"; ctx.fillText("cônes", X(9), Y(T0 - Tc(9)) - 6);
+  ctx.fillStyle = "#c79bff"; ctx.fillText("bâtonnets", X(20), Y(T0 - Tr(20)) + 16);
+  const s = T0 - Math.min(Tc(st.t), Tr(st.t));
+  ctx.strokeStyle = "rgba(126,180,232,0.5)"; ctx.beginPath(); ctx.moveTo(X(st.t), Y(0)); ctx.lineTo(X(st.t), Y(s)); ctx.stroke();
+  ctx.fillStyle = "#7eb4e8"; ctx.beginPath(); ctx.arc(X(st.t), Y(s), 4.5, 0, 2 * Math.PI); ctx.fill();
+
+  const k = 10 ** s, d = pupille(st.t), t = st.t, tx = cassure(), vieux = st.age === "senior";
+  const phase = t < 0.5 ? "La pupille s'ouvre en quelques secondes. La rétine, elle, part de zéro."
+    : t < tx - 1 ? `Les cônes s'adaptent d'abord : en ${vieux ? "10 à 12" : "7 à 10"} minutes, ils ont fini.`
+    : t < tx + 4 ? `La « cassure » : vers ${Math.round(tx)} minutes, les bâtonnets deviennent plus sensibles que les cônes et prennent le relais.`
+    : t < (vieux ? 35 : 25) ? `La rhodopsine des bâtonnets se reconstitue peu à peu : la sensibilité continue de grimper${vieux ? ", plus lentement qu'à 25 ans" : ""}.`
+    : "Adaptation presque complète : les bâtonnets sont à leur maximum. Gare à la moindre lumière blanche.";
+  const ageTxt = vieux
+    ? `À 60 ans : relais vers ${Math.round(tx)} min au lieu de ${Math.round(cassure("jeune"))}, plus de 40 min pour finir, et au bout du compte une rétine ≈ ${fr(10 ** (Tr(40, "senior") - Tr(40, "jeune")), 0)} fois moins sensible (cristallin jauni).`
+    : "À 25 ans, l'adaptation est presque complète en 20 à 30 minutes.";
+  ap.legende.innerHTML = `<h2>Rétine ×${fois(k)} · pupille ${fr(d)} mm</h2>
+    <p class="spec">Pupille : de 2 à ${PUP_MAX[st.age]} mm, soit ×${fr((PUP_MAX[st.age] / 2) ** 2, 0)} de lumière · rétine : jusqu'à ×${fois(10 ** (T0 - Tr(40)))}</p>
+    <p>${phase} ${ageTxt}</p>`;
+}
+
+// ---------- Mise à jour ----------
+function presser() {
+  for (const k in REGARDS) document.getElementById(`r-rg-${k}`).setAttribute("aria-pressed", String(k === st.regard));
+  for (const k of ["jeune", "senior"]) document.getElementById(`r-ag-${k}`).setAttribute("aria-pressed", String(k === st.age));
+  for (const k in OCULAIRES) document.getElementById(`r-oc-${k}`).setAttribute("aria-pressed", String(k === st.oculaire));
+}
+function maj() {
+  presser();
+  if (Math.abs(pupille(st.t) - pupilleDessinee) > 0.005) construireIris();
+  if (Math.abs(rhodopsine(st.t) - rhoDessinee) > 0.002) colorerRetine();
+  poserRayons();
+  dessinerChamp();
+  dessinerCourbe();
+  if (["iris", "oculaire", "batonnets", "cristallin"].includes(S.state.selected)) S.refreshInfo();
+}
+
+let largeurs = "";
+S.onFrame(({ time }) => {
+  rayons.group.visible = foyer.visible = S.state.lumiere;
+  if (S.state.lumiere) rayons.animer(time * 4, 4);
+  // un encart change de taille (bouton Agrandir) : on le redessine
+  const l = S.apercus.map((a) => a.canvas.clientWidth).join();
+  if (l !== largeurs) { largeurs = l; dessinerChamp(); dessinerCourbe(); }
+});
+
+construireOculaire();
+construireOeil();
+teinterCristallin();
+maj();
+S.start();
+</script>
+</body>
+</html>

@@ -54,6 +54,9 @@ export const materiaux = {
   lentille: () => new THREE.MeshStandardMaterial({ color: 0x6f8fb8, roughness: 0.05, metalness: 0.3, transparent: true, opacity: 0.55 }),
   // globe oculaire (œil de l'observateur) : blanc laiteux translucide, laisse voir les rayons à l'intérieur
   oeil: () => new THREE.MeshStandardMaterial({ color: 0xe8e2d6, roughness: 0.45, metalness: 0, transparent: true, opacity: 0.22, depthWrite: false, side: THREE.DoubleSide }),
+  // tissu vivant (iris, rétine, nerf) : mat, couleur au choix. parSommet : couleur lue par sommet
+  // (attribut color de la géométrie, ex. carte de densité des cônes et bâtonnets sur la rétine)
+  tissu: (couleur = 0xffffff, parSommet = false) => new THREE.MeshStandardMaterial({ color: parSommet ? 0xffffff : couleur, vertexColors: parSommet, roughness: 0.8, metalness: 0, side: THREE.DoubleSide, envMapIntensity: 0.5 }),
   // silicium d'un capteur (photodiodes) : gris bleuté, translucide pour laisser voir les charges à l'intérieur
   silicium: () => new THREE.MeshStandardMaterial({ color: 0x5a6478, roughness: 0.3, metalness: 0.4, transparent: true, opacity: 0.4, depthWrite: false }),
   // filtre coloré (matrice de Bayer, filtre d'imagerie) : couleur vive, à peine translucide.
@@ -1067,6 +1070,9 @@ export function createSchema(cfg) {
   const explodeOut = panel.querySelector("#explodeOut");
   const btnExplode = panel.querySelector("#btnExplode");
   if (explodeInput) {
+    explodeOut.textContent = "100 %"; // largeur fixe, comme pour les autres curseurs
+    explodeOut.style.minWidth = Math.ceil(explodeOut.getBoundingClientRect().width) + "px";
+    explodeOut.textContent = "0 %";
     explodeInput.addEventListener("input", () => { state.explodeTarget = state.explode = explodeInput.value / 100; });
     btnExplode.addEventListener("click", () => { state.explodeTarget = state.explodeTarget > 0.5 ? 0 : 1; });
   }
@@ -1084,6 +1090,17 @@ export function createSchema(cfg) {
     const upd = () => { state[c.id] = +input.value; out.textContent = c.format ? c.format(state[c.id]) : input.value; c.onInput && c.onInput(state[c.id]); };
     input.addEventListener("input", upd);
     c._init = upd;
+    // largeur fixe pour la valeur affichée : celle de la plus longue des valeurs possibles.
+    // Sinon, en faisant glisser le curseur, le libellé passe d'une à deux lignes et la colonne saute.
+    const pas = c.pas ?? 1, n = Math.round((c.max - c.min) / pas), saut = Math.max(1, Math.ceil(n / 400));
+    let large = 0;
+    const mesurer = (v) => { out.textContent = c.format ? c.format(v) : String(v); large = Math.max(large, out.getBoundingClientRect().width); };
+    try { // format() peut dépendre d'une variable du schéma pas encore définie : on renonce alors à la mesure
+      for (let i = 0; i <= n; i += saut) mesurer(+(c.min + i * pas).toFixed(10));
+      mesurer(+c.max);
+    } catch { large = 0; }
+    out.textContent = "";
+    if (large) out.style.minWidth = Math.ceil(large) + "px";
     if (c.retour) panel.querySelector(`#z-${c.id}`).addEventListener("click", () => { input.value = c.valeur; upd(); });
   }
 
