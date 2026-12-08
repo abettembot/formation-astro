@@ -1,0 +1,696 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pollution lumineuse et adaptation à l'obscurité</title>
+<meta name="description" content="Schéma 3D interactif de la pollution lumineuse : dôme lumineux d'une ville, échelle de Bortle calculée selon la distance, adaptation de l'œil à l'obscurité, Voie lactée et M31 au Newton 200/1000.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, css, materiaux as M, mesh, halo, faisceau, collecteur, alea, gauss, textureHalo, vuesRondes, legende } from "../commun/schema.js";
+import { ETOILES } from "../commun/ciel.js";
+
+// ---------- Échelle : 1 unité = 1 km au sol ----------
+// La ville est centrée à l'origine ; l'observateur s'en éloigne vers le nord (−Z). Nord = −Z, est = +X, sud = +Z.
+// Bâtiments ×5 en hauteur ; lampadaire, observateur et télescope dessinés en très grand (pas à l'échelle).
+const DEG = Math.PI / 180;
+const fr = (v, d = 1) => v.toFixed(d).replace(".", ",").replace("-", "−");
+const fois = (k) => k < 10 ? fr(k, 1) : Math.round(Number(k.toPrecision(2))).toLocaleString("fr-FR");
+const lg = Math.log10;
+
+// ---------- Le ciel de la soirée ----------
+// Rouvroy (latitude 49° 39′ N), mi-septembre vers 22 h 30 (heure d'été) : temps sidéral local ≈ 20 h 30.
+// Le Cygne passe au zénith, le Sagittaire rase l'horizon sud, M31 monte à l'est-nord-est.
+const LAT = 49.65, TSL = 307.5;
+const R = 60;                       // rayon de la voûte céleste autour de l'œil
+
+// ---------- Lueur du ciel (unité : brillance du ciel naturel au zénith, 22,0 mag/″²) ----------
+// Loi de Walker (1977) : lueur à 45° de hauteur vers la ville = 0,01 × population × distance^−2,5 (km),
+// en plus du ciel naturel. Valable de quelques km à ≈ 50 km ; à moins de R_VILLE, on la plafonne.
+// Au zénith, la lueur de la ville vaut ici ≈ 1/3 de sa valeur à 45° ; près de l'horizon, elle est bien plus forte.
+// FOND : lueur des autres villes et villages de la région (plaine habitée du nord de la France), ordre de grandeur.
+const POP = 100000, R_VILLE = 2.5, FOND = 0.45;
+// Éclairage : on suppose que l'éclairage public fait la moitié de la lueur de la ville (selon les études, de 15 % à plus de 50 %).
+// Lampadaires orientés : d'après Wikipédia (Skyglow), un éclairage sans flux vers le ciel divise la lueur par ≈ 2 vu de près,
+// et par bien plus vu de loin (la lumière rasante est celle qui porte le plus loin).
+const ECLAIRAGES = {
+  boules: { label: "Boules", k: () => 1 },
+  orientes: { label: "Orientés", k: (d) => 0.5 + 0.5 * 0.5 / (1 + d / 25) },
+  eteint: { label: "Éteint", k: () => 0.5 },
+};
+const st = { d: 10, t: 30, eclairage: "boules" };
+const walker = (d) => 0.01 * POP / (d ** 2.5 + R_VILLE ** 2.5) * ECLAIRAGES[st.eclairage].k(d);
+const dirige = (d) => Math.min(1, d / R_VILLE);   // en ville, la lueur vient de tous les côtés
+
+// fonctions communes au JavaScript et aux shaders (mêmes formules)
+const fA = (s) => 1.1 / (Math.max(s, 0) + 0.1);    // renforcement vers l'horizon (1 au zénith)
+function lumCiel(dir, d = st.d) {
+  const s = Math.max(dir.y, 0), nat = 1 + 0.5 * (1 - s) ** 4;
+  const lh = Math.hypot(dir.x, dir.z), c = lh > 1e-4 ? Math.max(dir.z / lh, 0) : 0;
+  const f = c ** 6 * (1 - s * s) * dirige(d);
+  return nat + FOND * fA(s) ** 0.6 + walker(d) * fA(s) * (0.29 + 0.71 * f) / 0.89;
+}
+const sqm = (L) => 22 - 2.5 * lg(L);
+// magnitude limite à l'œil nu d'un observateur expérimenté et adapté, d'après l'échelle de Bortle (2001)
+// et les valeurs SQM correspondantes (Wikipédia, Bortle scale). En dessous de 18, prolongé à l'estime.
+const SQ = [13, 15, 16, 17, 18, 18.5, 19.25, 20.3, 20.8, 21.3, 21.6, 21.75, 22, 23];
+const NE = [1.0, 2.2, 3.0, 3.8, 4.55, 5.05, 5.55, 6.05, 6.3, 6.55, 7.05, 7.55, 8.0, 8.3];
+function nelm(q) {
+  if (q <= SQ[0]) return NE[0];
+  for (let i = 1; i < SQ.length; i++) if (q <= SQ[i]) return NE[i - 1] + (NE[i] - NE[i - 1]) * (q - SQ[i - 1]) / (SQ[i] - SQ[i - 1]);
+  return NE[NE.length - 1];
+}
+// contraste minimal perçu pour un objet étendu (Voie lactée, galaxie) : plus le fond est sombre, plus il faut de contraste
+const cth = (q) => 0.08 * 10 ** (0.2 * (q - 18));
+const BORTLE = [
+  { c: "1", q: 21.76, m: "7,6 à 8,0", t: "Lumière zodiacale colorée, gegenschein, la Voie lactée du Scorpion et du Sagittaire fait des ombres au sol. M33 se voit en vision directe." },
+  { c: "2", q: 21.6, m: "7,1 à 7,5", t: "Les nuages sont des trous noirs dans le ciel. La Voie lactée d'été est pleine de détails, M33 est facile à l'œil nu." },
+  { c: "3", q: 21.3, m: "6,6 à 7,0", t: "Un peu de lueur à l'horizon, nuages éclairés en bas du ciel, noirs au zénith. La Voie lactée reste riche, M33 se voit en vision décalée." },
+  { c: "4", q: 20.8, m: "6,3 à 6,5", t: "Dômes lumineux dans plusieurs directions, nuages éclairés de ce côté. La Voie lactée est belle mais sans détail, M33 devient difficile." },
+  { c: "4,5", q: 20.3, m: "6,1 à 6,3", t: "Nuages grisâtres jusqu'au zénith. La Voie lactée s'efface près de l'horizon ; la Grande Rift du Cygne se voit encore au zénith." },
+  { c: "5", q: 19.25, m: "5,6 à 6,0", t: "Lueur dans presque toutes les directions, nuages plus clairs que le ciel. La Voie lactée est délavée au zénith, invisible près de l'horizon." },
+  { c: "6", q: 18.5, m: "5,1 à 5,5", t: "Ciel gris-blanc jusqu'à 35° de hauteur, nuages bien éclairés partout. La Voie lactée ne se devine qu'au zénith." },
+  { c: "7", q: 18.0, m: "4,6 à 5,0", t: "Tout le ciel est gris clair. La Voie lactée a disparu ; au télescope, les objets Messier brillants ne sont que de pâles fantômes." },
+  { c: "8 ou 9", q: -99, m: "4,5 ou moins", t: "Ciel gris ou orangé, on lit sans lampe. Les constellations sont incomplètes ; restent la Lune, les planètes et quelques amas brillants." },
+];
+const classe = (q) => BORTLE.findIndex((b) => q >= b.q);
+
+// ---------- Adaptation de l'œil (même modèle que le support « L'œil de l'observateur », 25 ans) ----------
+// Seuil (puissances de 10 au-dessus du seuil absolu) : cônes plafonnant en 7 à 10 min, bâtonnets jusqu'à 30-40 min.
+const seuilOeil = (t) => Math.min(2.5 + 1.5 * Math.exp(-t / 1.8), 10.3 * Math.exp(-t / 5.6));
+// Un œil mal adapté se comporte comme s'il voyait un fond de ciel plus clair (« bruit » de la rétine).
+// Réglé pour donner ≈ mag 3,5 en sortant d'une pièce éclairée, ≈ 5,5 à 6 après 10 min sous un ciel noir, le maximum vers 30 min.
+const lumOeil = (t) => { const x = 10 ** seuilOeil(t) - 1; return x <= 1e-6 ? 0 : 10 ** (-0.4 * (0.5 - 1.5 * lg(x))); };
+
+// ---------- Directions dans le ciel ----------
+const dirAzAlt = (az, alt) => new THREE.Vector3(Math.sin(az * DEG) * Math.cos(alt * DEG), Math.sin(alt * DEG), -Math.cos(az * DEG) * Math.cos(alt * DEG));
+function dirEq(ad, dec) {
+  const H = (TSL - ad) * DEG, d = dec * DEG, p = LAT * DEG;
+  const sa = Math.sin(p) * Math.sin(d) + Math.cos(p) * Math.cos(d) * Math.cos(H);
+  const az = Math.atan2(-Math.cos(d) * Math.sin(H), Math.sin(d) * Math.cos(p) - Math.cos(d) * Math.cos(H) * Math.sin(p));
+  return dirAzAlt(az / DEG, Math.asin(sa) / DEG);
+}
+// galactique → équatorial (J2000)
+const MG = [[-0.0548755604, -0.8734370902, -0.4838350155], [0.4941094279, -0.4448296300, 0.7469822445], [-0.8676661490, -0.1980763734, 0.4559837762]];
+function galVersEq(l, b) {
+  const g = [Math.cos(b * DEG) * Math.cos(l * DEG), Math.cos(b * DEG) * Math.sin(l * DEG), Math.sin(b * DEG)];
+  const x = MG[0][0] * g[0] + MG[1][0] * g[1] + MG[2][0] * g[2], y = MG[0][1] * g[0] + MG[1][1] * g[1] + MG[2][1] * g[2], z = MG[0][2] * g[0] + MG[1][2] * g[1] + MG[2][2] * g[2];
+  return [((Math.atan2(y, x) / DEG) + 360) % 360, Math.asin(z) / DEG];
+}
+const DIR_M31 = dirEq(10.685, 41.269);
+const ALT_M31 = Math.asin(DIR_M31.y) / DEG;
+
+// ---------- Grandeurs du moment ----------
+const ZENITH = new THREE.Vector3(0, 1, 0);
+function bilan(d = st.d, t = st.t) {
+  const Lz = lumCiel(ZENITH, d), q = sqm(Lz), Le = lumOeil(t);
+  return { Lz, q, b: classe(q), lim: nelm(q), vue: nelm(sqm(Lz + Le)), Le };
+}
+const TEL = 5 * lg(200 / 7);   // gain du Newton 200/1000 sur les étoiles (≈ 7,3 magnitudes)
+
+// ---------- Couleur du ciel (aussi utilisée pour le fond de l'encart) ----------
+const TEINTE_POL = [1.0, 0.72, 0.48], TEINTE_NAT = [0.45, 0.55, 0.85];
+function couleurCiel(L, nat = 1) {
+  const v = Math.min(0.25, 0.0045 * L ** 0.9);
+  const pol = Math.min(1, Math.max(0, 1 - nat / L));
+  return TEINTE_NAT.map((n, i) => (n + (TEINTE_POL[i] - n) * pol) * v);
+}
+
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+const LAMPE = new THREE.Vector3(0.6, 1.55, -2.8);
+const oeil = new THREE.Vector3();
+const zObs = () => -st.d;
+const pourVue = (dx, dy, dz) => () => [dx(st.d), dy(st.d), dz(st.d)];
+// vue 3/4 : la ville et l'observateur cadrés ensemble, décalés vers la gauche (les encarts occupent la droite)
+function cadrage34() {
+  const d = st.d, c = new THREE.Vector3(0, 1.5, -d / 2);
+  const u = new THREE.Vector3(-1, 0.55, 0.75).normalize(), droite = new THREE.Vector3(0.6, 0, 0.8);
+  return { pos: c.clone().addScaledVector(u, 38 + 1.3 * d), cible: c.clone().addScaledVector(droite, innerWidth > 760 ? 5 + 0.36 * d : 0) };
+}
+
+const S = createSchema({
+  surtitre: "Support de formation · Observation",
+  titre: "Pollution lumineuse et adaptation à l'obscurité",
+  sousTitre: "Exemple : ville de 100 000 habitants · Newton 200/1000",
+  distanceMin: 2, distanceMax: 140,
+  commandes: [
+    { type: "curseur", id: "distance", label: "Distance à la ville", min: 0, max: 50, pas: 0.5, valeur: st.d,
+      format: (v) => `${fr(v, 1)} km · Bortle ${BORTLE[classe(sqm(lumCiel(ZENITH, v)))].c}`,
+      onInput: (v) => { st.d = v; maj(); } },
+    { type: "curseur", id: "temps", label: "Temps dans le noir", min: 0, max: 40, pas: 0.5, valeur: st.t,
+      format: (v) => `${fr(v, 1)} min`, onInput: (v) => { st.t = v; maj(); } },
+    { type: "raccourcis", id: "eclairage", label: "Éclairage public", boutons: Object.entries(ECLAIRAGES).map(([k, e]) => ({ id: `ec-${k}`, label: e.label, onClick: () => { st.eclairage = k; construireLampe(); maj(); } })) },
+    { type: "raccourcis", id: "lampe", label: "Lampe", boutons: [
+      { id: "la-rouge", label: "Rouge faible", onClick: () => lampe(false) },
+      { id: "la-blanche", label: "Blanche", onClick: () => lampe(true) },
+    ] },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => cadrage34().pos, cible: () => cadrage34().cible },
+    { id: "profil", label: "Profil", pos: pourVue((d) => 34 + 0.75 * d, () => 3, (d) => -d / 2), cible: pourVue(() => 0, () => 2.8, (d) => -d / 2) },
+    { id: "ville", label: "Vers la ville", fov: 95, fovMin: 30, fovMax: 120, immersif: true, pos: () => oeil.clone(), cible: () => dirAzAlt(180, 20).multiplyScalar(10).add(oeil) },
+    { id: "zenith", label: "Vers le zénith", fov: 100, fovMin: 30, fovMax: 120, immersif: true, pos: () => oeil.clone(), cible: () => dirAzAlt(10, 84).multiplyScalar(10).add(oeil) },
+  ],
+  apercu: [{ titre: "À l'oculaire : M31 à ×40" }, { titre: "Adaptation à l'obscurité" }],
+  intro: () => {
+    const B = bilan(), cl = BORTLE[B.b];
+    return `
+    <div class="eyebrow">Du lampadaire au fond du ciel</div>
+    ${legende([
+      { couleur: SEG[0], texte: "Les lampes de la ville envoient de la lumière vers le haut : directement, ou après un rebond sur le sol et les façades." },
+      { couleur: SEG[1], texte: "L'air (molécules, poussières, humidité) en renvoie une partie vers le sol : un dôme lumineux se forme au-dessus de la ville." },
+      { couleur: SEG[2], texte: "Cette lueur s'ajoute au fond du ciel : les étoiles faibles, la Voie lactée et les galaxies perdent leur contraste." },
+      { couleur: SEG[3], texte: "L'œil adapté à l'obscurité ne peut rien contre ce voile : seuls la distance, des lampes bien orientées ou éteintes le réduisent." },
+    ])}
+    <p class="spec">Ici : ${fr(st.d, 1)} km de la ville · fond de ciel ${fr(B.q, 2)} mag/″² · Bortle ${cl.c} · étoiles jusqu'à la magnitude ${fr(B.lim)} pour un œil adapté, ${fr(B.vue)} après ${fr(st.t, 1)} min dans le noir</p>
+    <p>${cl.t}</p>`;
+  },
+});
+
+// ---------- Fond et éclairage de nuit ----------
+S.scene.environmentIntensity = 0.25;
+S.lumieres.principale.intensity = 0.5;
+S.lumieres.ambiance.intensity = 0.35;
+S.lumieres.contre.intensity = 0.2;
+S.camera.far = 500; S.camera.updateProjectionMatrix();
+
+// ---------- Sol et route ----------
+const sol = S.part("sol", "Sol et façades", {
+  ancre: [-4, 0.05, -7],
+  texte: "Même un lampadaire bien orienté éclaire le ciel indirectement : la chaussée, les murs et l'herbe renvoient vers le haut une partie de la lumière reçue. Une rue trop éclairée pollue donc aussi. Sur la neige, le sol renvoie presque tout et la lueur du ciel augmente nettement.",
+  chiffres: "Lumière renvoyée : asphalte ≈ 7 % · herbe ≈ 10 à 20 % · béton ≈ 25 % · neige fraîche ≈ 80 %",
+});
+S.add(sol, mesh(new THREE.CircleGeometry(80, 96).rotateX(-Math.PI / 2), M.sol(), 0, 0, -25));
+S.add(sol, mesh(new THREE.PlaneGeometry(0.09, 62).rotateX(-Math.PI / 2), M.caoutchouc(), 0.25, 0.01, -31));
+
+// ---------- La ville ----------
+const ville = S.part("ville", "La ville", {
+  ancre: [-1.6, 1.4, 0.8],
+  texte: "Une ville d'environ 100 000 habitants, sur 5 km de large. Rues, parkings, vitrines, enseignes et façades éclairées envoient chaque nuit de la lumière vers le ciel. Plus la ville est peuplée, plus son halo porte loin ; il diminue vite avec la distance, mais se voit encore à 50 km.",
+  chiffres: "Lueur ≈ 0,01 × population ÷ distance^2,5 en km, à 45° de hauteur vers la ville (loi de Walker, 1977) · bâtiments dessinés 5 fois plus hauts",
+  extra: () => `<p class="spec">D'ici, à 45° de hauteur vers la ville, le ciel est ${fois(lumCiel(dirAzAlt(180, 45)))} fois plus lumineux que le ciel naturel ; au zénith, ${fois(bilan().Lz)} fois.</p>`,
+});
+const lumRue = collecteur(), lumAutres = collecteur();
+{
+  const r = alea(3), n = 260;
+  const bat = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1).translate(0, 0.5, 0), M.noir(), n);
+  const m4 = new THREE.Matrix4(), q = new THREE.Quaternion(), e = new THREE.Vector3(), p = new THREE.Vector3();
+  for (let i = 0; i < n; i++) {
+    const a = r() * 2 * Math.PI, rr = R_VILLE * Math.sqrt(r()) * 0.95;
+    const h = (0.08 + 0.5 * r() * r()) * (1.2 - rr / R_VILLE);
+    p.set(Math.cos(a) * rr, 0, Math.sin(a) * rr);
+    e.set(0.08 + 0.14 * r(), Math.max(0.05, h), 0.08 + 0.14 * r());
+    bat.setMatrixAt(i, m4.compose(p, q, e));
+    if (r() < 0.8) lumAutres.ajoute(p.x + (r() - 0.5) * e.x, e.y * r(), p.z + e.z / 2 + 0.01, 0xfff1d6, 1.8, 0.8);
+  }
+  S.add(ville, bat);
+  // lampadaires des rues, sur un quadrillage
+  for (let i = -12; i <= 12; i++) for (let j = -24; j <= 24; j++) {
+    const a = i * 0.2 + 0.1, b = j * 0.1;
+    for (const [x, z] of [[a, b], [b, a]]) if (Math.hypot(x, z) < R_VILLE && r() < 0.7) lumRue.ajoute(x, 0.03, z, 0xffb35c, 2.2, 0.9);
+  }
+}
+const pointsRue = lumRue.points(0.9), pointsAutres = lumAutres.points(0.8);
+ville.group.add(pointsRue, pointsAutres);
+
+// ---------- Dôme lumineux ----------
+const dome = S.part("dome", "Dôme lumineux", {
+  ancre: [0, 5.4, 0],
+  texte: "L'air renvoie vers le sol une partie de la lumière qui monte : au-dessus de la ville se forme une cloche lumineuse, visible à des dizaines de kilomètres. De loin, elle est la plus forte près de l'horizon, dans la direction de la ville ; en s'approchant, elle monte de plus en plus haut dans le ciel, jusqu'à le couvrir entièrement.",
+  chiffres: "Au-delà de ≈ 50 km, la courbure de la Terre et l'absorption de l'air la font baisser encore plus vite",
+});
+const voiles = [];
+for (const [rx, ry, op] of [[8, 4.8, 0.2], [17, 7.5, 0.08]]) {
+  const g = new THREE.SphereGeometry(1, 64, 20, 0, 2 * Math.PI, 0, Math.PI / 2);
+  const P = g.attributes.position, col = [];
+  for (let i = 0; i < P.count; i++) {
+    const y = P.getY(i), k = (1 - y) ** 2.5;
+    col.push(1.0 * k, 0.62 * k, 0.36 * k);
+  }
+  g.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+  g.scale(rx, ry, rx);
+  const m = mesh(g, M.voile(op));
+  m.userData.op = op;
+  voiles.push(S.add(dome, m));
+}
+
+// ---------- Le lampadaire, en grand ----------
+const lampadaire = S.part("lampadaire", "Lampadaire", { ancre: [LAMPE.x, LAMPE.y + 0.45, LAMPE.z] });
+const TEXTES_LAMPE = {
+  boules: ["Lampadaire « boule »", "Une boule diffusante éclaire dans toutes les directions : près de la moitié de la lumière part directement vers le ciel, où elle ne sert à rien. Le reste éclaire la rue, qui en renvoie encore une partie vers le haut."],
+  orientes: ["Lampadaire orienté vers le sol", "Le capot ne laisse rien partir au-dessus de l'horizontale : le ciel ne reçoit plus que la lumière renvoyée par le sol. Vu de près, la lueur du ciel baisse d'environ moitié ; vu de loin, bien plus, car c'est la lumière rasante qui porte le plus loin. Ici, seul l'éclairage public est changé."],
+  eteint: ["Éclairage public éteint", "Beaucoup de communes coupent l'éclairage public au milieu de la nuit. La lueur du ciel baisse aussitôt, mais il reste les vitrines, les enseignes, les parkings, les routes et les fenêtres."],
+};
+lampadaire.chiffres = "Dessiné ≈ 200 fois plus grand · flux vers le ciel : ≈ 50 % pour une boule, 0 % pour un luminaire orienté · à flux égal, une LED blanche 4 000 K éclaire ≈ 2,7 fois plus le ciel qu'une lampe au sodium (orangée) · éclairage public supposé faire la moitié de la lueur de la ville";
+const pool = mesh(new THREE.CircleGeometry(0.9, 48).rotateX(-Math.PI / 2), M.lumineux(0xffc27a, 0.18), LAMPE.x, 0.015, LAMPE.z);
+const haloLampe = halo(0xffc27a, 1.4);
+lampadaire.group.add(pool, haloLampe);
+function construireLampe() {
+  S.viderElement(lampadaire);
+  lampadaire.group.add(pool, haloLampe);
+  const [nom, texte] = TEXTES_LAMPE[st.eclairage];
+  lampadaire.nom = nom; lampadaire.texte = texte;
+  S.add(lampadaire, mesh(new THREE.CylinderGeometry(0.035, 0.05, LAMPE.y, 16), M.noir(), LAMPE.x, LAMPE.y / 2, LAMPE.z));
+  const allume = st.eclairage !== "eteint";
+  if (st.eclairage === "orientes") {
+    S.add(lampadaire, mesh(new THREE.BoxGeometry(0.5, 0.07, 0.22), M.noir(), LAMPE.x - 0.2, LAMPE.y + 0.02, LAMPE.z));
+    S.add(lampadaire, mesh(new THREE.PlaneGeometry(0.4, 0.16).rotateX(Math.PI / 2), M.lumineux(0xfff0d0), LAMPE.x - 0.2, LAMPE.y - 0.02, LAMPE.z));
+    haloLampe.position.set(LAMPE.x - 0.2, LAMPE.y - 0.12, LAMPE.z);
+  } else {
+    S.add(lampadaire, mesh(new THREE.SphereGeometry(0.17, 32, 16), allume ? M.lumineux(0xffd9a0) : M.verre(), LAMPE.x, LAMPE.y + 0.15, LAMPE.z));
+    haloLampe.position.set(LAMPE.x, LAMPE.y + 0.15, LAMPE.z);
+  }
+  haloLampe.visible = pool.visible = allume;
+  pointsRue.material.uniforms.opacite.value = allume ? 0.9 : 0;
+  for (const v of voiles) v.material.opacity = v.userData.op * ECLAIRAGES[st.eclairage].k(0);
+  for (const k in ECLAIRAGES) document.getElementById(`r-ec-${k}`)?.setAttribute("aria-pressed", String(k === st.eclairage));
+}
+
+// ---------- Diffusion par l'air ----------
+const DIFF = [new THREE.Vector3(0.1, 3.6, -1.2), new THREE.Vector3(-0.8, 4.4, -3.6)];
+const atmosphere = S.part("atmosphere", "Diffusion par l'air", {
+  ancre: DIFF[0].toArray(),
+  texte: "Les molécules d'air et les fines particules (poussières, gouttelettes) dévient une partie de la lumière qui monte, dans toutes les directions, y compris vers l'observateur. Le bleu est plus dévié que le rouge : une lumière blanche éclaire davantage le ciel qu'une lumière orangée. Un air humide ou poussiéreux, et surtout des nuages bas, renvoient encore plus de lumière vers le sol.",
+  chiffres: "Ciel couvert au-dessus d'une ville : jusqu'à ≈ 10 fois plus lumineux que par ciel clair (Kyba et al., 2011)",
+});
+const halosDiff = DIFF.map((p) => { const h = halo(COULEURS.ambre, 0.7); h.position.copy(p); atmosphere.group.add(h); return h; });
+
+// ---------- Observateur et télescope ----------
+const observateur = S.part("observateur", "Observateur", {
+  texte: "En sortant d'une pièce éclairée, l'œil ne voit que les étoiles les plus brillantes. Dans le noir, la pupille s'ouvre en quelques secondes, puis la rétine devient peu à peu plus sensible : les cônes en 7 à 10 minutes, les bâtonnets en 20 à 30 minutes. Un coup de lampe blanche, et tout est à refaire ; une lampe rouge faible préserve l'adaptation.",
+  chiffres: "Pupille : de 2 à 7 mm (jeune adulte) · adaptation presque complète en 20 à 30 min · observateur dessiné ≈ 700 fois plus grand",
+  extra: () => {
+    const B = bilan();
+    return `<p class="spec">Après ${fr(st.t, 1)} min dans le noir : étoiles jusqu'à la magnitude ${fr(B.vue)} au zénith, pour ${fr(B.lim)} avec un œil complètement adapté.</p>`;
+  },
+});
+const groupeObs = new THREE.Group();
+groupeObs.add(mesh(new THREE.CylinderGeometry(0.11, 0.14, 0.95, 20), M.tissu(0x2a3550), 0, 0.475, 0));
+groupeObs.add(mesh(new THREE.SphereGeometry(0.12, 24, 16), M.tissu(0xd2ae88), 0, 1.08, 0));
+S.add(observateur, groupeObs);
+const telescope = S.part("telescope", "Newton 200/1000", {
+  texte: "Le télescope collecte bien plus de lumière que l'œil : on gagne environ 7 magnitudes sur les étoiles. Mais sur une nébuleuse ou une galaxie, il grossit le fond de ciel autant que l'objet : le contraste reste celui de l'œil nu. Aucun télescope ne rattrape un ciel lumineux ; un filtre nébulaire aide, mais seulement sur les nébuleuses à raies d'émission.",
+  chiffres: "Gain sur les étoiles ≈ 5 × log(200 ÷ 7) ≈ 7,3 magnitudes · Plössl 25 mm : ×40, champ ≈ 1,3°",
+  extra: () => `<p class="spec">Ici : étoiles jusqu'à la magnitude ≈ ${fr(bilan().vue + TEL, 1)} au zénith.</p>`,
+});
+const groupeTel = new THREE.Group();
+{
+  groupeTel.add(mesh(new THREE.BoxGeometry(0.34, 0.3, 0.34), M.bois(), 0, 0.15, 0));
+  const tube = mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.95, 32), M.peinture(), 0, 0.55, 0);
+  tube.lookAt(DIR_M31.clone().add(tube.position)); tube.rotateX(Math.PI / 2);
+  groupeTel.add(tube);
+  groupeTel.position.set(0.45, 0, 0.1);
+}
+S.add(telescope, groupeTel);
+
+// ---------- Le ciel vu par l'observateur (seulement « par ses yeux ») ----------
+const U = {
+  uW: { value: 1 }, uReg: { value: FOND }, uEye: { value: 0 }, uDirige: { value: 1 },
+  uEch: { value: 1 }, carte: { value: textureHalo() },
+  uTeinte: { value: new THREE.Vector3(...TEINTE_POL) }, uNat: { value: new THREE.Vector3(...TEINTE_NAT) },
+};
+const GLSL = `
+  uniform float uW, uReg, uEye, uDirige;
+  const float SQ[14] = float[14](${SQ.map((v) => v.toFixed(2)).join(",")});
+  const float NE[14] = float[14](${NE.map((v) => v.toFixed(2)).join(",")});
+  float fA(float s) { return 1.1 / (max(s, 0.0) + 0.1); }
+  float lumCiel(vec3 d) {
+    float s = max(d.y, 0.0), nat = 1.0 + 0.5 * pow(1.0 - s, 4.0);
+    float lh = length(d.xz), c = lh > 1e-4 ? max(d.z / lh, 0.0) : 0.0;
+    float f = pow(c, 6.0) * (1.0 - s * s) * uDirige;
+    return nat + uReg * pow(fA(s), 0.6) + uW * fA(s) * (0.29 + 0.71 * f) / 0.89;
+  }
+  float sqm(float L) { return 22.0 - 2.5 * log(L) / log(10.0); }
+  float nelm(float q) {
+    if (q <= SQ[0]) return NE[0];
+    for (int i = 1; i < 14; i++) if (q <= SQ[i]) return mix(NE[i - 1], NE[i], (q - SQ[i - 1]) / (SQ[i] - SQ[i - 1]));
+    return NE[13];
+  }
+  float cth(float q) { return 0.08 * pow(10.0, 0.2 * (q - 18.0)); }`;
+
+const voute = new THREE.Group();   // centrée sur l'œil, rangée dans l'élément « Fond de ciel » (cliquable)
+const ciel = S.part("ciel", "Fond de ciel", {
+  etiquette: false,
+  texte: "Même loin de tout, le ciel n'est pas noir : la haute atmosphère luit faiblement, et la lumière zodiacale et les étoiles trop faibles s'y ajoutent. Sa brillance se mesure en magnitudes par seconde d'arc carrée (mag/″²), par exemple avec un SQM (Sky Quality Meter) : plus le nombre est grand, plus le ciel est noir. Une magnitude de moins, c'est un ciel 2,5 fois plus lumineux.",
+  chiffres: "Ciel naturel ≈ 22,0 mag/″² · centre d'une grande ville : 17 à 18 mag/″²",
+  extra: () => {
+    const b = bilan().b;
+    return `<p class="spec">Échelle de Bortle (2001) : magnitude limite à l'œil nu d'un observateur expérimenté. Valeurs SQM approchées.</p>
+      ${legende(BORTLE.map((x, i) => ({
+        couleur: (() => { const c = couleurCiel(10 ** (0.4 * (22 - (i === 8 ? 17.6 : Math.min(21.9, x.q + 0.15))))).map((v) => Math.min(1, Math.max(0.05, v * 3.2))); return (Math.round(c[0] * 255) << 16) | (Math.round(c[1] * 255) << 8) | Math.round(c[2] * 255); })(),
+        texte: `${i === b ? "<strong style=\"color:#f6f9fd\">" : ""}Classe ${x.c} · mag ${x.m} · ${i === 8 ? "moins de 18,0" : i === 0 ? "21,76 à 22,0" : `${fr(x.q, 2)} à ${fr(BORTLE[i - 1].q, 2)}`} mag/″²${i === b ? " ← ici</strong>" : ""}`,
+      })))}`;
+  },
+});
+const sphereCiel = new THREE.Mesh(new THREE.SphereGeometry(R, 64, 32), new THREE.ShaderMaterial({
+  uniforms: U,
+  vertexShader: `varying vec3 vDir; void main() { vDir = position; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+  fragmentShader: `${GLSL}
+    uniform vec3 uTeinte, uNat; varying vec3 vDir;
+    void main() {
+      vec3 d = normalize(vDir);
+      vec3 col;
+      if (d.y < -0.01) col = vec3(0.004, 0.005, 0.007);
+      else {
+        float L = lumCiel(d), nat = 1.0 + 0.5 * pow(1.0 - max(d.y, 0.0), 4.0);
+        float v = min(0.25, 0.0045 * pow(L, 0.9));
+        col = mix(uNat, uTeinte, clamp(1.0 - nat / L, 0.0, 1.0)) * v;
+      }
+      gl_FragColor = vec4(col, 1.0);
+      #include <colorspace_fragment>
+    }`,
+  side: THREE.BackSide, depthWrite: false,
+}));
+sphereCiel.renderOrder = -2;
+voute.add(sphereCiel);
+S.add(ciel, voute);
+
+// étoiles : catalogue réel jusqu'à la magnitude 5, puis étoiles faibles tirées au hasard (5 à 8,2),
+// plus nombreuses près de la Voie lactée. Nombre d'étoiles plus brillantes que m sur tout le ciel ≈ 10^(0,47 m + 0,86).
+function teinteBV(bv) {
+  const P = [[-0.3, 0.62, 0.72, 1], [0, 0.8, 0.86, 1], [0.6, 1, 0.96, 0.88], [1.0, 1, 0.85, 0.65], [1.6, 1, 0.7, 0.45]];
+  let k = 0; while (k < P.length - 2 && bv > P[k + 1][0]) k++;
+  const [a, b] = [P[k], P[k + 1]], t = Math.min(1, Math.max(0, (bv - a[0]) / (b[0] - a[0])));
+  return new THREE.Color().setRGB(a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t, THREE.SRGBColorSpace);
+}
+{
+  const pos = [], col = [], mag = [];
+  const pousse = (dir, m, c) => { pos.push(dir.x * R * 0.99, dir.y * R * 0.99, dir.z * R * 0.99); col.push(c.r, c.g, c.b); mag.push(m); };
+  for (const [ad, dec, m, bv] of ETOILES) pousse(dirEq(ad, dec), m, teinteBV(bv));
+  const r = alea(19), N = (m) => 10 ** (0.47 * m + 0.86), n5 = N(5), n8 = N(8.2);
+  let restant = Math.round(n8 - n5);
+  while (restant > 0) {
+    const v = new THREE.Vector3(gauss(r), gauss(r), gauss(r)).normalize();
+    const ad = (Math.atan2(v.y, v.x) / DEG + 360) % 360, dec = Math.asin(v.z) / DEG;
+    // latitude galactique de ce point
+    const x = Math.cos(dec * DEG) * Math.cos(ad * DEG), y = Math.cos(dec * DEG) * Math.sin(ad * DEG), z = Math.sin(dec * DEG);
+    const b = Math.asin(MG[2][0] * x + MG[2][1] * y + MG[2][2] * z) / DEG;
+    if (r() * 4 > 1 + 3 * Math.exp(-Math.abs(b) / 12)) continue;
+    restant--;
+    const m = (lg(n5 + r() * (n8 - n5)) - 0.86) / 0.47;
+    pousse(dirEq(ad, dec), m, teinteBV(-0.1 + r() * 1.5));
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute("teinte", new THREE.Float32BufferAttribute(col, 3));
+  g.setAttribute("mag", new THREE.Float32BufferAttribute(mag, 1));
+  const pts = new THREE.Points(g, new THREE.ShaderMaterial({
+    uniforms: U,
+    vertexShader: `${GLSL}
+      attribute float mag; attribute vec3 teinte; uniform float uEch; varying vec3 vC; varying float vA;
+      void main() {
+        vec3 d = normalize(position); float s = d.y;
+        float X = min(40.0, 1.0 / (max(s, 0.0) + 0.025 * exp(-11.0 * max(s, 0.0))));   // masse d'air
+        float m = mag + 0.25 * (X - 1.0);                                                   // extinction
+        float e = nelm(sqm(lumCiel(d) + uEye)) - m;
+        vA = s < 0.0 ? 0.0 : clamp(e / 0.5, 0.0, 1.0);
+        vC = teinte * (0.55 + 0.45 * clamp(e / 3.0, 0.0, 1.0));
+        gl_PointSize = vA > 0.0 ? clamp(1.5 + e * 0.9, 1.5, 7.5) * uEch : 0.0;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `uniform sampler2D carte; varying vec3 vC; varying float vA;
+      void main() { float a = texture2D(carte, gl_PointCoord).a * vA; if (a < 0.01) discard; gl_FragColor = vec4(vC, a);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  }));
+  pts.frustumCulled = false;
+  voute.add(pts);
+}
+
+// ---------- Voie lactée (nuage de points diffus, brillance en unités du ciel naturel) ----------
+const voie = S.part("voie", "Voie lactée", {
+  etiquette: false,
+  texte: "Le disque de notre Galaxie, vu de l'intérieur : des milliards d'étoiles trop faibles pour être vues une à une. Sa lueur dépasse à peine celle du ciel naturel : c'est la première à disparaître quand le ciel s'éclaire. Ce soir, le Cygne passe au zénith ; le Sagittaire, sa partie la plus brillante, rase l'horizon sud, du côté de la ville.",
+  chiffres: "Brillance ≈ 20,5 à 21,5 mag/″² · ne se devine plus qu'au zénith en Bortle 6, disparaît en Bortle 7",
+  extra: () => `<p class="spec">Ici : ${etatVoie()}</p>`,
+});
+const sbVoie = (l, b) => {
+  const lp = ((l + 180) % 360) - 180, sig = 6 + 6 * Math.exp(-(lp * lp) / (2 * 30 * 30));
+  let v = (0.8 + 3.2 * Math.exp(-(lp * lp) / (2 * 40 * 40))) * Math.exp(-(b * b) / (2 * sig * sig));
+  if (lp > 5 && lp < 75) v *= 1 - 0.6 * Math.exp(-(((b - 1) / 1.8) ** 2)) * Math.sin((lp - 5) / 70 * Math.PI); // Grande Rift
+  return v;
+};
+{
+  const r = alea(29), pos = [], sb = [];
+  while (sb.length < 40000) {
+    const l = r() * 360, b = gauss(r) * 12;
+    const v = sbVoie(l, b);
+    if (r() * 4 > v) continue;
+    const [ad, dec] = galVersEq(l, b), d = dirEq(ad, dec);
+    pos.push(d.x * R * 0.985, d.y * R * 0.985, d.z * R * 0.985); sb.push(v);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute("sb", new THREE.Float32BufferAttribute(sb, 1));
+  const pts = new THREE.Points(g, new THREE.ShaderMaterial({
+    uniforms: U,
+    vertexShader: `${GLSL}
+      attribute float sb; uniform float uEch; varying float vA;
+      void main() {
+        vec3 d = normalize(position);
+        float s = max(d.y, 0.0), X = min(40.0, 1.0 / (s + 0.025 * exp(-11.0 * s)));
+        float L = lumCiel(d) + uEye, C = sb * pow(10.0, -0.1 * (X - 1.0)) / L;   // extinction : 0,25 mag par masse d'air
+        // la densité des points suit déjà la brillance : l'opacité ne dépend que du contraste perçu
+        vA = d.y < 0.0 ? 0.0 : clamp((C / cth(sqm(L)) - 0.8) / 3.0, 0.0, 1.0) * 0.07;
+        gl_PointSize = vA > 0.002 ? 16.0 * uEch : 0.0;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }`,
+    fragmentShader: `uniform sampler2D carte; varying float vA;
+      void main() { float a = texture2D(carte, gl_PointCoord).a * vA; if (a < 0.002) discard; gl_FragColor = vec4(0.78, 0.82, 0.95, a);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  }));
+  pts.frustumCulled = false;
+  voute.add(pts);
+}
+const [adCygne, decCygne] = galVersEq(62, 0);
+const DIR_VOIE = dirEq(adCygne, decCygne);
+function visVoie(dir) {
+  const [l, b] = [62, 0], L = lumCiel(dir) + lumOeil(st.t);
+  return (sbVoie(l, b) / L) / cth(sqm(L));
+}
+function etatVoie() {
+  const v = visVoie(ZENITH.clone().lerp(DIR_VOIE, 0.5).normalize());
+  return v > 2.5 ? "la Voie lactée traverse tout le ciel, avec ses nuages d'étoiles et ses bandes sombres."
+    : v > 1.6 ? "la Voie lactée se voit au zénith, pâle et sans détail ; près de l'horizon, elle disparaît."
+    : v > 0.9 ? "on ne devine la Voie lactée qu'au zénith, en vision décalée."
+    : "la Voie lactée est invisible.";
+}
+
+// ---------- M31 à l'œil nu ----------
+const m31 = S.part("m31", "Galaxie d'Andromède (M31)", {
+  etiquette: false,
+  texte: "La grande galaxie spirale voisine, à 2,5 millions d'années-lumière : l'objet le plus lointain visible à l'œil nu. Sous un ciel noir, elle s'étire sur plus de 3°, six fois le diamètre de la Lune. Sous un ciel de ville, seul son noyau perce le fond de ciel. Ce soir, elle monte à l'est-nord-est.",
+  chiffres: `Magnitude 3,4 · ≈ 3° × 1° sous un ciel noir · ce soir à ≈ ${Math.round(ALT_M31)}° de hauteur`,
+});
+const spriteM31 = new THREE.Sprite(new THREE.SpriteMaterial({ map: textureHalo(), color: 0xdfe4f0, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, rotation: -0.55 }));
+spriteM31.scale.set(3.4, 1.1, 1);
+spriteM31.position.copy(DIR_M31).multiplyScalar(R * 0.98);
+voute.add(spriteM31);
+const visM31 = () => Math.min(1, Math.max(0, (nelm(sqm(lumCiel(DIR_M31) + lumOeil(st.t))) - 4.0) / 1.6));
+
+// étiquettes des objets du ciel (vue par les yeux seulement)
+const parSesYeux = () => S.camera.position.distanceTo(oeil) < 0.3;
+const DIR_FOND = dirAzAlt(160, 32);
+S.label("Fond de ciel", () => DIR_FOND.clone().multiplyScalar(R * 0.8).add(oeil), { partId: "ciel", visible: parSesYeux });
+S.label("Voie lactée", () => DIR_VOIE.clone().multiplyScalar(R * 0.8).add(oeil), { partId: "voie", visible: () => parSesYeux() && visVoie(DIR_VOIE) > 0.9 });
+S.label("M31", () => DIR_M31.clone().multiplyScalar(R * 0.8).add(oeil), { partId: "m31", visible: () => parSesYeux() && visM31() > 0.15 });
+
+// ---------- Trajet de la lumière ----------
+const rayons = faisceau(0.5, 0.35, 64);
+S.scene.add(rayons.group);
+function poserRayons() {
+  const H = st.eclairage === "orientes" ? new THREE.Vector3(LAMPE.x - 0.2, LAMPE.y - 0.03, LAMPE.z) : new THREE.Vector3(LAMPE.x, LAMPE.y + 0.15, LAMPE.z);
+  const G1 = new THREE.Vector3(LAMPE.x + 0.15, 0, LAMPE.z - 0.5), G2 = new THREE.Vector3(LAMPE.x - 0.6, 0, LAMPE.z + 0.4);
+  const E = oeil.clone();
+  const t = [];
+  if (st.eclairage === "boules") {
+    t.push({ pts: [H, DIFF[0], E], cols: [SEG[0], SEG[1]] });
+    t.push({ pts: [H, new THREE.Vector3(1.8, 9, -1.5)], cols: [SEG[0]] });
+    t.push({ pts: [H, new THREE.Vector3(-0.6, 9, -4.5)], cols: [SEG[0]] });
+  }
+  if (st.eclairage !== "eteint") {
+    t.push({ pts: [H, G1, DIFF[1], E], cols: [SEG[0], SEG[1], SEG[2]] });
+    t.push({ pts: [H, G2, new THREE.Vector3(-1.5, 9, -1)], cols: [SEG[0], SEG[1]] });
+  }
+  rayons.poser(t);
+  halosDiff.forEach((h, i) => { h.visible = st.eclairage === "boules" || (i === 1 && st.eclairage !== "eteint"); });
+}
+
+// ---------- Lampe ----------
+let minuterie = 0;
+function lampe(blanche) {
+  clearTimeout(minuterie);
+  if (blanche) {
+    S.regler("temps", 0);
+    S.notice("Lampe blanche : la rhodopsine des bâtonnets se décolore en quelques secondes. L'adaptation est perdue, il faut recommencer à zéro.");
+  } else S.notice("Lampe rouge faible : les bâtonnets sont presque aveugles au rouge, l'adaptation est conservée. Les cônes suffisent pour lire la carte.");
+  minuterie = setTimeout(() => S.notice(null), 7000);
+}
+
+// ---------- Encart 1 : M31 à l'oculaire (Plössl 25 mm, ×40, champ 78′) ----------
+// Brillance en unités du ciel naturel (1 = 22,0 mag/″²), schématique : bulbe, disque exponentiel (longueur 23′),
+// bandes de poussière côté nord-ouest, M32 et M110. Nord en haut, est à gauche.
+const PA = 38 * DEG, CHAMP = 78;
+function lumGalaxie(u, v) {
+  const a = u * Math.sin(PA) + v * Math.cos(PA), b = -u * Math.cos(PA) + v * Math.sin(PA);
+  const re = Math.hypot(a, b / 0.31), rb = Math.hypot(a, b / 0.6);
+  let disque = 4 * Math.exp(-re / 23);
+  if (b > 0) disque *= 1 - 0.5 * Math.exp(-(((re - 17) / 2.5) ** 2)) - 0.35 * Math.exp(-(((re - 27) / 2.5) ** 2));
+  let L = 300 * Math.exp(-rb / 0.8) + 30 * Math.exp(-rb / 4) + disque;
+  const r32 = Math.hypot(u + 0.5, v + 24.2);
+  L += 250 * Math.exp(-r32 / 0.3) + 10 * Math.exp(-r32 / 1.2);
+  const du = u + 26.6, dv = v - 25, p = 170 * DEG;
+  L += 3 * Math.exp(-Math.hypot(du * Math.sin(p) + dv * Math.cos(p), (-du * Math.cos(p) + dv * Math.sin(p)) / 0.5) / 2.2);
+  return L;
+}
+const ETOILES_CHAMP = (() => { const r = alea(41), e = []; for (let i = 0; i < 90; i++) { const a = r() * 2 * Math.PI, rr = Math.sqrt(r()) * CHAMP / 2; e.push([Math.cos(a) * rr, Math.sin(a) * rr, 8 + 7 * r() ** 0.4]); } return e; })();
+function imageM31(Lfond, Leye) {
+  const N = 150, cv = document.createElement("canvas"); cv.width = cv.height = N;
+  const ctx = cv.getContext("2d"), img = ctx.createImageData(N, N);
+  const Lt = Lfond + Leye, seuil = cth(sqm(Lt)), fond = couleurCiel(Lfond);
+  const enc = (x) => 255 * Math.min(1, x <= 0.0031308 ? 12.92 * x : 1.055 * x ** (1 / 2.4) - 0.055);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const u = -((i + 0.5) / N - 0.5) * CHAMP, v = -((j + 0.5) / N - 0.5) * CHAMP;
+    const k = lumGalaxie(u, v) / Lt, vu = Math.min(1, Math.max(0, lg(k / seuil) / 1.6));
+    const q = (j * N + i) * 4, w = vu * vu * 0.55;
+    img.data[q] = enc(fond[0] + (0.92 - fond[0]) * w); img.data[q + 1] = enc(fond[1] + (0.9 - fond[1]) * w); img.data[q + 2] = enc(fond[2] + (0.86 - fond[2]) * w); img.data[q + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const lim = nelm(sqm(Lt)) + TEL - 0.1;
+  for (const [u, v, m] of ETOILES_CHAMP) {
+    const e = lim - m; if (e <= 0) continue;
+    ctx.fillStyle = `rgba(255,248,232,${Math.min(1, e / 0.6)})`;
+    ctx.beginPath(); ctx.arc(N / 2 - u / CHAMP * N, N / 2 - v / CHAMP * N, 0.5 + 0.22 * Math.min(e, 5), 0, 2 * Math.PI); ctx.fill();
+  }
+  return cv;
+}
+function rayonVisible(Lt) {   // demi-grand axe visible (minutes d'arc)
+  const s = 2 * cth(sqm(Lt));   // nettement visible, pas seulement deviné
+  let r = 0;
+  for (let a = 0; a <= 39; a += 0.5) if (lumGalaxie(a * Math.sin(PA), a * Math.cos(PA)) / Lt > s) r = a;
+  return r;
+}
+function dessinerOculaire() {
+  const ap = S.apercus[0];
+  const Lf = lumCiel(DIR_M31), Le = lumOeil(st.t);
+  const nat = 1 + 0.5 * (1 - DIR_M31.y) ** 4;
+  vuesRondes(ap.canvas, [{ image: imageM31(Lf, Le), titre: "Ici" }, { image: imageM31(nat, lumOeil(40)), titre: "Ciel noir" }]);
+  const rv = rayonVisible(Lf + Le), lim = nelm(sqm(Lf + Le)) + TEL;
+  const txt = rv < 1.5 ? "Rien ou presque : un point flou à peine plus clair que le fond."
+    : rv < 6 ? "Seul le noyau perce le fond de ciel : une petite tache floue, comme une étoile mal mise au point."
+    : rv < 16 ? "Le noyau et le début du disque : une ellipse allongée, sans détail. M32 se voit, petite tache ronde au sud."
+    : "Le disque s'étend sur presque tout le champ et les bandes de poussière se devinent. M32 et M110 l'accompagnent.";
+  ap.legende.innerHTML = `<h2>Visible sur ≈ ${fr(Math.max(0, rv * 2 / 60), 1)}° de long</h2>
+    <p class="spec">Fond de ciel vers M31 : ${fr(sqm(Lf), 2)} mag/″² · étoiles jusqu'à la magnitude ≈ ${fr(lim, 1)}</p>
+    <p>${txt} Le télescope n'améliore pas le contraste : il grossit le fond autant que la galaxie.</p>`;
+}
+
+// ---------- Encart 2 : magnitude limite selon le temps passé dans le noir ----------
+function dessinerCourbe() {
+  const ap = S.apercus[1], cv = ap.canvas, W = cv.clientWidth;
+  if (!W) return;
+  const H = Math.round(W * 0.62), dpr = Math.min(devicePixelRatio, 2);
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const ml = 30, mr = 8, mt = 8, mb = 22, M0 = 2, M1 = 8;
+  const X = (t) => ml + t / 40 * (W - ml - mr), Y = (m) => mt + (1 - (m - M0) / (M1 - M0)) * (H - mt - mb);
+  ctx.font = "10.5px Arial"; ctx.lineWidth = 1;
+  for (let m = M0; m <= M1; m++) {
+    ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.beginPath(); ctx.moveTo(ml, Y(m)); ctx.lineTo(W - mr, Y(m)); ctx.stroke();
+    ctx.fillStyle = "#8a99ad"; ctx.textAlign = "right"; ctx.fillText(String(m), ml - 5, Y(m) + 3.5);
+  }
+  const pasT = W < 260 ? 20 : 10;
+  for (let t = 0; t <= 40; t += pasT) { ctx.textAlign = t ? t === 40 ? "right" : "center" : "left"; ctx.fillText(`${t} min`, X(t) + (t === 0 ? -4 : 0), H - 6); }
+  const trace = (d, couleur, largeur, tirets = []) => {
+    ctx.strokeStyle = couleur; ctx.lineWidth = largeur; ctx.setLineDash(tirets); ctx.beginPath();
+    for (let t = 0; t <= 40.001; t += 0.25) { const m = bilan(d, t).vue; t === 0 ? ctx.moveTo(X(t), Y(m)) : ctx.lineTo(X(t), Y(m)); }
+    ctx.stroke(); ctx.setLineDash([]);
+  };
+  ctx.textAlign = "right";
+  for (const [d, nom] of [[50, "à 50 km"], [0, "centre-ville"]]) {
+    trace(d, "rgba(196,208,224,0.35)", 1.3, [2, 3]);
+    ctx.fillStyle = "rgba(196,208,224,0.6)"; ctx.fillText(nom, W - mr - 2, Y(bilan(d, 40).vue) + (d ? -6 : 13));
+  }
+  const B = bilan();
+  ctx.strokeStyle = "rgba(126,180,232,0.55)"; ctx.setLineDash([5, 4]);
+  ctx.beginPath(); ctx.moveTo(ml, Y(B.lim)); ctx.lineTo(W - mr, Y(B.lim)); ctx.stroke(); ctx.setLineDash([]);
+  trace(st.d, "#f6f9fd", 2);
+  ctx.strokeStyle = "rgba(126,180,232,0.5)"; ctx.beginPath(); ctx.moveTo(X(st.t), Y(M0)); ctx.lineTo(X(st.t), Y(B.vue)); ctx.stroke();
+  ctx.fillStyle = "#7eb4e8"; ctx.beginPath(); ctx.arc(X(st.t), Y(B.vue), 4.5, 0, 2 * Math.PI); ctx.fill();
+
+  let tOk = 40; for (let t = 0; t <= 40; t += 0.5) if (bilan(st.d, t).vue >= B.lim - 0.2) { tOk = t; break; }
+  const t = st.t;
+  const phase = t < 0.5 ? "En sortant de la lumière, seules les étoiles les plus brillantes se voient."
+    : t < 8 ? "Les cônes s'adaptent d'abord, en 7 à 10 minutes."
+    : t < 25 ? "Les bâtonnets prennent le relais : la sensibilité continue de grimper."
+    : "L'œil est presque complètement adapté.";
+  const site = tOk <= 12
+    ? `Sous ce ciel, ${fr(tOk, 0)} min suffisent : ensuite, c'est le fond de ciel qui limite, pas l'œil.`
+    : `Sous ce ciel, il faut ≈ ${fr(tOk, 0)} min pour en profiter pleinement : les bâtonnets doivent finir leur adaptation.`;
+  ap.legende.innerHTML = `<h2>Magnitude limite ${fr(B.vue)} au zénith</h2>
+    <p class="spec">Limite imposée par le ciel (en tirets bleus) : ${fr(B.lim)} · Bortle ${BORTLE[B.b].c}</p>
+    <p>${phase} ${site}</p>`;
+}
+
+// ---------- Mise à jour ----------
+function maj() {
+  const d = st.d;
+  oeil.set(0, 1.1, zObs());
+  groupeObs.position.z = zObs(); groupeTel.position.z = zObs() + 0.1;
+  observateur.ancre.set(-0.1, 1.5, zObs()); telescope.ancre.set(0.55, 0.45, zObs() + 0.1);
+  voute.position.copy(oeil);
+  U.uW.value = walker(d); U.uDirige.value = dirige(d); U.uEye.value = lumOeil(st.t);
+  spriteM31.material.opacity = 0.75 * visM31();
+  poserRayons();
+  dessinerOculaire();
+  dessinerCourbe();
+  if (!S.state.selected || ["ville", "observateur", "telescope", "ciel", "voie", "lampadaire"].includes(S.state.selected)) S.refreshInfo();
+}
+
+let largeurs = "", oeilPrec = new THREE.Vector3(), dansCiel = null;
+S.onFrame(({ time }) => {
+  // la vue par les yeux suit l'observateur quand il change de place
+  if (!oeilPrec.equals(oeil)) {
+    if (S.camera.position.distanceTo(oeilPrec) < 0.3) { const dv = oeil.clone().sub(oeilPrec); S.camera.position.add(dv); S.controls.target.add(dv); }
+    oeilPrec.copy(oeil);
+  }
+  const yeux = parSesYeux();
+  if (yeux !== dansCiel) {
+    dansCiel = yeux;
+    voute.visible = yeux; S.ciel.visible = !yeux;
+    // par les yeux : on retire ce qui est dessiné en grand (lampadaire, observateur) et le dôme vu de l'extérieur
+    observateur.group.visible = telescope.group.visible = !yeux;
+    dome.group.visible = atmosphere.group.visible = lampadaire.group.visible = !yeux;
+    S.lumieres.principale.intensity = yeux ? 0.12 : 0.5;
+    S.lumieres.ambiance.intensity = yeux ? 0.12 : 0.35;
+    S.scene.environmentIntensity = yeux ? 0.04 : 0.25;
+  }
+  U.uEch.value = Math.min(devicePixelRatio, 2) * (100 / S.camera.fov) ** 0.3;
+  rayons.group.visible = S.state.lumiere && !yeux;
+  if (rayons.group.visible) rayons.animer(time * 1.6, 5);
+  const l = S.apercus.map((a) => a.canvas.clientWidth).join();
+  if (l !== largeurs) { largeurs = l; dessinerOculaire(); dessinerCourbe(); }
+});
+
+construireLampe();
+maj();
+S.start();
+</script>
+</body>
+</html>
