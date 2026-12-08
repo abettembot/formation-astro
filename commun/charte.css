@@ -90,10 +90,6 @@ body.schema > .brand:hover { opacity: .95; }
 .lbl::after { content: ""; position: absolute; left: 50%; top: 100%; width: 1px; height: 10px; background: var(--ink-dim); opacity: .6; }
 .lbl:hover, .lbl.on { border-color: var(--accent); color: #fff; }
 .lbl.light { color: var(--light); border-color: rgba(255, 200, 97, .35); cursor: default; }
-/* mise en garde (danger) : rouge corail, jamais le bleu accent ; la sélection reste en bleu */
-.lbl.danger { color: #ff8f84; border-color: rgba(255, 107, 94, .6); background: rgba(40, 8, 8, .8); }
-.lbl.danger::after { background: #ff6b5e; }
-.lbl.danger:hover, .lbl.danger.on { border-color: var(--accent); color: #fff; }
 
 /* Panneau */
 #panel {
@@ -147,9 +143,6 @@ input[type=range] { width: 100%; accent-color: var(--accent); }
 #info a.voir { color: var(--accent-light); text-decoration: underline; text-underline-offset: 2px; }
 #info a.voir:hover { color: var(--title); }
 #info .back { align-self: flex-start; font-size: 11.5px; padding: 6px 8px; }
-/* encadré de mise en garde dans une fiche */
-#info .alerte { border-left: 3px solid #ff6b5e; background: rgba(255, 107, 94, .08); color: var(--ink-strong); padding: 7px 10px; border-radius: 0 4px 4px 0; }
-#info .alerte strong { color: #ff8f84; }
 ol.legend { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 ol.legend li { display: grid; grid-template-columns: 14px 1fr; gap: 10px; align-items: start; line-height: 1.45; }
 ol.legend .sw { width: 14px; height: 3px; border-radius: 2px; margin-top: 8px; }
@@ -170,7 +163,6 @@ dl.glossaire dd { margin: 2px 0 0; line-height: 1.5; }
   background: var(--panel); border: 1px solid rgba(91, 155, 213, .45);
   padding: 8px 12px; border-radius: 4px;
 }
-#notice.danger { border-color: rgba(255, 107, 94, .7); color: #ffd6d1; }
 
 /* Encarts d'aperçu sur le côté de la vue 3D (option apercu de createSchema), empilés en colonne */
 #apercus {

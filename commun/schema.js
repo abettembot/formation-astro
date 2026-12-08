@@ -962,8 +962,7 @@ export function createSchema(cfg) {
 
     /** Déclare un élément sélectionnable (avec fiche et étiquette).
      *  opts.parent : groupe auquel l'attacher (pièce mobile, ex. axe d'une monture) ;
-     *  eclate et ancre sont alors exprimés dans le repère de ce groupe.
-     *  opts.danger : étiquette en rouge corail (élément dangereux) ; p.etiquette.el permet de changer sa classe ensuite. */
+     *  eclate et ancre sont alors exprimés dans le repère de ce groupe. */
     part(id, nom, opts = {}) {
       const group = new THREE.Group();
       (opts.parent || scene).add(group);
@@ -978,7 +977,7 @@ export function createSchema(cfg) {
       parts.push(p);
       if (opts.etiquette !== false) {
         // l'étiquette disparaît quand l'élément est masqué (lui ou un groupe parent)
-        p.etiquette = api.label(nom, () => p.group.localToWorld(p.ancre.clone()), { partId: id, danger: opts.danger, visible: () => {
+        api.label(nom, () => p.group.localToWorld(p.ancre.clone()), { partId: id, visible: () => {
           for (let o = p.group; o; o = o.parent) if (!o.visible) return false;
           return true;
         } });
@@ -999,10 +998,10 @@ export function createSchema(cfg) {
       p.materials.clear();
       pickSale = true;
     },
-    /** Étiquette libre. opts : { partId, lumiere:true, danger:true (rouge corail : mise en garde), visible:() => bool } */
+    /** Étiquette libre. opts : { partId, lumiere:true, visible:() => bool } */
     label(texte, getPos, opts = {}) {
       const el = document.createElement("div");
-      el.className = "lbl" + (opts.lumiere ? " light" : "") + (opts.danger ? " danger" : "");
+      el.className = "lbl" + (opts.lumiere ? " light" : "");
       el.textContent = texte;
       if (opts.partId) {
         el.tabIndex = 0; el.setAttribute("role", "button");
@@ -1018,8 +1017,8 @@ export function createSchema(cfg) {
     },
     /** Fonction appelée à chaque image : fn({ dt, time, explode }) */
     onFrame(fn) { frameFns.push(fn); },
-    /** Affiche (texte) ou masque (null) le bandeau d'avertissement ; danger:true le borde de rouge corail. */
-    notice(texte, danger = false) { notice.hidden = !texte; notice.classList.toggle("danger", !!danger); if (texte) notice.textContent = texte; },
+    /** Affiche (texte) ou masque (null) le bandeau d'avertissement. */
+    notice(texte) { notice.hidden = !texte; if (texte) notice.textContent = texte; },
     /** Change une commande depuis le script. Curseur : met la valeur et appelle onInput.
      *  Bascule : met l'état et le bouton à jour, sans appeler onChange. */
     regler(id, valeur) {
