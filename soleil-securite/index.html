@@ -1,0 +1,701 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Observer le Soleil sans danger</title>
+<meta name="description" content="Schéma 3D interactif pour observer le Soleil sans danger avec une lunette 70/700 : la chaleur concentrée au foyer, le chercheur à boucher, la projection sur un écran avec diaphragme, le filtre pleine ouverture devant l'objectif et les gestes interdits.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeX, axeZ, mesh, legende, faisceau, halo, lentille, objectifLunette, troncCone, vider, textureHalo, css } from "../commun/schema.js";
+
+// ---------- Géométrie (1 unité = 100 mm) ----------
+// Lunette 70/700 sur monture azimutale, pointée sur le Soleil à 45° de hauteur.
+// Repère de la lunette (groupe « inst ») : axe optique selon X, objectif vers +X (vers le Soleil),
+// pivot de la monture à l'origine. Le groupe est incliné de 45° autour de Z.
+// Le tube et la lumière sont à l'échelle ; l'œil aussi (24 mm), d'où un faisceau de sortie très fin.
+const DEG = Math.PI / 180;
+const D0 = 70, F0 = 700, FOC = 25;          // objectif et oculaire, mm
+const SOLEIL = 0.533;                        // diamètre apparent moyen du Soleil, degrés
+const IRR = 1000;                            // W/m² au sol, Soleil haut et ciel très clair (valeur haute, par sécurité)
+const IMG = F0 * Math.tan(SOLEIL * DEG);     // 6,51 mm : image du Soleil au foyer (≈ focale ÷ 108)
+const PUPILLE = 2.5;                         // mm, pupille de l'œil en plein jour
+const GROS = F0 / FOC;                       // 28×
+const CHAMP_OC = 52;                         // champ apparent de l'oculaire, degrés
+const R0 = D0 / 200, FU = F0 / 100, FE = FOC / 100;
+const XO = 3.3, XF = XO - FU;               // objectif, foyer
+const RT = 0.4, TB = -2.5, RDS = 0.44, XFRONT = XO + 1.1;
+const XDT = XF + 0.6;                        // bout du coulant : sans renvoi coudé, le foyer est 6 cm plus loin (rallonge)
+const XL0 = XF - FE;                         // oculaire (lentille mince) en visuel
+const XE = XL0 - FE * (FU + FE) / FU;       // pupille de sortie, où se place l'œil
+const R_OEIL = 0.12;
+const XRET = XE - 2 * R_OEIL + 0.015;        // fond de l'œil
+const XFOC = XF + 0.25;                      // filtre vissé sous l'oculaire, 25 mm avant le foyer
+const ALT = 45 * DEG, HP = 11;               // hauteur du Soleil, pivot de la monture à 1,1 m du sol
+const SUN = new THREE.Vector3(Math.cos(ALT), Math.sin(ALT), 0);
+const PV = new THREE.Vector3(0, HP, 0);
+// chercheur 6×30 (f/4), posé en biais sur le tube
+const RCH = 0.15, XCH = -0.2, LCH = 1.3;
+const CH = new THREE.Vector3(0, Math.SQRT1_2, -Math.SQRT1_2).multiplyScalar(RT + 0.34);
+const XCARTON = TB + 0.6;
+
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+const virgule = (v, d = 1) => v.toFixed(d).replace(".", ",").replace(/,0+$/, "");
+const arrondi = (v) => (v >= 100 ? Math.round(v / 5) * 5 : v >= 10 ? Math.round(v) : +v.toFixed(1));
+const puissance = (D) => IRR * Math.PI * (D / 2000) ** 2;           // W captés par une ouverture de D mm
+const watts = (P) => (P >= 1 ? virgule(P, 1) : virgule(P, 2)) + " W";
+const concentration = (D) => (D / IMG) ** 2;                        // éclairement au foyer ÷ Soleil direct
+const pourcent = (D) => Math.round((D / D0) ** 2 * 100);
+// projection : écran à d du verre de l'oculaire ; l'oculaire forme une image réelle de l'image du foyer
+const dEcran = () => S.state.ecran / 10;                            // unités
+const pObjet = () => { const d = dEcran(); return FE * d / (d - FE); }; // distance foyer → oculaire
+const imgEcran = () => IMG * (S.state.ecran * 10 / FOC - 1);        // mm
+const C = COULEURS;
+const sombre = (c, k = 0.3) => new THREE.Color(c).multiplyScalar(k).getHex();
+
+// ---------- Méthodes ----------
+const METHODES = {
+  papier: { label: "Carte au foyer", danger: true, avis: "Démonstration du danger : réservée à l'animateur, personne derrière la lunette." },
+  oeil: { label: "Œil sans filtre", danger: true, avis: "Geste interdit : jamais l'œil à l'oculaire sans filtre devant l'objectif." },
+  projection: { label: "Projection" },
+  filtre: { label: "Filtre objectif" },
+  oculaire: { label: "Filtre d'oculaire", danger: true, avis: "Geste interdit : un filtre vissé sur l'oculaire peut éclater sans prévenir." },
+};
+let methode = "papier";
+const ouverture = () => (methode === "papier" || methode === "projection" ? S.state.diaph : D0);
+const aOeil = () => methode === "oeil" || methode === "filtre" || methode === "oculaire";
+
+const INTERDITS = () => `
+  <div class="eyebrow">Autres gestes interdits</div>
+  ${legende([
+    { couleur: C.corail, texte: "Fixer le Soleil à l'œil nu, même pendant une éclipse partielle : la rétine s'abîme aussi, plus lentement." },
+    { couleur: C.corail, texte: "Jumelles, longue-vue, appareil photo à viseur optique tournés vers le Soleil sans filtre solaire devant chaque objectif : même danger qu'à la lunette." },
+    { couleur: C.corail, texte: "Lunettes de soleil, même très foncées, verre fumé, radiographie, pellicule photo, CD : ils laissent passer bien trop de lumière et d'infrarouge." },
+    { couleur: C.corail, texte: "Lunettes d'éclipse derrière un instrument : faites pour l'œil nu (normes CE et ISO 12312-2), elles ne résistent pas à la lumière concentrée." },
+    { couleur: C.corail, texte: "Film solaire « photo » de densité 3,8 : trop clair pour l'œil." },
+    { couleur: C.corail, texte: "Regarder « juste une seconde » sans filtre, à l'oculaire ou au chercheur." },
+  ])}`;
+
+function intro() {
+  const D = ouverture(), P = watts(puissance(D)), k = arrondi(concentration(D));
+  const d = S.state.ecran, img = Math.round(imgEcran()), eclat = (D / imgEcran()) ** 2;
+  const textes = {
+    papier: `
+      <div class="eyebrow">Le danger : toute la chaleur au foyer</div>
+      ${legende([
+        { couleur: C.etoile, texte: "Le Soleil envoie jusqu'à environ 1 000 W par m² au sol, par ciel clair." },
+        { couleur: C.ambre, texte: `L'objectif de ${D} mm en capte ${P} et dévie toute cette lumière vers le foyer.` },
+        { couleur: C.orange, texte: "Le cône de lumière se resserre tout au long du tube." },
+        { couleur: C.corail, texte: `Au foyer, tout arrive sur l'image du Soleil, un disque de 6,5 mm : ≈ ${k} fois le Soleil direct.` },
+      ])}
+      <p>Sans oculaire, une carte tenue au foyer noircit et fume en quelques secondes. Un œil placé là n'aurait aucune chance.</p>
+      ${D < D0 ? `<p>Avec le diaphragme de ${D} mm, il n'entre que ${pourcent(D)} % de la chaleur : la carte chauffe moins vite, mais la lumière reste dangereuse. Un diaphragme n'est jamais un filtre.</p>` : ""}
+      <p class="alerte"><strong>Démonstration réservée à l'animateur.</strong> Personne derrière la lunette, rien d'inflammable autour, et l'instrument n'est jamais laissé sans surveillance.</p>
+      <p class="spec">Image au foyer ≈ focale ÷ 108 : 700 ÷ 108 ≈ 6,5 mm (Soleil de 0,53°)</p>`,
+    oeil: `
+      <div class="eyebrow">Geste interdit : l'œil sans filtre</div>
+      <p>L'oculaire renvoie dans l'œil toute la lumière captée par l'objectif. Le faisceau de 70 mm ressort réduit à 2,5 mm : il passe en entier par la pupille.</p>
+      <p>La rétine reçoit alors ≈ 3,8 W, contre 5 mW quand on regarde le Soleil à l'œil nu (déjà trop pour le fixer) : ≈ 780 fois plus. L'image du Soleil sur la rétine est aussi 28 fois plus large : au centre de cette grande tache, la chaleur ne peut plus s'évacuer, et la rétine brûle en une fraction de seconde.</p>
+      <p class="alerte"><strong>Dégâts définitifs.</strong> La rétine ne ressent pas la douleur : on ne sent rien sur le moment. La zone brûlée reste aveugle à vie.</p>
+      ${INTERDITS()}
+      <p class="spec">Oculaire de 25 mm : 700 ÷ 25 = 28× · faisceau de sortie 70 ÷ 28 = 2,5 mm</p>`,
+    projection: `
+      <div class="eyebrow">Méthode sûre : la projection</div>
+      ${legende([
+        { couleur: C.etoile, texte: D < D0 ? `Le diaphragme de ${D} mm ne laisse entrer que ${pourcent(D)} % de la chaleur (${P}).` : `Sans diaphragme, il entre ${P} : réduire l'ouverture à 40 ou 50 mm ménage l'oculaire.` },
+        { couleur: C.ambre, texte: "L'objectif forme une image du Soleil de 6,5 mm au foyer." },
+        { couleur: C.orange, texte: "L'oculaire, sorti de quelques millimètres, agrandit cette image et la projette." },
+        { couleur: C.corail, texte: `Sur l'écran blanc à ${d} cm, à l'ombre du carton : un disque de ${img} mm, avec les taches solaires.` },
+      ])}
+      <p>Tout le groupe regarde l'écran ensemble, sans jamais mettre l'œil à l'oculaire. Le chercheur reste bouché. Pour viser, on ne regarde pas dedans : on tourne la lunette jusqu'à ce que son ombre au sol devienne un petit disque.</p>
+      <p class="alerte"><strong>Juste derrière l'oculaire</strong>, à 2 ou 3 cm, toute la lumière passe par un disque de 2,5 mm : environ 800 fois le Soleil. Personne ne passe la main ni la tête entre l'oculaire et l'écran, les enfants restent du côté de l'écran, et la lunette n'est jamais laissée sans surveillance.</p>
+      <p class="alerte"><strong>Seulement avec une petite lunette</strong> et un oculaire simple, sans lentilles collées ni pièces en plastique (Huygens, Ramsden). Jamais avec un Schmidt-Cassegrain ni un Maksutov : la chaleur s'accumule dans le tube fermé et abîme le miroir secondaire et les collages.</p>
+      <p class="spec">Image = 6,5 mm × (distance oculaire-écran ÷ focale de l'oculaire − 1) = 6,5 × (${d * 10} mm ÷ 25 mm − 1) ≈ ${img} mm · éclairement ≈ ${virgule(eclat, eclat < 1 ? 2 : 1)} × le Soleil direct</p>`,
+    filtre: `
+      <div class="eyebrow">Méthode sûre : le filtre pleine ouverture</div>
+      ${legende([
+        { couleur: C.etoile, texte: "La lumière du Soleil arrive sur le filtre, devant l'objectif." },
+        { couleur: sombre(C.ambre, 0.6), texte: "Le film de densité 5 n'en laisse passer que 1/100 000 : il entre ≈ 38 µW au lieu de 3,8 W." },
+        { couleur: sombre(C.orange, 0.6), texte: "La lunette fonctionne normalement, mais plus rien ne chauffe à l'intérieur." },
+        { couleur: sombre(C.corail, 0.6), texte: "À l'oculaire : un Soleil blanc avec ses taches, sans danger." },
+      ])}
+      <p>Le filtre couvre toute l'ouverture et se fixe solidement : ni un coup de vent ni un geste maladroit ne doivent pouvoir l'enlever. On le pose avant de tourner la lunette vers le Soleil, et on ne l'enlève qu'après l'avoir détournée. Avant chaque séance, on le regarde devant une lampe : au moindre trou ou à la moindre rayure, on le change. Le chercheur reste bouché, et une lunette pointée vers le Soleil n'est jamais laissée sans surveillance.</p>
+      <div class="eyebrow">Pour une lunette : le prisme de Herschel</div>
+      <p>Ce renvoi coudé solaire remplace le renvoi coudé habituel, à la place du filtre devant l'objectif. Sa face de verre non traitée ne renvoie vers l'oculaire qu'environ 5 % de la lumière. Le reste, encore concentré, ressort à l'arrière du prisme : jamais la main ni l'œil devant cette sortie. Il s'utilise toujours avec le filtre gris fourni : placé après le prisme, ce filtre ne reçoit que 5 % de la chaleur et ne risque pas d'éclater.</p>
+      <p class="spec">Densité 5 : 10⁻⁵, soit 1/100 000 · film « photo » de densité 3,8 : jamais à l'œil</p>`,
+    oculaire: `
+      <div class="eyebrow">Geste interdit : le filtre sur l'oculaire</div>
+      <p>D'anciens kits de débutant fournissaient un petit filtre « SUN » à visser sous l'oculaire. Il est placé près du foyer, là où l'objectif concentre ses 3,8 W sur un disque d'environ 9 mm.</p>
+      <p>Le verre chauffe très vite, se dilate de façon inégale et peut se fendre sans prévenir, l'œil collé derrière. Toute la lumière arrive alors dans l'œil d'un coup.</p>
+      <p class="alerte"><strong>À jeter.</strong> Le seul filtre sûr se place devant l'objectif, avant que la lumière soit concentrée.</p>
+      ${INTERDITS()}
+      <p class="spec">À 25 mm du foyer, la lumière tient dans un disque de ≈ 9 mm : ≈ 60 fois le Soleil direct</p>`,
+  };
+  return textes[methode];
+}
+
+// ---------- Schéma ----------
+const ouvertureVisible = () => methode === "papier" || methode === "projection";
+const xEcran = () => XF - pObjet() - dEcran();
+const centreFoyer = () => (methode === "projection" ? (XF + xEcran()) / 2 : methode === "papier" ? XF : methode === "oculaire" ? XFOC - 0.15 : XF - 0.45);
+// point de vue « Foyer », dans le repère de la lunette : la carte et l'écran se regardent du côté éclairé
+const oeilFoyer = () => (methode === "projection" ? V(xEcran() + 3.4, 1.6, 4.6) : methode === "papier" ? V(XF + 1.9, 0.35, 1.75) : methode === "oculaire" ? V(XFOC - 0.2, 0.7, 2.9) : V(XF - 0.3, 0.55, 2.3));
+const S = createSchema({
+  surtitre: "Support de formation · Observation",
+  titre: "Observer le Soleil sans danger",
+  sousTitre: "Exemple : lunette 70/700 · f/10 · Soleil à 45°",
+  commandes: [
+    { type: "raccourcis", id: "methode", label: "Méthode", boutons: Object.entries(METHODES).map(([id, x]) => ({ id, label: x.label, onClick: () => choisir(id) })) },
+    { type: "curseur", id: "diaph", label: "Diaphragme", min: 30, max: 70, pas: 5, valeur: 70, format: (v) => (v === 70 ? "sans" : `${v} mm`), onInput: () => maj() },
+    { type: "curseur", id: "ecran", label: "Distance écran", min: 15, max: 50, valeur: 30, format: (v) => `${v} cm`, onInput: () => maj() },
+    { type: "bascule", id: "bouchon", label: "Chercheur bouché", actif: true, onChange: () => maj() },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+    { type: "bascule", id: "coupe", label: "Tube en coupe", actif: true, onChange: () => majCoupe() },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [9, 16.5, 35], cible: [2.2, 12.6, 0] },
+    { id: "foyer", label: "Foyer", pos: () => { const o = oeilFoyer(); return W(o.x, o.y, o.z); }, cible: () => W(centreFoyer(), 0, 0) },
+    { id: "objectif", label: "Objectif", pos: () => W(XFRONT + 0.4, 0, 0).add(V(2.8, 0.6, 4.4)), cible: () => W(XFRONT - 0.5, 0, 0) },
+    { id: "ombre", label: "Ombre au sol", pos: [-2, 19, 12], cible: [-7.5, 1.5, 0] },
+  ],
+  apercu: { titre: "Ce que l'on voit" },
+  intro,
+});
+S.controls.minDistance = 1.2;
+
+// ---------- Ombres et lumière du Soleil ----------
+S.renderer.shadowMap.enabled = true;
+S.renderer.shadowMap.type = THREE.PCFShadowMap;
+const lumSoleil = S.lumieres.principale;
+lumSoleil.color.set(0xfff3dc);
+lumSoleil.intensity = 2.6;
+lumSoleil.target.position.set(-4, 4, 0);
+S.scene.add(lumSoleil.target);
+lumSoleil.position.copy(lumSoleil.target.position).addScaledVector(SUN, 40); // la lumière vient exactement du Soleil
+lumSoleil.castShadow = true;
+lumSoleil.shadow.mapSize.set(2048, 2048);
+Object.assign(lumSoleil.shadow.camera, { left: -13, right: 13, top: 13, bottom: -13, near: 1, far: 90 });
+lumSoleil.shadow.bias = -0.0004;
+lumSoleil.shadow.normalBias = 0.02;
+
+const inst = new THREE.Group();
+inst.position.copy(PV);
+inst.rotation.z = ALT;
+S.scene.add(inst);
+inst.updateMatrixWorld(true);
+const W = (x, y, z) => inst.localToWorld(V(x, y, z));
+
+// ---------- Aides de construction ----------
+const ouvert = (mat) => { mat.side = THREE.DoubleSide; return mat; };
+/** Cylindre d'axe X entre x0 et x1, ouvert ; en coupe, seule la moitié arrière (côté −Z) est dessinée. */
+function cylindre(r, x0, x1, mat, coupe = false) {
+  const g = coupe ? new THREE.CylinderGeometry(r, r, x1 - x0, 72, 1, true, Math.PI / 2, Math.PI)
+                  : new THREE.CylinderGeometry(r, r, x1 - x0, 72, 1, true);
+  return mesh(axeX(g), mat, (x0 + x1) / 2);
+}
+const disque = (r, mat, x, y = 0, z = 0) => mesh(axeX(new THREE.CylinderGeometry(r, r, 0.03, 48)), mat, x, y, z);
+/** Cylindre tendu entre deux points. */
+function barre(a, b, r, mat, seg = 16) {
+  const d = b.clone().sub(a);
+  const m = mesh(new THREE.CylinderGeometry(r, r, d.length(), seg), mat);
+  m.position.copy(a).add(b).multiplyScalar(0.5);
+  m.quaternion.setFromUnitVectors(V(0, 1, 0), d.normalize());
+  return m;
+}
+/** Plan carré face à +X (vers l'objectif). */
+const panneau = (ly, lz, mat) => new THREE.Mesh(new THREE.PlaneGeometry(lz, ly).rotateY(Math.PI / 2), mat);
+
+// ---------- Image du Soleil (assombrissement centre-bord et taches) ----------
+function cvSoleil(n = 256) {
+  const cv = document.createElement("canvas"); cv.width = cv.height = n;
+  const ctx = cv.getContext("2d"), img = ctx.createImageData(n, n), r0 = n / 2 - 1;
+  // groupes de taches : [x, y, rayon] en rayons solaires ; ombre au centre, pénombre autour
+  const taches = [[-0.32, 0.18, 0.075], [-0.22, 0.24, 0.04], [-0.4, 0.12, 0.03], [0.42, -0.28, 0.05], [0.5, -0.24, 0.025], [0.08, -0.55, 0.035]];
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const x = (i - n / 2 + 0.5) / r0, y = (j - n / 2 + 0.5) / r0, q = x * x + y * y, k = (j * n + i) * 4;
+    if (q > 1) { img.data[k + 3] = 0; continue; }
+    const mu = Math.sqrt(1 - q);
+    let I = 0.38 + 0.62 * mu;                                 // assombrissement centre-bord
+    for (const [tx, ty, tr] of taches) {
+      const dd = Math.hypot(x - tx, y - ty);
+      if (dd < tr * 0.45) I *= 0.18; else if (dd < tr) I *= 0.6;
+    }
+    img.data[k] = 255 * Math.min(1, I * 1.04); img.data[k + 1] = 238 * I; img.data[k + 2] = 200 * I;
+    img.data[k + 3] = 255 * Math.min(1, (1 - Math.sqrt(q)) * r0 / 1.5);
+  }
+  ctx.putImageData(img, 0, 0);
+  return cv;
+}
+const CV_SOLEIL = cvSoleil();
+const texSoleil = new THREE.CanvasTexture(CV_SOLEIL); texSoleil.colorSpace = THREE.SRGBColorSpace;
+
+// ---------- Soleil, sol ----------
+const PS = PV.clone().addScaledVector(SUN, 24);
+const soleil = S.part("soleil", "Soleil", {
+  ancre: PS.toArray().map((v, i) => v + [0, 1.9, 0][i]),
+  texte: "Une étoile de 1,4 million de km de diamètre, à 150 millions de km. Au sol, par ciel clair, il apporte jusqu'à environ 1 000 W par m². Sa surface montre des taches sombres, un peu moins chaudes, qui évoluent de jour en jour : on les suit en projection ou avec un filtre.",
+  chiffres: "Diamètre apparent 0,53° · surface ≈ 5 800 K · taches ≈ 4 000 K",
+});
+S.add(soleil, mesh(new THREE.SphereGeometry(1.2, 48, 24), M.lumineux(0xfff1c8), PS.x, PS.y, PS.z));
+{ const h = halo(C.etoile, 9); h.position.copy(PS); soleil.group.add(h); }
+
+const sol = mesh(new THREE.CircleGeometry(18, 96).rotateX(-Math.PI / 2), M.sol(), -4, 0, 0);
+sol.receiveShadow = true;
+S.scene.add(sol);
+
+// ---------- Monture et trépied (repère du sol) ----------
+const monture = S.part("monture", "Monture et trépied", {
+  ancre: [1.6, 6.2, 1.4],
+  texte: "Monture azimutale sur trépied, la plus courante avec une lunette d'initiation. Pour viser le Soleil, on ne regarde ni dans la lunette ni dans le chercheur : on regarde l'ombre au sol. Quand l'ombre du tube devient un petit disque, la lunette vise le Soleil.",
+  chiffres: "Pivot à ≈ 1,1 m du sol · Soleil à 45° : l'ombre du tube tombe à ≈ 1,1 m du trépied",
+});
+{
+  const yT = HP - 1.85;
+  S.add(monture, mesh(new THREE.CylinderGeometry(0.45, 0.5, 0.5, 40), M.noir(), 0, HP - 1.6, 0));
+  S.add(monture, mesh(new THREE.BoxGeometry(0.36, 1.5, 0.18), M.noir(), 0, HP - 0.65, -0.72));
+  S.add(monture, mesh(axeZ(new THREE.CylinderGeometry(0.07, 0.07, 0.4, 16)), M.alu(), 0, HP, -0.6));
+  S.add(monture, mesh(axeZ(new THREE.CylinderGeometry(0.2, 0.2, 0.1, 32)), M.caoutchouc(), 0, HP, -0.86));
+  S.add(monture, mesh(new THREE.CylinderGeometry(0.42, 0.42, 0.18, 40), M.alu(), 0, yT + 0.06, 0));
+  const yTab = 4.6, pieds = [30, 150, 270].map((a) => V(Math.cos(a * DEG), 0, Math.sin(a * DEG)));
+  for (const u of pieds) {
+    const haut = u.clone().multiplyScalar(0.32).setY(yT), bas = u.clone().multiplyScalar(3.6).setY(0.12);
+    S.add(monture, barre(haut, bas, 0.09, M.alu()));
+    S.add(monture, mesh(new THREE.SphereGeometry(0.14, 16, 10), M.caoutchouc(), bas.x, 0.1, bas.z));
+    const t = (yT - yTab) / (yT - 0.12), surPied = haut.clone().lerp(bas, t);
+    S.add(monture, barre(V(0, yTab, 0), surPied, 0.035, M.alu()));
+  }
+  S.add(monture, mesh(new THREE.CylinderGeometry(0.85, 0.85, 0.05, 3), M.noir(), 0, yTab, 0));
+}
+
+// ---------- Lunette (repère incliné « inst ») ----------
+const tube = S.part("tube", "Tube et pare-buée", {
+  parent: inst, ancre: [0.9, RT + 0.12, 0],
+  texte: "Tube de 70 cm environ, prolongé par le pare-buée. Il ne protège de rien : toute la lumière captée par l'objectif ressort à l'arrière, concentrée. Ici en coupe, pour voir le cône de lumière se resserrer vers le foyer.",
+  chiffres: "Longueur ≈ 80 cm avec le pare-buée · intérieur noir mat",
+});
+const tubePlein = new THREE.Group(), tubeCoupe = new THREE.Group();
+for (const [g, coupe] of [[tubePlein, false], [tubeCoupe, true]]) {
+  g.add(cylindre(RT, TB, XO - 0.08, M.peinture(), coupe));
+  g.add(cylindre(RT - 0.012, TB, XO - 0.08, M.flocage(), coupe));
+  g.add(cylindre(RDS, XO - 0.25, XFRONT, M.noir(), coupe));
+  g.add(cylindre(RDS - 0.012, XO - 0.25, XFRONT, M.flocage(), coupe));
+  S.add(tube, g);
+}
+tubePlein.add(mesh(axeX(new THREE.TorusGeometry(RDS, 0.022, 8, 72).rotateX(Math.PI / 2)), M.noir(), XFRONT));
+S.add(tube, mesh(axeX(new THREE.RingGeometry(0.2, RT, 48).rotateX(Math.PI / 2)), ouvert(M.noir()), TB)); // fond du tube
+// colliers et platine du côté de la monture
+for (const x of [-0.7, 0.7]) S.add(tube, cylindre(RT + 0.04, x - 0.09, x + 0.09, ouvert(M.noir())));
+S.add(tube, mesh(new THREE.BoxGeometry(1.7, 0.26, 0.07), M.noir(), 0, 0, -RT - 0.07));
+// tube complet invisible : il donne au sol l'ombre ronde de la lunette, même quand elle est dessinée en coupe
+const porteOmbre = mesh(axeX(new THREE.CylinderGeometry(RDS, RDS, XFRONT - TB, 48)), new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false }), (XFRONT + TB) / 2);
+porteOmbre.castShadow = true;
+inst.add(porteOmbre);
+function majCoupe() {
+  tubePlein.visible = ocuPlein.visible = focPlein.visible = !S.state.coupe;
+  tubeCoupe.visible = ocuCoupe.visible = focCoupe.visible = S.state.coupe;
+}
+
+const objectif = S.part("objectif", "Objectif", {
+  parent: inst, ancre: [XO, RDS + 0.2, 0],
+  texte: "Doublet achromatique de 70 mm, deux lentilles accolées qui corrigent les couleurs : c'est lui qui capte la lumière. Sa surface, 38 cm², vaut environ 780 fois celle de la pupille de l'œil en plein jour. Il rassemble toute cette lumière sur l'image du Soleil, au foyer.",
+  chiffres: "D = 70 mm · F = 700 mm · f/10 · ≈ 3,8 W captés en plein soleil",
+});
+{
+  const lent = objectifLunette("achro", R0, XO);
+  for (const l of lent) S.add(objectif, lentille(R0, l.xv, l.t, l.sf, l.sb));
+  const xAv = lent[0].xv + 0.04, xAr = lent.at(-1).xv - lent.at(-1).t - 0.04;
+  for (const x of [xAv, xAr]) S.add(objectif, mesh(axeX(new THREE.TorusGeometry(R0 + 0.02, 0.022, 8, 64).rotateX(Math.PI / 2)), M.noir(), x));
+}
+
+const focuser = S.part("focuser", "Porte-oculaire", {
+  parent: inst, ancre: [TB - 0.2, 0.52, 0],
+  texte: "Le coulant avance ou recule avec les molettes : c'est la mise au point. Ici sans renvoi coudé, pour un trajet bien droit : une rallonge remplace sa longueur. En projection, la mise au point se fait en regardant l'écran, jamais à l'oculaire.",
+  chiffres: "Coulant 31,75 mm · molettes de mise au point",
+});
+// corps et coulant : coupés avec le tube, pour voir la lumière arriver au foyer
+const focPlein = new THREE.Group(), focCoupe = new THREE.Group();
+for (const [g, coupe] of [[focPlein, false], [focCoupe, true]]) {
+  g.add(cylindre(0.3, TB - 0.3, TB, ouvert(M.noir()), coupe));
+  g.add(cylindre(0.19, XDT, TB - 0.3, ouvert(M.alu()), coupe));
+  S.add(focuser, g);
+}
+focPlein.add(mesh(axeX(new THREE.RingGeometry(0.19, 0.3, 40).rotateX(Math.PI / 2)), ouvert(M.noir()), TB - 0.3));
+S.add(focuser, mesh(new THREE.BoxGeometry(0.26, 0.12, 0.62), M.noir(), TB - 0.16, -0.34, 0));
+for (const s of [-1, 1]) S.add(focuser, mesh(axeZ(new THREE.CylinderGeometry(0.13, 0.13, 0.08, 24)), M.caoutchouc(), TB - 0.16, -0.36, s * 0.4));
+
+// oculaire : ses pièces sont dans un sous-groupe qu'on déplace (projection : sorti de quelques mm)
+const oculaire = S.part("oculaire", "Oculaire", {
+  parent: inst, ancre: [XL0 - 0.1, 0.42, 0],
+  texte: "Oculaire de 25 mm : 700 ÷ 25 = 28×. À l'œil, il n'est sûr qu'avec un filtre devant l'objectif. En projection, préférez un oculaire simple, sans lentilles collées ni pièces en plastique (Huygens, Ramsden) : la chaleur qui le traverse peut décoller ou déformer ce qui est fragile.",
+  chiffres: "Focale 25 mm · 28× · faisceau de sortie 2,5 mm · le Soleil occupe ≈ 15° d'un champ de 52°",
+});
+const ocuG = new THREE.Group();
+// corps de l'oculaire et rallonge (vers le coulant) : en coupe avec le tube, pour voir la lumière et un éventuel filtre
+const ocuPlein = new THREE.Group(), ocuCoupe = new THREE.Group();
+for (const [g, coupe] of [[ocuPlein, false], [ocuCoupe, true]]) {
+  g.add(cylindre(0.16, XF - 0.02, XF + 0.25, ouvert(M.alu()), coupe));
+  g.add(cylindre(0.18, XF + 0.2, XDT + 0.08, ouvert(M.alu()), coupe));
+  g.add(cylindre(0.22, XL0 - 0.13, XF - 0.02, ouvert(M.noir()), coupe));
+  g.add(cylindre(0.23, XL0 - 0.2, XL0 - 0.12, ouvert(M.caoutchouc()), coupe));
+  ocuG.add(g);
+}
+ocuPlein.add(mesh(axeX(new THREE.RingGeometry(0.16, 0.22, 40).rotateX(Math.PI / 2)), ouvert(M.noir()), XF - 0.02));
+ocuG.add(disque(0.15, M.lentille(), XL0));
+S.add(oculaire, ocuG);
+
+// chercheur 6×30
+const chercheur = S.part("chercheur", "Chercheur", {
+  parent: inst, ancre: [XCH - LCH * 0.5, CH.y + RCH + 0.16, CH.z],
+  texte: "Petite lunette 6×30 fixée sur le tube, très ouverte (f/4). À son foyer, elle concentre la lumière ≈ 700 fois : son réticule peut fondre. Ce qui sort à l'arrière brûle la peau, les cheveux, un vêtement ou l'œil de celui qui vise. Avant de tourner l'instrument vers le Soleil, on la bouche des deux côtés ou on la retire.",
+  chiffres: "Objectif 30 mm · focale ≈ 120 mm · image du Soleil ≈ 1,1 mm · ≈ 700 fois le Soleil direct",
+});
+const bouchons = new THREE.Group();
+{
+  const [y, z] = [CH.y, CH.z];
+  S.add(chercheur, mesh(axeX(new THREE.CylinderGeometry(RCH, RCH, LCH, 32)), M.noir(), XCH - LCH / 2, y, z));
+  S.add(chercheur, mesh(axeX(new THREE.CylinderGeometry(RCH + 0.04, RCH, 0.22, 32)), M.noir(), XCH + 0.1, y, z));
+  S.add(chercheur, mesh(axeX(new THREE.CylinderGeometry(0.06, 0.08, 0.26, 24)), M.caoutchouc(), XCH - LCH - 0.12, y, z));
+  for (const x of [XCH - LCH * 0.25, XCH - LCH * 0.75]) {
+    S.add(chercheur, mesh(axeX(new THREE.TorusGeometry(RCH + 0.04, 0.025, 8, 32).rotateX(Math.PI / 2)), M.alu(), x, y, z));
+    const u = CH.clone().normalize();
+    S.add(chercheur, barre(V(x, 0, 0).addScaledVector(u, CH.length() - RCH - 0.04), V(x, 0, 0).addScaledVector(u, RT), 0.035, M.alu()));
+  }
+  bouchons.add(disque(RCH + 0.07, M.caoutchouc(), XCH + 0.23, y, z));
+  bouchons.add(disque(0.09, M.caoutchouc(), XCH - LCH - 0.26, y, z));
+  S.add(chercheur, bouchons);
+}
+
+// éléments propres à une méthode
+const diaphragme = S.part("diaphragme", "Diaphragme", {
+  parent: inst, ancre: [XFRONT + 0.05, RDS + 0.22, 0],
+  texte: "Bouchon d'objectif percé, ou carton découpé, posé devant la lunette. Il réduit l'ouverture, donc la chaleur qui entre. L'image garde la même taille ; elle est seulement moins lumineuse. Ce n'est pas un filtre : la lumière reste dangereuse pour l'œil.",
+});
+function construireDiaphragme() {
+  S.viderElement(diaphragme);
+  const rd = S.state.diaph / 200;
+  S.add(diaphragme, mesh(axeX(new THREE.RingGeometry(rd, RDS + 0.05, 72).rotateX(Math.PI / 2)), ouvert(M.noir()), XFRONT + 0.03));
+  S.add(diaphragme, cylindre(RDS + 0.05, XFRONT - 0.12, XFRONT + 0.03, ouvert(M.noir())));
+  diaphragme.group.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+}
+
+const papier = S.part("papier", "Carte au foyer", {
+  parent: inst, ancre: [XF, 0.62, 0], danger: true,
+  texte: "Carte tenue au foyer par l'animateur, oculaire retiré : l'image du Soleil y forme un petit disque éblouissant. En quelques secondes, elle noircit et fume : c'est ce que subirait un œil. La main ne passe jamais au foyer, et une carte foncée noircit encore plus vite.",
+});
+const CV_CARTE = document.createElement("canvas"); CV_CARTE.width = 128; CV_CARTE.height = 96;
+const texCarte = new THREE.CanvasTexture(CV_CARTE); texCarte.colorSpace = THREE.SRGBColorSpace;
+{
+  const mat = M.tissu(0xffffff); mat.map = texCarte;
+  const carte = S.add(papier, mesh(new THREE.PlaneGeometry(0.9, 0.675).rotateY(Math.PI / 2), mat, XF));
+  carte.receiveShadow = true; // la carte est dans l'ombre du tube : seule l'image du Soleil l'éclaire
+  S.add(papier, barre(V(XF - 0.01, -0.3, 0), V(XF - 0.01, -1.2, 0), 0.03, M.bois()));
+}
+const halFoyer = halo(C.corail, 0.22); halFoyer.position.set(XF + 0.01, 0, 0); papier.group.add(halFoyer);
+
+const oeil = S.part("oeil", "Œil", {
+  parent: inst, ancre: [XE - R_OEIL, R_OEIL + 0.3, 0],
+  texte: "",
+  chiffres: "Pupille ≈ 2,5 mm en plein jour · œil ≈ 24 mm de diamètre",
+});
+{
+  const globe = mesh(new THREE.SphereGeometry(R_OEIL, 40, 24), M.oeil(), XE - R_OEIL);
+  S.add(oeil, globe);
+  const iris = M.tissu(0x5b4a38);
+  S.add(oeil, mesh(axeX(new THREE.RingGeometry(PUPILLE / 200, 0.055, 40).rotateX(Math.PI / 2)), iris, XE - 0.012));
+  S.add(oeil, mesh(new THREE.SphereGeometry(R_OEIL * 0.97, 32, 16, 0, Math.PI * 2, Math.PI * 0.62, Math.PI * 0.38).rotateZ(-Math.PI / 2), ouvert(M.tissu(0xb2614c)), XE - R_OEIL));
+}
+const halRetine = halo(C.corail, 0.12); halRetine.position.set(XRET + 0.005, 0, 0); oeil.group.add(halRetine);
+
+const ecran = S.part("ecran", "Écran de projection", {
+  parent: inst, ancre: [0, 1.05, 0],
+  texte: "Carton blanc tenu par une tige derrière l'oculaire, bien perpendiculaire au tube. Plus on l'éloigne, plus l'image est grande et moins elle est lumineuse. On fait la mise au point en regardant le bord du disque et les taches. Jamais la main entre l'oculaire et l'écran.",
+});
+const ecranG = new THREE.Group();
+const imageSoleil = mesh(new THREE.CircleGeometry(1, 72).rotateY(Math.PI / 2), M.lumineux(0xffffff), 0.006);
+{
+  // carton blanc à l'ombre du pare-soleil : peu de lumière du ciel, l'image du Soleil ressort
+  const carte = panneau(1.8, 1.8, M.tissu(0xc9c6bf)); carte.receiveShadow = true; carte.material.envMapIntensity = 0.15;
+  ecranG.add(carte);
+  imageSoleil.material.map = texSoleil; imageSoleil.material.transparent = true; imageSoleil.material.depthWrite = false;
+  ecranG.add(imageSoleil);
+  ecranG.add(mesh(new THREE.BoxGeometry(0.04, 0.12, 0.12), M.alu(), -0.03, -0.6, 0));
+  S.add(ecran, ecranG);
+}
+const tige = mesh(axeX(new THREE.CylinderGeometry(0.03, 0.03, 1, 12)), M.alu(), 0, -0.6, 0);
+S.add(ecran, tige);
+S.add(ecran, barre(V(TB - 0.16, -0.38, 0), V(TB - 0.16, -0.62, 0), 0.03, M.alu()));
+
+const carton = S.part("carton", "Carton pare-soleil", {
+  parent: inst, ancre: [XCARTON, 1.62, 0.6],
+  texte: "Carton enfilé sur le tube. Il fait de l'ombre sur l'écran : l'image du Soleil ressort mieux et les taches sont plus contrastées.",
+  chiffres: "Environ 30 × 30 cm, percé au diamètre du tube",
+});
+{
+  const s = new THREE.Shape(); s.moveTo(-1.5, -1.5); s.lineTo(1.5, -1.5); s.lineTo(1.5, 1.5); s.lineTo(-1.5, 1.5); s.closePath();
+  const trou = new THREE.Path(); trou.absarc(0, 0, RT + 0.01, 0, Math.PI * 2, true); s.holes.push(trou);
+  S.add(carton, mesh(new THREE.ShapeGeometry(s, 24).rotateY(Math.PI / 2), M.tissu(0xc9ab7c), XCARTON));
+}
+
+const filtre = S.part("filtre", "Filtre pleine ouverture", {
+  parent: inst, ancre: [XFRONT + 0.12, RDS + 0.3, 0],
+  texte: "Film solaire tendu dans un support qui coiffe le pare-buée et couvre toute l'ouverture. La lumière est arrêtée avant d'être concentrée : rien ne chauffe dans la lunette. Il doit être fixé solidement et examiné avant chaque usage.",
+  chiffres: "Densité 5 : 1/100 000 de la lumière · film AstroSolar visuel, densité 5,0 · Soleil blanc",
+});
+{
+  S.add(filtre, cylindre(RDS + 0.05, XFRONT - 0.2, XFRONT + 0.07, ouvert(M.noir())));
+  const film = M.filmSolaire();
+  S.add(filtre, mesh(axeX(new THREE.CircleGeometry(RDS + 0.04, 64).rotateX(Math.PI / 2)), ouvert(film), XFRONT + 0.06));
+  S.add(filtre, mesh(axeX(new THREE.TorusGeometry(RDS + 0.04, 0.02, 8, 64).rotateX(Math.PI / 2)), M.noir(), XFRONT + 0.07));
+  for (let i = 0; i < 3; i++) {
+    const a = i * 2 * Math.PI / 3 + 0.4;
+    S.add(filtre, mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.08, 10).rotateX(a), M.alu(), XFRONT - 0.08, Math.cos(a) * (RDS + 0.08), Math.sin(a) * (RDS + 0.08)));
+  }
+}
+
+const filtreOc = S.part("filtreOc", "Filtre d'oculaire", {
+  parent: inst, ancre: [XFOC, -0.32, 0.1], danger: true,
+  texte: "Petit verre très foncé, vissé sous l'oculaire. Il se trouve près du foyer, où la chaleur est concentrée : il peut se fendre sans prévenir, l'œil collé derrière. À ne jamais utiliser : à jeter.",
+  chiffres: "À 25 mm du foyer : 3,8 W sur ≈ 9 mm · ≈ 60 fois le Soleil direct",
+});
+{
+  const verre = M.filtre(0x2a1a14);
+  S.add(filtreOc, disque(0.15, verre, XFOC));
+  S.add(filtreOc, cylindre(0.165, XFOC - 0.03, XFOC + 0.03, ouvert(M.alu())));
+  const f = [];
+  for (const [a, b] of [[[0, 0], [0.11, 0.06]], [[0, 0], [-0.04, 0.12]], [[0, 0], [-0.1, -0.07]], [[0.05, 0.03], [0.07, -0.1]]]) f.push(V(XFOC + 0.017, a[0], a[1]), V(XFOC + 0.017, b[0], b[1]));
+  filtreOc.group.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(f), new THREE.LineBasicMaterial({ color: C.corail, transparent: true, opacity: 0.9 })));
+}
+const halFiltreOc = halo(C.orange, 0.65); halFiltreOc.position.set(XFOC + 0.02, 0, 0); filtreOc.group.add(halFiltreOc);
+
+// ombres portées : toutes les pièces, sauf la lumière
+for (const p of S.parts) p.group.traverse((o) => { if (o.isMesh) o.castShadow = true; });
+imageSoleil.castShadow = false;
+soleil.group.traverse((o) => { o.castShadow = false; });
+
+// ---------- Lumière ----------
+const lum = faisceau(0.6, 0.3);
+inst.add(lum.group);
+const cones = new THREE.Group(); inst.add(cones);
+const halCh = halo(C.corail, 0.28); halCh.position.set(XCH - LCH - 0.3, CH.y, CH.z); inst.add(halCh);
+
+/** Point d'un rayon parallèle à l'axe, de hauteur (y, z) sur l'objectif, à l'abscisse x (cône convergent puis divergent). */
+const surCone = (y, z, x) => V(x, y * (x - XF) / FU, z * (x - XF) / FU);
+function poserLumiere() {
+  const D = ouverture(), rd = D / 200, fil = methode === "filtre";
+  const traj = [];
+  const xLent = methode === "projection" ? XF - pObjet() : XL0;
+  for (const [u, v] of [[0.85, 0], [-0.85, 0], [0.45, 0], [-0.45, 0], [0, 0.72], [0, -0.72]]) {
+    const y = u * rd, z = v * rd, A = V(XFRONT + 3, y, z), Cc = V(XO, y, z), mi = surCone(y, z, XO - FU * 0.55), f = surCone(y, z, XF);
+    if (methode === "papier") { traj.push({ pts: [A, Cc, mi, f], cols: [C.etoile, C.ambre, C.orange] }); continue; }
+    if (methode === "projection") { traj.push({ pts: [A, Cc, mi, f, surCone(y, z, xLent)], cols: [C.etoile, C.ambre, C.orange, C.orange] }); continue; }
+    // vers l'œil : l'oculaire rend les rayons parallèles, puis l'œil les fait converger sur la rétine
+    const L = surCone(y, z, xLent), E = V(XE, L.y, L.z), Rt = V(XRET, 0, 0);
+    if (fil) {
+      const Fi = V(XFRONT + 0.06, y, z), k = 0.32;
+      traj.push({ pts: [A, Fi, Cc, mi, f, L, E, Rt], cols: [C.etoile, sombre(C.etoile, k), sombre(C.ambre, k), sombre(C.orange, k), sombre(C.corail, k), sombre(C.corail, k), sombre(C.corail, k)] });
+    } else if (methode === "oculaire") {
+      traj.push({ pts: [A, Cc, mi, surCone(y, z, XFOC), f, L, E, Rt], cols: [C.etoile, C.ambre, C.orange, C.corail, C.corail, C.corail, C.corail] });
+    } else traj.push({ pts: [A, Cc, mi, f, L, E, Rt], cols: [C.etoile, C.ambre, C.orange, C.corail, C.corail, C.corail] });
+  }
+  // rayons arrêtés par le diaphragme
+  if (rd < R0 - 0.01) for (const s of [1, -1]) {
+    const y = s * (R0 + rd) / 2;
+    traj.push({ pts: [V(XFRONT + 3, y, 0), V(XFRONT + 0.04, y, 0)], cols: [C.etoile] });
+  }
+  lum.poser(traj);
+
+  vider(cones);
+  if (!fil) cones.add(troncCone(IMG / 200, rd, XF, XO, C.ambre, 0.07, 0));
+  if (methode === "projection") {
+    const xs = xEcran(), rL = rd * pObjet() / FU;
+    cones.add(troncCone(imgEcran() / 200, rL, xs, xLent, C.ambre, 0.1, 0.35));
+  }
+  halFoyer.visible = methode === "papier";
+}
+
+// ---------- Étiquettes libres ----------
+const avecLumiere = () => S.state.lumiere;
+S.label("Lumière du Soleil", () => W(XFRONT + 2.3, R0 + 0.5, 0), { lumiere: true, visible: avecLumiere });
+const lFoyer = S.label("", () => W(XF - 0.05, -0.55, 0), { danger: true, visible: () => methode === "papier" });
+S.label("Rétine brûlée", () => W(XRET, -0.32, 0), { danger: true, visible: () => methode === "oeil" || methode === "oculaire" });
+const lImage = S.label("", () => W(xEcran(), -1.05, 0), { lumiere: true, visible: () => methode === "projection" });
+S.label("1/100 000 de la lumière", () => W(XO - 0.6, -RT - 0.35, 0), { lumiere: true, visible: () => methode === "filtre" && avecLumiere() });
+S.label("Chercheur ouvert : il brûle aussi", () => W(XCH - LCH - 0.35, CH.y + 0.32, CH.z), { danger: true, visible: () => !S.state.bouchon });
+S.label("Ombre ronde : lunette bien pointée", () => V(-HP / Math.tan(ALT), 0.3, 0), { lumiere: true });
+
+// ---------- Encart « Ce que l'on voit » ----------
+function pictoDanger(ctx, w, h, texte) {
+  const cx = w / 2, cy = h * 0.44, r = Math.min(w, h) * 0.3;
+  ctx.drawImage(CV_SOLEIL, cx - r * 0.55, cy - r * 0.55, r * 1.1, r * 1.1);
+  ctx.strokeStyle = css(C.corail); ctx.lineWidth = r * 0.14;
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, 2 * Math.PI); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(cx - r * 0.7, cy - r * 0.7); ctx.lineTo(cx + r * 0.7, cy + r * 0.7); ctx.stroke();
+  ctx.fillStyle = css(C.corail); ctx.font = `bold ${Math.round(r * 0.32)}px Arial`; ctx.textAlign = "center";
+  ctx.fillText(texte, cx, cy + r + r * 0.55);
+}
+function dessinerApercu() {
+  const a = S.apercu, cv = a.canvas, w = cv.clientWidth;
+  if (!w) return;
+  const h = Math.round(w * 0.8), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) { cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr); cv.style.height = h + "px"; }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = "#05070c"; ctx.fillRect(0, 0, w, h);
+  const D = ouverture();
+  if (methode === "projection") {
+    // l'écran de 18 cm, à l'ombre du carton, et l'image projetée à l'échelle
+    const c = h * 0.92, x0 = (w - c) / 2, y0 = (h - c) / 2, eclat = (D / imgEcran()) ** 2;
+    ctx.fillStyle = "#77746d"; ctx.fillRect(x0, y0, c, c);
+    const r = c * imgEcran() / 180 / 2;
+    ctx.save(); ctx.filter = `brightness(${(0.55 + 0.5 * Math.min(1.2, eclat)).toFixed(2)})`;
+    ctx.drawImage(CV_SOLEIL, w / 2 - r, h / 2 - r, 2 * r, 2 * r); ctx.restore();
+    a.legende.textContent = `Sur l'écran à ${S.state.ecran} cm : un disque de ${Math.round(imgEcran())} mm, avec les taches solaires. Plus loin, l'image grandit mais pâlit.`;
+  } else if (methode === "filtre") {
+    // champ de l'oculaire : le Soleil (28 × 0,53° ≈ 15°) dans un champ de 52°
+    const R = h * 0.46;
+    ctx.fillStyle = "#000"; ctx.beginPath(); ctx.arc(w / 2, h / 2, R, 0, 2 * Math.PI); ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1; ctx.stroke();
+    const r = R * GROS * SOLEIL / CHAMP_OC;
+    ctx.save(); ctx.filter = "saturate(0.12) brightness(0.95)";
+    ctx.drawImage(CV_SOLEIL, w / 2 - r, h / 2 - r, 2 * r, 2 * r); ctx.restore();
+    a.legende.textContent = `À l'oculaire de 25 mm (28×), avec le filtre : un Soleil blanc de ≈ 15° dans un champ de 52°, avec ses taches.`;
+  } else if (methode === "papier") {
+    ctx.drawImage(CV_CARTE, w * 0.1, h * 0.1, w * 0.8, h * 0.8 * 0.75 / 0.8);
+    a.legende.textContent = `La carte au foyer : ${watts(puissance(D))} sur un disque de 6,5 mm, ≈ ${arrondi(concentration(D))} fois le Soleil direct. Elle noircit et fume.`;
+  } else if (methode === "oeil") {
+    pictoDanger(ctx, w, h, "JAMAIS SANS FILTRE");
+    a.legende.textContent = "Brûlure de la rétine en une fraction de seconde, sans douleur et définitive.";
+  } else {
+    pictoDanger(ctx, w, h, "FILTRE À JETER");
+    a.legende.textContent = "Le filtre peut se fendre d'un coup : toute la lumière arrive alors dans l'œil.";
+  }
+}
+new ResizeObserver(() => requestAnimationFrame(dessinerApercu)).observe(S.apercu.el);
+
+// ---------- Carte qui brûle au foyer ----------
+const fumee = (() => {
+  const N = 40, geo = new THREE.BufferGeometry();
+  geo.setAttribute("position", new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+  geo.setAttribute("color", new THREE.BufferAttribute(new Float32Array(N * 3), 3));
+  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ size: 0.35, map: textureHalo(), vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+  pts.frustumCulled = false; S.scene.add(pts);
+  return { pts, N };
+})();
+const CYCLE = 9; // s : la carte noircit, fume, puis on en reprend une neuve
+function dessinerCarte(t) {
+  const ctx = CV_CARTE.getContext("2d"), w = CV_CARTE.width, h = CV_CARTE.height;
+  ctx.fillStyle = "#f1ede2"; ctx.fillRect(0, 0, w, h);
+  const r = 15 * Math.min(1, Math.max(0, (t - 0.06) / 0.65));
+  if (r > 0) {
+    const g = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, r * 2.2);
+    g.addColorStop(0, "rgba(90,50,20,0.9)"); g.addColorStop(1, "rgba(150,100,50,0)");
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(w / 2, h / 2, r * 2.2, 0, 2 * Math.PI); ctx.fill();
+    ctx.fillStyle = "#14100c"; ctx.beginPath(); ctx.arc(w / 2, h / 2, r, 0, 2 * Math.PI); ctx.fill();
+    ctx.strokeStyle = "rgba(255,140,60,0.9)"; ctx.lineWidth = 1.5; ctx.stroke();
+  }
+  // l'image du Soleil : 6,5 mm sur une carte de 90 mm
+  const g = ctx.createRadialGradient(w / 2, h / 2, 0, w / 2, h / 2, 6);
+  g.addColorStop(0, "rgba(255,255,240,1)"); g.addColorStop(0.6, "rgba(255,230,170,0.9)"); g.addColorStop(1, "rgba(255,200,120,0)");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(w / 2, h / 2, 6, 0, 2 * Math.PI); ctx.fill();
+  texCarte.needsUpdate = true;
+  return r / 15;
+}
+
+// ---------- Mise à jour ----------
+function choisir(id) {
+  methode = id;
+  for (const k in METHODES) document.getElementById("r-" + k).setAttribute("aria-pressed", String(k === id));
+  maj();
+}
+function maj() {
+  const D = ouverture(), proj = methode === "projection";
+  oculaire.group.visible = methode !== "papier";
+  ocuG.position.x = proj ? XF - pObjet() - XL0 : 0;
+  papier.group.visible = methode === "papier";
+  oeil.group.visible = aOeil();
+  halRetine.visible = methode === "oeil" || methode === "oculaire";
+  ecran.group.visible = carton.group.visible = proj;
+  filtre.group.visible = methode === "filtre";
+  filtreOc.group.visible = methode === "oculaire";
+  diaphragme.group.visible = ouvertureVisible() && D < D0;
+  construireDiaphragme();
+  bouchons.visible = S.state.bouchon;
+  S.activerCommande("diaph", ouvertureVisible());
+  S.activerCommande("ecran", proj);
+  oeil.etiquette.el.classList.toggle("danger", methode !== "filtre");
+
+  // écran : position, tige, image à l'échelle et à la bonne luminosité
+  const xs = xEcran(), rI = imgEcran() / 200, eclat = (D / imgEcran()) ** 2;
+  ecranG.position.x = xs;
+  tige.scale.x = TB - 0.16 - xs; tige.position.x = (TB - 0.16 + xs) / 2;
+  imageSoleil.scale.set(1, rI, rI);
+  imageSoleil.material.color.setScalar(0.45 + 0.6 * Math.min(1.2, eclat));
+  ecran.ancre.set(xs, 1.05, 0);
+
+  // chiffres des fiches et étiquettes qui dépendent des réglages
+  const P = watts(puissance(D)), k = arrondi(concentration(D));
+  diaphragme.chiffres = `Ouverture ${D} mm · ${pourcent(D)} % de la chaleur · ${P}`;
+  papier.chiffres = `Disque de 6,5 mm · ${P} · ≈ ${k} fois le Soleil direct`;
+  ecran.chiffres = `À ${S.state.ecran} cm : image de ${Math.round(imgEcran())} mm · éclairement ≈ ${virgule(eclat, eclat < 1 ? 2 : 1)} × le Soleil direct`;
+  oeil.texte = methode === "filtre"
+    ? "L'œil derrière l'oculaire, avec le filtre devant l'objectif : il ne reçoit que 1/100 000 de la lumière. Observation confortable et sans danger."
+    : methode === "oculaire"
+    ? "Derrière le filtre d'oculaire, l'œil reçoit d'abord peu de lumière. Mais si le verre se fend, les 3,8 W arrivent d'un coup sur la rétine : brûlure en une fraction de seconde, sans douleur."
+    : "La pupille, de 2 à 3 mm en plein jour, reçoit tout le faisceau qui sort de l'oculaire : ≈ 3,8 W. La rétine brûle en une fraction de seconde, sans douleur.";
+  lFoyer.el.textContent = `Foyer : ≈ ${k} fois le Soleil`;
+  lImage.el.textContent = `Image du Soleil : ${Math.round(imgEcran())} mm`;
+
+  const avis = METHODES[methode].avis, ch = S.state.bouchon ? null : "Chercheur ouvert : bouchez-le ou retirez-le.";
+  S.notice([avis, ch].filter(Boolean).join(" ") || null, !!(METHODES[methode].danger || ch));
+  poserLumiere();
+  dessinerApercu();
+  S.refreshInfo();
+}
+
+S.onFrame(({ time }) => {
+  const vis = S.state.lumiere;
+  lum.group.visible = cones.visible = vis;
+  lum.photons.visible = S.state.anim || S.reduced;
+  if (vis) lum.animer(time, 4);
+  halCh.visible = !S.state.bouchon;
+  halCh.material.opacity = 0.75 + 0.25 * Math.sin(time * 6);
+  halRetine.material.opacity = 0.7 + 0.3 * Math.sin(time * 5);
+  halFiltreOc.material.opacity = 0.55 + 0.35 * Math.abs(Math.sin(time * 3.1) * Math.sin(time * 1.7));
+  // la carte brûle (cycle de 9 s), et la fumée monte verticalement
+  const P = fumee.pts.geometry.attributes.position, Cl = fumee.pts.geometry.attributes.color;
+  let brule = 0;
+  if (methode === "papier") {
+    const t = S.reduced ? 0.6 : (time % CYCLE) / CYCLE; // sans animation : carte déjà noircie
+    brule = dessinerCarte(t);
+    if (S.apercu.el && Math.floor(time * 4) !== dessinerApercu.tic) { dessinerApercu.tic = Math.floor(time * 4); dessinerApercu(); }
+  }
+  fumee.pts.visible = brule > 0.05;
+  if (fumee.pts.visible) {
+    const o = W(XF + 0.02, 0, 0);
+    for (let i = 0; i < fumee.N; i++) {
+      const age = (time * 0.35 + i / fumee.N) % 1, e = (1 - age) * 0.35 * Math.min(1, brule * 2);
+      P.setXYZ(i, o.x + Math.sin(i * 7.3 + time) * 0.12 * age + 0.15 * age, o.y + age * 2.2, o.z + Math.cos(i * 3.1 + time * 0.7) * 0.15 * age);
+      Cl.setXYZ(i, e, e * 0.96, e * 0.9);
+    }
+    P.needsUpdate = Cl.needsUpdate = true;
+  }
+});
+
+dessinerCarte(0.5);
+majCoupe();
+choisir(methode);
+S.start();
+</script>
+</body>
+</html>
