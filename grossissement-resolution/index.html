@@ -1,0 +1,647 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Grossissement et pouvoir séparateur</title>
+<meta name="description" content="Schéma 3D interactif du pouvoir séparateur d'un Newton 200/1000 : tache d'Airy, limites de Dawes et de Rayleigh, grossissement, pupille de sortie et turbulence, testés sur les étoiles doubles Albireo, Mizar et epsilon Lyrae, avec un masque d'ouverture.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeX, mesh, faisceau, halo, legende, css } from "../commun/schema.js";
+
+// ---------- Échelle : 1 unité = 100 mm ----------
+// Newton 200/1000 couché selon X, entrée du tube vers +X, porte-oculaire vers +Y (même géométrie que telescope-newton).
+// Autour de l'oculaire et de l'œil, les tailles sont réelles : la pupille de sortie ne mesure que 0,1 à 6,4 mm
+// (0,001 à 0,064 unité) ; la vue « Côté œil » s'en approche.
+// L'oculaire est dessiné comme une seule lentille mince équivalente, placée à sa focale au-dessus du plan focal.
+const F_MM = 1000, D_TUBE = 200, D_SEC = 58;   // focale, diamètre du primaire, petit axe du secondaire (mm)
+const F = 10, RM = 1, RT = 1.25, XP = -4.6, TUBE_BACK = -5, TUBE_FRONT = 4.6;
+const H_FOY = RT + 1.05;                       // distance axe → plan focal (230 mm)
+const XS = XP + F - H_FOY;                     // centre du secondaire
+const SEC_R = D_SEC / 200;                     // demi petit axe du secondaire (unités)
+const FOYER = new THREE.Vector3(XS, H_FOY, 0);
+const Y_HAUT_OC = H_FOY + 0.62;                // haut de l'oculaire
+const Y_IRIS = Y_HAUT_OC + 0.15;               // pupille de l'œil, au dégagement oculaire (15 mm)
+const R_OEIL = 0.12;                           // globe oculaire de 24 mm
+const Y_CENTRE_OEIL = Y_IRIS + 0.085, Y_RETINE = Y_CENTRE_OEIL + R_OEIL - 0.01;
+const PUP_OEIL = 7;                            // pupille d'un œil jeune adapté à l'obscurité (mm)
+// Masque décentré : un trou entre le secondaire et le bord du miroir, loin des branches de l'araignée (à 45°)
+const C_TROU = (RM + SEC_R) / 2;               // centre du trou à 64,5 mm de l'axe, côté +Z
+const TROU_MAX = 70;                           // 70 mm : le plus grand trou qui passe entre secondaire et bord
+const OCULAIRES = [32, 25, 10, 6, 4, 2.5];     // → 31×, 40×, 100×, 167×, 250×, 400×
+
+// ---------- Optique ondulatoire ----------
+const LAMBDA = 5.5e-4;                         // mm : 550 nm, le vert où l'œil est le plus sensible
+const ARCSEC = 206264.8;                       // secondes d'arc par radian
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+const fr = (v, n = 1) => v.toFixed(n).replace(".", ",");
+const frn = (v, n = 1) => fr(v, n).replace(/(,\d*?)0+$/, "$1").replace(/,$/, "");   // sans zéros inutiles après la virgule
+const mm = (f) => String(f).replace(".", ",");
+const ent = (v) => String(Math.round(v)).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
+
+// jinc(v) = 2 J1(v) / v, tabulée une fois (J1 par son intégrale de Bessel, exacte en quelques centaines de points)
+const VMAX = 60, DV = 0.004, JINC = new Float32Array(Math.ceil(VMAX / DV) + 2);
+for (let i = 0; i < JINC.length; i++) {
+  const v = i * DV;
+  if (v < 1e-9) { JINC[i] = 1; continue; }
+  let s = 0;
+  for (let k = 0; k < 200; k++) { const t = (k + 0.5) / 200 * Math.PI; s += Math.cos(t - v * Math.sin(t)); }
+  JINC[i] = 2 * (s / 200) / v;
+}
+const jinc = (v) => { if (v >= VMAX) return 0; const x = v / DV, i = Math.floor(x), f = x - i; return JINC[i] * (1 - f) + JINC[i + 1] * f; };
+/** Intensité de la figure d'Airy d'une ouverture circulaire (obstruction centrale eps), 1 au centre. */
+function airy(v, eps) { const a = eps ? (jinc(v) - eps * eps * jinc(eps * v)) / (1 - eps * eps) : jinc(v); return a * a; }
+
+// ---------- Étoiles doubles ----------
+const DOUBLES = {
+  albireo: { bouton: "Albireo", nom: "Albireo", sep: 34.6, mags: [3.1, 5.1], couleurs: ["#ffcf87", "#a9c6ff"], fenetre: 4.5 * 3600 },
+  mizar: { bouton: "Mizar", nom: "Mizar", sep: 14.4, mags: [2.2, 3.9], couleurs: ["#f3f5fb", "#f3f5fb"], fenetre: 2.5 * 3600 },
+  epsilon: { bouton: "ε Lyrae", nom: "ε² Lyrae", sep: 2.4, mags: [5.2, 5.4], couleurs: ["#f8f5ee", "#f8f5ee"], fenetre: 1800 },
+  limite: { bouton: "À la limite", nom: "Limite de Dawes", sep: null, mags: [6, 6], couleurs: ["#fff4de", "#fff4de"], fenetre: null },
+};
+const st = { double: "epsilon", oculaire: 10 };
+
+const D = () => (S.state.masque ? S.state.trou : D_TUBE);
+const EPS = () => (S.state.masque ? 0 : D_SEC / D_TUBE);
+const N = () => F_MM / D();                     // rapport F/D
+const G = () => F_MM / st.oculaire;
+const PS = () => D() / G();                     // pupille de sortie (mm)
+const dawes = (d = D()) => 116 / d;
+const rayleigh = (d = D()) => 1.22 * LAMBDA / d * ARCSEC;      // ≈ 138/D
+const diamAiry = (d = D()) => 2.44 * LAMBDA / d * ARCSEC;      // ≈ 277/D
+const vpar = () => Math.PI * D() / (LAMBDA * ARCSEC);          // argument de la fonction d'Airy par seconde d'arc
+/** Diamètre (″) du premier anneau noir pour l'ouverture courante : 2,44 λ/D sans obstruction, moins avec le secondaire. */
+function anneauNoir() {
+  let v = 2.5, m = Infinity, vm = 3.832;
+  for (; v < 4.5; v += 0.002) { const a = airy(v, EPS()); if (a < m) { m = a; vm = v; } }
+  return 2 * vm / vpar();
+}
+const sepDe = (d) => d.sep ?? dawes();
+const fenetre = (d) => d.fenetre ?? Math.max(2400, sepDe(d) * 400 * 1.7);
+const nomDe = (d) => d.sep ? d.nom : `${d.nom} (${fr(dawes(), 2)}″)`;
+const rapport = (d) => 10 ** (-0.4 * (d.mags[1] - d.mags[0]));  // éclat du compagnon / éclat de la principale
+
+// Turbulence : la tache turbulente (largeur à mi-hauteur = seeing) se partage entre une agitation d'ensemble
+// (l'image danse, d'autant plus que le miroir est petit devant r₀) et un flou instantané (comme seeing-turbulence).
+function turbulence() {
+  const s = S.state.seeing;
+  if (s <= 0) return { agit: 0, flou: 0 };
+  const r0 = 0.98 * LAMBDA / (s / ARCSEC), lD = LAMBDA / D() * ARCSEC, sigL = s / 2.355;
+  const agit = Math.min(0.42 * lD * Math.pow(D() / r0, 5 / 6), sigL * 0.9);
+  return { agit, flou: Math.sqrt(sigL * sigL - agit * agit) };
+}
+const FLOU_OEIL = 32;                           // l'œil : tache de ≈ 1,25′ à mi-hauteur (σ = 32″ apparents), entre 1′ (au mieux) et 2′ (sans effort)
+
+// Profil d'une étoile le long d'une ligne passant par son centre : figure d'Airy (2D) adoucie par un flou gaussien sigma (″)
+const cacheProfils = new Map();
+function profil(sigma) {
+  const vp = vpar(), eps = EPS(), cle = `${vp.toFixed(5)}|${eps}|${sigma.toFixed(4)}`;
+  if (cacheProfils.has(cle)) return cacheProfils.get(cle);
+  const r1 = 3.832 / vp, demi = 3.2 * r1 + 4 * sigma, Mn = 241, h = 2 * demi / (Mn - 1);
+  const ny = sigma > 0 ? Math.ceil(4 * sigma / h) : 0, gy = [];
+  for (let j = -ny; j <= ny; j++) gy.push(sigma > 0 ? Math.exp(-((j * h) ** 2) / (2 * sigma * sigma)) : 1);
+  const somme = gy.reduce((a, b) => a + b, 0);
+  for (let j = 0; j < gy.length; j++) gy[j] /= somme;                 // noyau normé : le flou conserve la lumière
+  const ligne = new Float64Array(Mn);
+  for (let i = 0; i < Mn; i++) {
+    const x = -demi + i * h; let s = 0;
+    for (let j = -ny; j <= ny; j++) s += gy[j + ny] * airy(vp * Math.hypot(x, j * h), eps);
+    ligne[i] = s;
+  }
+  let val = ligne;
+  if (sigma > 0) {
+    val = new Float64Array(Mn);
+    for (let i = 0; i < Mn; i++) { let s = 0; for (let k = -ny; k <= ny; k++) { const ii = i + k; if (ii >= 0 && ii < Mn) s += ligne[ii] * gy[k + ny]; } val[i] = s; }
+  }
+  const p = { demi, B: (x) => { const u = (x + demi) / h; if (u < 0 || u >= Mn - 1) return 0; const i = Math.floor(u), f = u - i; return val[i] * (1 - f) + val[i + 1] * f; } };
+  if (cacheProfils.size > 60) cacheProfils.clear();
+  cacheProfils.set(cle, p);
+  return p;
+}
+/** Lumière le long de la ligne qui joint les deux étoiles (x en ″, 0 au milieu du couple). */
+const ligneDouble = (p, sep, b2) => (x) => p.B(x + sep / 2) + b2 * p.B(x - sep / 2);
+/** Creux entre les deux pics (0 : une seule tache ; 0,26 : critère de Rayleigh ; 1 : deux taches disjointes). */
+function creux(sigma, d) {
+  const sep = sepDe(d), P = ligneDouble(profil(sigma), sep, rapport(d)), n = 301, v = [];
+  let im = 0;
+  for (let k = 0; k < n; k++) { v.push(P(-sep / 2 + k / (n - 1) * sep)); if (v[k] < v[im]) im = k; }
+  let p1 = 0, p2 = 0;
+  for (let k = 0; k <= im; k++) p1 = Math.max(p1, v[k]);
+  for (let k = im; k < n; k++) p2 = Math.max(p2, v[k]);
+  for (let k = 1; k <= 60; k++) { p1 = Math.max(p1, P(-sep / 2 - k * sep / 120)); p2 = Math.max(p2, P(sep / 2 + k * sep / 120)); }
+  const m = Math.min(p1, p2);
+  return m > 0 ? Math.max(0, 1 - v[im] / m) : 0;
+}
+const SEUIL = 0.02, NET = 0.15;   // creux à peine perceptible (≈ limite de Dawes) · creux franc
+
+// ---------- Schéma ----------
+const S = createSchema({
+  surtitre: "Support de formation · Optique",
+  titre: "Grossissement et pouvoir séparateur",
+  sousTitre: "Exemple : Newton 200/1000 · f/5",
+  distanceMin: 0.3,
+  commandes: [
+    { type: "curseur", id: "trou", label: "Trou du masque", min: 30, max: TROU_MAX, pas: 1, valeur: 60,
+      format: (v) => `${v} mm · f/${Math.round(F_MM / v)}`, onInput: () => maj() },
+    { type: "curseur", id: "seeing", label: "Turbulence (seeing)", min: 0, max: 4, pas: 0.1, valeur: 2, retour: "Soirée moyenne (2″)",
+      format: (v) => (v === 0 ? "aucune" : `${fr(v)}″`), onInput: () => maj() },
+    { type: "raccourcis", id: "double", label: "Étoile double",
+      boutons: Object.entries(DOUBLES).map(([k, d]) => ({ id: "db-" + k, label: d.bouton, onClick: () => { st.double = k; maj(); } })) },
+    { type: "raccourcis", id: "oculaire", label: "Oculaire",
+      boutons: OCULAIRES.map((f) => ({ id: "oc-" + mm(f).replace(",", "-"), label: `${mm(f)} mm`, onClick: () => { st.oculaire = f; construireOculaire(); maj(); } })) },
+    { type: "bascule", id: "masque", label: "Masque", actif: false, onChange: () => { construireMasque(); maj(); } },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [14.5, 7.6, 15], cible: [3.4, 1.0, 0] },
+    { id: "masque", label: "Masque", pos: [TUBE_FRONT + 6.5, 2.6, 5.5], cible: [TUBE_FRONT, 0, 0] },
+    { id: "foyer", label: "Foyer", pos: [XS + 1.3, H_FOY + 2.1, 5.6], cible: [XS - 0.1, H_FOY + 0.45, 0] },
+    { id: "oeil", label: "Côté œil", pos: [XS + 0.45, Y_IRIS + 0.28, 1.0], cible: [XS + 0.12, Y_IRIS - 0.08, 0], exacte: true },
+  ],
+  apercu: [{ titre: "À l'oculaire" }, { titre: "Profil de lumière" }],
+  intro: () => {
+    const d = D(), s = S.state.seeing;
+    return `
+    <div class="eyebrow">Diamètre, grossissement, turbulence</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La lumière d'une étoile ne converge jamais en un point : au foyer, elle forme une petite tache entourée d'anneaux, la tache d'Airy. Plus le diamètre D est grand, plus elle est petite." },
+      { couleur: SEG[1], texte: "Deux étoiles plus proches qu'environ 116/D secondes d'arc (D en mm) donnent deux taches qui se mêlent : c'est la limite de Dawes. Aucun oculaire ne les séparera." },
+      { couleur: SEG[2], texte: "L'oculaire grossit l'image : G = focale du télescope ÷ focale de l'oculaire. L'écart doit atteindre 1 à 2′ pour que l'œil voie deux étoiles." },
+      { couleur: SEG[3], texte: "La turbulence étale et fait danser les taches. En pratique, elle limite le grossissement utile vers 150 à 300× selon la nuit, rarement plus." },
+    ])}
+    <p class="spec">D = ${d} mm : Dawes ${fr(dawes(), 2)}″ · Rayleigh ${fr(rayleigh(), 2)}″ · grossissement minimal ≈ ${Math.round(d / PUP_OEIL)}× · résolvant ≈ ${d}× · maximal utile ≈ ${2 * d}×${s > 0 ? ` · seeing ${fr(s)}″ : au-delà de ≈ ${Math.round(Math.min(300 / s, 2 * d))}×, on grossit surtout la turbulence` : ""}</p>
+    <p>Choisissez une étoile double, changez d'oculaire, posez le masque ou faites varier la turbulence.</p>`;
+  },
+});
+
+// ---------- Tube (en coupe, ouvert vers +Z) ----------
+const tubeLen = TUBE_FRONT - TUBE_BACK, tubeMid = (TUBE_FRONT + TUBE_BACK) / 2;
+const demiCyl = (r) => axeX(new THREE.CylinderGeometry(r, r, tubeLen, 72, 1, true, Math.PI / 2, Math.PI));
+const tube = S.part("tube", "Tube optique", {
+  ancre: [-1.5, -RT - 0.05, -0.3],
+  texte: "Il tient les deux miroirs à la bonne distance et protège la lumière des reflets parasites. Sa longueur suit la focale du miroir, qui fixe le grossissement obtenu avec un oculaire donné, mais pas la finesse des détails : seul le diamètre du miroir compte pour elle.",
+  chiffres: "Focale 1000 mm · tube de ≈ 1 m · rapport F/D = 5",
+});
+S.add(tube, mesh(demiCyl(RT), M.peinture(), tubeMid));
+S.add(tube, mesh(demiCyl(RT - 0.015), M.flocage(), tubeMid));
+
+// ---------- Miroir primaire (paraboloïde : flèche = r²/4F) ----------
+const primaire = S.part("primaire", "Miroir primaire", {
+  ancre: [XP - 0.1, RM + 0.12, 0],
+  texte: "Il collecte la lumière et la concentre au foyer. Son diamètre fixe le pouvoir séparateur : la lumière est une onde, et une étoile donne au foyer une tache d'autant plus petite que le miroir est grand. Deux fois plus grand, deux fois plus fin.",
+  chiffres: `D = 200 mm · F = 1000 mm · Dawes ${fr(dawes(200), 2)}″ · Rayleigh ${fr(rayleigh(200), 2)}″ · tache d'Airy ${fr(diamAiry(200), 2)}″`,
+});
+{
+  const pts = [], T = 0.2;
+  for (let i = 0; i <= 24; i++) { const r = (i / 24) * RM; pts.push(new THREE.Vector2(r, r * r / (4 * F))); }
+  pts.push(new THREE.Vector2(RM, -T), new THREE.Vector2(0.001, -T));
+  const g = new THREE.LatheGeometry(pts, 96);
+  g.rotateZ(-Math.PI / 2);
+  S.add(primaire, mesh(g, M.miroir(), XP)).material.side = THREE.DoubleSide;
+  S.add(primaire, mesh(axeX(new THREE.CylinderGeometry(RM + 0.06, RM + 0.06, 0.1, 72)), M.noir(), XP - T - 0.05));
+}
+
+// ---------- Miroir secondaire et araignée ----------
+const secondaire = S.part("secondaire", "Miroir secondaire", {
+  ancre: [XS + 0.45, -0.55, 0.25],
+  texte: "Il renvoie la lumière vers l'oculaire, sur le côté du tube. Il cache le centre du miroir : une partie de la lumière passe du cœur de la tache d'Airy vers ses anneaux, mais l'écart minimal séparable ne change presque pas. Les branches de l'araignée qui le tiennent créent les aigrettes des étoiles brillantes.",
+  chiffres: "Petit axe 58 mm · obstruction 29 % du diamètre, 8 % de la surface · prise en compte dans le calcul",
+});
+{
+  const g = new THREE.CylinderGeometry(SEC_R, SEC_R, 0.05, 64);
+  g.rotateX(Math.PI / 2);
+  g.scale(Math.SQRT2, 1, 1);
+  const n = new THREE.Vector3(-1, 1, 0).normalize(), ax = new THREE.Vector3(1, 1, 0).normalize();
+  const m = S.add(secondaire, mesh(g, M.miroir(), XS));
+  m.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(ax, new THREE.Vector3().crossVectors(n, ax), n));
+  S.add(secondaire, mesh(axeX(new THREE.CylinderGeometry(0.11, 0.11, 0.5, 24)), M.noir(), XS + 0.34));
+  S.add(secondaire, mesh(axeX(new THREE.CylinderGeometry(0.15, 0.15, 0.16, 24)), M.noir(), XS + 0.55));
+  for (let k = 0; k < 4; k++) {
+    const a = Math.PI / 4 + k * Math.PI / 2, len = RT - 0.15;
+    const v = S.add(secondaire, mesh(new THREE.BoxGeometry(0.12, len, 0.012), M.noir(), XS + 0.55));
+    v.rotation.x = Math.PI / 2 - a;
+    v.position.y = Math.sin(a) * (0.15 + len / 2);
+    v.position.z = Math.cos(a) * (0.15 + len / 2);
+  }
+}
+
+// ---------- Masque d'ouverture (disque noir percé d'un trou décentré) ----------
+const masque = S.part("masque", "Masque d'ouverture", {
+  ancre: [TUBE_FRONT + 0.1, RT + 0.15, 0.3],
+  texte: "Un disque de carton noir posé devant le tube, percé d'un seul trou. Le trou est décentré pour éviter le miroir secondaire et l'araignée : le télescope devient une petite lunette de même focale. Le grossissement ne change pas, mais la tache d'Airy grossit et les doubles serrées se confondent.",
+  chiffres: "Trou de 30 à 70 mm, centré à 64,5 mm de l'axe · 70 mm : le plus grand trou qui passe entre le secondaire et le bord du miroir",
+  extra: () => (S.state.masque
+    ? `<p class="spec">Trou de ${D()} mm : f/${Math.round(N())} · tache d'Airy ${fr(diamAiry(), 2)}″ · Dawes ${fr(dawes(), 2)}″ · Rayleigh ${fr(rayleigh(), 2)}″</p>`
+    : `<p class="spec">Masque retiré : le télescope travaille avec ses 200 mm.</p>`),
+});
+function construireMasque() {
+  S.viderElement(masque);
+  masque.group.visible = S.state.masque;
+  if (!S.state.masque) return;
+  const r = S.state.trou / 200;
+  // forme dans le plan (u, v) : u → −Z après rotation, v → Y
+  const forme = new THREE.Shape(); forme.absarc(0, 0, RT + 0.05, 0, 2 * Math.PI, false);
+  const trou = new THREE.Path(); trou.absarc(-C_TROU, 0, r, 0, 2 * Math.PI, true);
+  forme.holes.push(trou);
+  const g = new THREE.ExtrudeGeometry(forme, { depth: 0.025, bevelEnabled: false, curveSegments: 72 });
+  g.rotateY(Math.PI / 2);
+  S.add(masque, mesh(g, M.noir(), TUBE_FRONT + 0.01));
+  // rebord qui coiffe le tube
+  S.add(masque, mesh(axeX(new THREE.CylinderGeometry(RT + 0.05, RT + 0.05, 0.14, 72, 1, true)), M.noir(), TUBE_FRONT - 0.04)).material.side = THREE.DoubleSide;
+}
+
+// ---------- Porte-oculaire (en coupe) ----------
+const demiTube = (r, h) => new THREE.CylinderGeometry(r, r, h, 48, 1, true, Math.PI / 2, Math.PI);
+const portOc = S.part("porte", "Porte-oculaire", {
+  ancre: [XS - 0.45, RT + 0.35, 0],
+  texte: "Il tient l'oculaire et le fait coulisser pour la mise au point. L'image formée par le miroir doit tomber exactement sur le diaphragme de champ de l'oculaire, à l'entrée du coulant. Changer d'oculaire demande souvent de retoucher la mise au point.",
+  chiffres: "Coulant 31,75 mm · plan focal à 230 mm de l'axe du tube",
+});
+{
+  const base = S.add(portOc, mesh(demiTube(0.33, 0.5), M.noir(), XS, RT + 0.25, 0)); base.material.side = THREE.DoubleSide;
+  const tirage = S.add(portOc, mesh(demiTube(0.22, H_FOY - 0.12 - RT - 0.4), M.alu(), XS, (RT + 0.4 + H_FOY - 0.12) / 2 + 0.05, 0)); tirage.material.side = THREE.DoubleSide;
+}
+
+// ---------- Oculaire (lentille équivalente placée à sa focale au-dessus du plan focal) ----------
+const oculaire = S.part("oculaire", "Oculaire", {
+  ancre: [XS + 0.3, H_FOY + 0.3, 0],
+  texte: "Il agit comme une loupe sur l'image du foyer. Le grossissement vaut G = F ÷ f : focale du télescope divisée par celle de l'oculaire. Plus l'oculaire est court, plus il grossit. Il n'ajoute aucun détail : il rend visibles ceux que le miroir a captés.",
+  chiffres: "Sur un 200/1000 : 32 mm → 31× · 25 → 40× · 10 → 100× · 6 → 167× · 4 → 250× · 2,5 → 400×",
+  extra: () => {
+    const n = N();
+    return `<p class="spec">Oculaire de ${mm(st.oculaire)} mm : ${Math.round(G())}× · pupille de sortie ${fr(PS(), PS() < 1 ? 2 : 1)} mm${G() > 2 * D() ? ` · au-delà du grossissement maximal utile (${2 * D()}×)` : ""}</p>
+      <p>Focale limite : à f/${frn(n)}, l'oculaire le plus court encore utile fait ≈ ${frn(n / 2)} mm (pupille de sortie de 0,5 mm, grossissement 2 × D). Le grossissement résolvant demande ≈ ${frn(n)} mm (pupille de 1 mm), le grossissement minimal ≈ ${frn(PUP_OEIL * n, 0)} mm (pupille de ${PUP_OEIL} mm).</p>`;
+  },
+});
+let lentilleOc = null;
+function construireOculaire() {
+  S.viderElement(oculaire);
+  const cyl = (r, h, y, mat) => { const m = S.add(oculaire, mesh(demiTube(r, h), mat, XS, y, 0)); m.material.side = THREE.DoubleSide; return m; };
+  cyl(0.159, 0.32, H_FOY + 0.1, M.alu());                       // coulant 31,75 mm
+  cyl(0.21, 0.32, H_FOY + 0.42, M.noir());                      // corps
+  cyl(0.2, 0.05, Y_HAUT_OC - 0.025, M.caoutchouc());            // bonnette
+  const diaph = S.add(oculaire, mesh(new THREE.RingGeometry(0.11, 0.159, 48).rotateX(-Math.PI / 2), M.noir(), XS, H_FOY, 0));
+  diaph.material.side = THREE.DoubleSide;
+  lentilleOc = S.add(oculaire, mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.012, 48), M.lentille(), XS, H_FOY + st.oculaire / 100, 0));
+}
+
+// ---------- Tache d'Airy au foyer, agrandie 1000 fois (loupe) ----------
+const LOUPE_SEC = 14;                                  // largeur de la loupe dans le ciel (″) : 68 µm au foyer
+const UM_PAR_SEC = F_MM * 1000 / ARCSEC;               // 4,85 µm par seconde d'arc au foyer d'un 1000 mm
+const LOUPE_TAILLE = LOUPE_SEC * UM_PAR_SEC / 100;     // 68 µm × 1000 = 68 mm → 0,68 unité
+const LOUPE_POS = new THREE.Vector3(XS - 1.45, H_FOY + 0.45, 0.05);
+const cvLoupe = document.createElement("canvas"); cvLoupe.width = cvLoupe.height = 128;
+const texLoupe = new THREE.CanvasTexture(cvLoupe); texLoupe.colorSpace = THREE.SRGBColorSpace;
+const tache = S.part("tache", "Tache d'Airy (×1000)", {
+  ancre: [LOUPE_POS.x, LOUPE_POS.y + LOUPE_TAILLE / 2 + 0.05, LOUPE_POS.z],
+  texte: "L'image d'une étoile au foyer, agrandie mille fois. En traversant l'ouverture du télescope, la lumière se diffracte : elle forme un disque entouré d'anneaux pâles. Son diamètre, jusqu'au premier anneau noir, vaut 2,44 λ/D (un peu moins avec l'ombre du secondaire). C'est la limite physique de l'instrument : aucune optique, aucun oculaire ne fait mieux.",
+  chiffres: "λ = 550 nm · diamètre ≈ 277/D secondes d'arc (D en mm) · au foyer : 2,44 λ × F/D",
+  extra: () => `<p class="spec">Ici (D = ${D()} mm, f/${frn(N())}${EPS() ? ", secondaire compris" : ""}) : ${fr(anneauNoir(), 2)}″, soit ${fr(anneauNoir() * UM_PAR_SEC, 1)} µm au foyer · trait blanc : 10 µm</p>`,
+});
+{
+  const plan = S.add(tache, new THREE.Mesh(new THREE.PlaneGeometry(LOUPE_TAILLE, LOUPE_TAILLE),
+    new THREE.MeshBasicMaterial({ map: texLoupe, toneMapped: false, side: THREE.DoubleSide })));
+  plan.position.copy(LOUPE_POS);
+  S.add(tache, mesh(new THREE.BoxGeometry(LOUPE_TAILLE + 0.05, LOUPE_TAILLE + 0.05, 0.02), M.noir(), LOUPE_POS.x, LOUPE_POS.y, LOUPE_POS.z - 0.015));
+  const trait = new THREE.Line(new THREE.BufferGeometry().setFromPoints([FOYER, new THREE.Vector3(LOUPE_POS.x + LOUPE_TAILLE / 2, LOUPE_POS.y - LOUPE_TAILLE / 2, LOUPE_POS.z)]),
+    new THREE.LineBasicMaterial({ color: 0x8a99ad, transparent: true, opacity: 0.6, depthWrite: false }));
+  tache.group.add(trait);
+}
+function dessinerLoupe() {
+  const n = cvLoupe.width, ctx = cvLoupe.getContext("2d"), img = ctx.createImageData(n, n);
+  const vp = vpar(), eps = EPS(), px = LOUPE_SEC / n;
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (const [a, b] of [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]]) s += airy(vp * Math.hypot((i + a - n / 2) * px, (j + b - n / 2) * px), eps);
+    const v = Math.min(1, Math.pow(s / 4 / 0.8, 0.5)), q = (j * n + i) * 4;
+    img.data[q] = 255 * v; img.data[q + 1] = 238 * v; img.data[q + 2] = 205 * v; img.data[q + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  const l = 10 / UM_PAR_SEC / px;   // 10 µm
+  ctx.fillStyle = "#f6f9fd"; ctx.fillRect(n - 8 - l, n - 10, l, 2);
+  texLoupe.needsUpdate = true;
+}
+
+// ---------- Pupille de sortie et œil ----------
+const pupille = S.part("pupille", "Pupille de sortie", {
+  ancre: [XS + 0.12, Y_HAUT_OC + 0.05, 0],
+  texte: "Le faisceau qui sort de l'oculaire : toute la lumière captée par le miroir passe dans ce petit cercle. Son diamètre vaut D ÷ G, ou encore focale de l'oculaire ÷ (F/D). Plus large que la pupille de l'œil, il perd de la lumière ; sous 0,5 mm, l'image devient terne et les corps flottants de l'œil gênent.",
+  chiffres: "7 mm : grossissement minimal · 1 mm : grossissement résolvant · 0,5 mm : grossissement maximal utile",
+  extra: () => {
+    const p = PS(), perte = p > PUP_OEIL ? Math.round(100 * (p * p - PUP_OEIL ** 2) / (p * p * (1 - EPS() ** 2))) : 0;  // faisceau annulaire (ombre du secondaire)
+    return `<p class="spec">Ici : ${fr(p, p < 1 ? 2 : 1)} mm pour une pupille de l'œil de ${PUP_OEIL} mm${perte ? ` · ${perte} % de la lumière tombe sur l'iris` : ""}</p>`;
+  },
+});
+const oeil = S.part("oeil", "Œil de l'observateur", {
+  ancre: [XS, Y_RETINE + 0.06, 0],
+  texte: "Sa pupille s'ouvre à 6 ou 7 mm dans le noir, moins avec l'âge. Un bon œil distingue deux points écartés de 1′ (une minute d'arc), et 2′ sans effort : le grossissement doit amener l'écart d'une double jusque-là.",
+  chiffres: "Pupille de 7 mm ici (œil jeune, dans le noir) · 1′ = 1/60 de degré · écart vu à l'œil = écart dans le ciel × G",
+});
+{
+  S.add(oeil, mesh(new THREE.SphereGeometry(R_OEIL, 48, 32), M.oeil(), XS, Y_CENTRE_OEIL, 0));
+  const iris = S.add(oeil, mesh(new THREE.RingGeometry(PUP_OEIL / 200, 0.06, 48).rotateX(-Math.PI / 2), M.tissu(0x6b5038), XS, Y_IRIS, 0));
+  iris.material.side = THREE.DoubleSide;
+}
+const matFaisceau = M.lumineux(COULEURS.corail, 0.28), matCone = M.lumineux(COULEURS.corail, 0.35);
+let cylSortie = null, coneOeil = null;
+
+// ---------- Trajets lumineux ----------
+const rayons = faisceau(0.5, 0.12);           // dans le tube
+const rayonsOc = faisceau(0.6, 0.006, 48);    // dans l'oculaire et l'œil (tailles réelles, minuscules)
+S.scene.add(rayons.group, rayonsOc.group);
+const pointFoyer = halo(COULEURS.orange, 0.12); pointFoyer.position.copy(FOYER); S.scene.add(pointFoyer);
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+/** Points d'entrée (y, z) dans l'ouverture : tout le miroir hors secondaire, ou le trou du masque. */
+function entrees() {
+  const e = [];
+  if (S.state.masque) {
+    const r = S.state.trou / 200 * 0.85;
+    e.push([0, C_TROU]);
+    for (let k = 0; k < 8; k++) { const a = k * Math.PI / 4; e.push([r * Math.sin(a), C_TROU + r * Math.cos(a)]); }
+  } else {
+    for (let k = 0; k < 8; k++) { const a = k * Math.PI / 4 + Math.PI / 8; e.push([0.9 * Math.sin(a), 0.9 * Math.cos(a)]); }
+    for (let k = 0; k < 6; k++) { const a = k * Math.PI / 3; e.push([0.55 * Math.sin(a), 0.55 * Math.cos(a)]); }
+  }
+  return e;
+}
+/** Trajet d'un rayon de l'étoile (sur l'axe) entrant en (y, z) : jusqu'à la lentille de l'oculaire puis à l'œil. */
+function tracer(y, z) {
+  const yL = H_FOY + st.oculaire / 100;
+  const P0 = V(TUBE_FRONT + 2.4, y, z), P1 = V(XP + (y * y + z * z) / (4 * F), y, z);
+  const d = V(XP + F, 0, 0).sub(P1), t = (XS - P1.x + P1.y) / (d.x - d.y);   // secondaire : plan x − XS = y
+  const P2 = P1.clone().addScaledVector(d, t);
+  const dir = FOYER.clone().sub(P2), P4 = FOYER.clone().addScaledVector(dir, (yL - H_FOY) / dir.y);
+  return { P0, P1, P2, P4 };
+}
+function poserRayons() {
+  const yL = H_FOY + st.oculaire / 100, tube = [], oc = [];
+  for (const [y, z] of entrees()) {
+    const { P0, P1, P2, P4 } = tracer(y, z);
+    tube.push({ pts: [P0, P1, P2, FOYER], cols: [SEG[0], SEG[1], SEG[2]] });
+    const P5 = V(P4.x, Y_IRIS, P4.z), dedans = Math.hypot(P4.x - XS, P4.z) <= PUP_OEIL / 200;
+    oc.push({ pts: dedans ? [FOYER, P4, P5, V(XS, Y_RETINE, 0)] : [FOYER, P4, P5], cols: [SEG[2], SEG[3], SEG[3]] });
+  }
+  rayons.poser(tube); rayonsOc.poser(oc);
+  // faisceau de sortie : cylindre de diamètre = pupille de sortie, décalé comme l'image du trou du masque
+  const c = S.state.masque ? tracer(0, C_TROU).P4 : V(XS, yL, 0), rS = PS() / 200;
+  pupille.group.remove(...pupille.group.children.filter((o) => o === cylSortie || o === coneOeil));
+  cylSortie?.geometry.dispose(); coneOeil?.geometry.dispose();
+  cylSortie = S.add(pupille, mesh(new THREE.CylinderGeometry(rS, rS, Y_IRIS - yL, 40, 1, true), matFaisceau, c.x, (Y_IRIS + yL) / 2, c.z));
+  // dans l'œil : la part qui passe la pupille converge sur la rétine
+  const rIn = Math.min(rS, PUP_OEIL / 200);
+  coneOeil = S.add(pupille, mesh(new THREE.CylinderGeometry(0.0004, rIn, Y_RETINE - Y_IRIS, 40, 1, true), matCone, XS, (Y_RETINE + Y_IRIS) / 2, 0));
+}
+
+// ---------- Encart 1 : la double vue à l'oculaire ----------
+// L'encart montre une portion fixe du champ apparent (selon la double), assez grande pour chaque double à 400× :
+// l'écart grandit donc avec le grossissement, comme dans l'oculaire. On y voit la figure d'Airy de chaque étoile,
+// le flou instantané de la turbulence, le flou de l'œil (≈ 1′) et, en animation, l'agitation d'ensemble.
+const NPX = 121;
+const cvOc = document.createElement("canvas"); cvOc.width = cvOc.height = NPX;
+let imgOc = { px: 1, agit: 0, fen: 1200 };
+const rgb = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255);
+function flouGauss(a, n, sig) {
+  const R = Math.ceil(3 * sig), k = [];
+  for (let i = -R; i <= R; i++) k.push(Math.exp(-(i * i) / (2 * sig * sig)));
+  const t = new Float32Array(n * n);
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    let s = 0; for (let d = -R; d <= R; d++) { const ii = i + d; if (ii >= 0 && ii < n) s += a[j * n + ii] * k[d + R]; } t[j * n + i] = s;
+  }
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    let s = 0; for (let d = -R; d <= R; d++) { const jj = j + d; if (jj >= 0 && jj < n) s += t[jj * n + i] * k[d + R]; } a[j * n + i] = s;
+  }
+}
+function calculerOculaire() {
+  const d = DOUBLES[st.double], sep = sepDe(d), g = G(), fen = fenetre(d), px = fen / g / NPX;
+  const { flou, agit } = turbulence(), sig = Math.hypot(flou, FLOU_OEIL / g) / px;
+  const vp = vpar(), eps = EPS(), r1 = 3.832 / vp;
+  const acc = [0, 1, 2].map(() => new Float32Array(NPX * NPX));
+  d.mags.forEach((m, k) => {
+    const b = 10 ** (-0.4 * (m - d.mags[0])), col = rgb(d.couleurs[k]);
+    const cx = NPX / 2 + (k ? sep / 2 : -sep / 2) / px, cy = NPX / 2, e = new Float32Array(NPX * NPX);
+    if (r1 / px < 1.5) {        // tache plus petite qu'un pixel : on la dépose entre les pixels voisins
+      const x = cx - 0.5, i = Math.floor(x), f = x - i, j = Math.floor(cy - 0.5);
+      if (i >= 0 && i + 1 < NPX) { e[j * NPX + i] = 1 - f; e[j * NPX + i + 1] = f; }
+    } else {
+      const R = Math.ceil(VMAX / vp / px) + 1;
+      for (let j = Math.max(0, Math.floor(cy - R)); j < Math.min(NPX, Math.ceil(cy + R)); j++)
+        for (let i = Math.max(0, Math.floor(cx - R)); i < Math.min(NPX, Math.ceil(cx + R)); i++) {
+          let s = 0;
+          for (let sy = 0; sy < 3; sy++) for (let sx = 0; sx < 3; sx++)
+            s += airy(vp * Math.hypot((i + (sx + 0.5) / 3 - cx) * px, (j + (sy + 0.5) / 3 - cy) * px), eps);
+          e[j * NPX + i] = s;
+        }
+    }
+    let tot = 0; for (const v of e) tot += v;
+    if (tot > 0) for (let q = 0; q < e.length; q++) { const v = e[q] * b / tot; for (let c = 0; c < 3; c++) acc[c][q] += v * col[c]; }
+  });
+  if (sig > 0.3) for (const a of acc) flouGauss(a, NPX, sig);
+  let max = 0;
+  for (let q = 0; q < NPX * NPX; q++) max = Math.max(max, acc[0][q], acc[1][q], acc[2][q]);
+  // racine carrée : les anneaux restent visibles ; seuil de noir : les ailes très faibles ne voilent pas le fond du ciel
+  const ctx = cvOc.getContext("2d"), img = ctx.createImageData(NPX, NPX), ref = max * 0.95 || 1, NOIR = 0.004;
+  for (let q = 0; q < NPX * NPX; q++) {
+    for (let c = 0; c < 3; c++) img.data[q * 4 + c] = 255 * Math.min(1, Math.sqrt(Math.max(0, acc[c][q] / ref - NOIR) / (1 - NOIR)));
+    img.data[q * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  imgOc = { px, agit, fen };
+}
+const bruit = (t, a, b, c) => (Math.sin(t * (1 + 2 * a) + 6.28 * b) + Math.sin(t * (1.7 + 2 * c) + 6.28 * a)) / 2;
+function dessinerOculaire(time) {
+  const ap = S.apercus[0], cv = ap.canvas, W = cv.clientWidth;
+  if (!W) return;
+  const dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr)) { cv.width = cv.height = Math.round(W * dpr); cv.style.height = W + "px"; }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, W);
+  // agitation : image ralentie (dans le ciel, elle change des dizaines de fois par seconde)
+  const t = time * 4, k = (S.state.anim && !S.reduced ? 1 : 0) * W / NPX / imgOc.px;   // au repos : image centrée
+  const tx = imgOc.agit * 1.2 * bruit(t * 0.6, 0.1, 0.3, 0.7) * k, ty = imgOc.agit * 1.2 * bruit(t * 0.6, 0.5, 0.9, 0.2) * k;
+  ctx.save();
+  ctx.beginPath(); ctx.arc(W / 2, W / 2, W / 2 - 1, 0, 2 * Math.PI); ctx.clip();
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, W);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(cvOc, tx, ty, W, W);
+  ctx.restore();
+  ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(W / 2, W / 2, W / 2 - 1, 0, 2 * Math.PI); ctx.stroke();
+  // échelle : ce que l'œil voit (minutes d'arc apparentes)
+  const pxMin = W * 60 / imgOc.fen, pas = [1, 5, 10, 30, 60].find((m) => m * pxMin >= 18) ?? 60, l = pas * pxMin;
+  ctx.fillStyle = "#8a99ad"; ctx.strokeStyle = "#8a99ad"; ctx.font = "10.5px Arial"; ctx.textAlign = "center";
+  ctx.beginPath(); ctx.moveTo(W / 2 - l / 2, W - 26); ctx.lineTo(W / 2 + l / 2, W - 26);
+  ctx.moveTo(W / 2 - l / 2, W - 29); ctx.lineTo(W / 2 - l / 2, W - 23); ctx.moveTo(W / 2 + l / 2, W - 29); ctx.lineTo(W / 2 + l / 2, W - 23); ctx.stroke();
+  ctx.fillText(pas === 1 ? "1′ : limite de l'œil" : `${pas === 60 ? "1°" : pas + "′"} vus à l'œil`, W / 2, W - 12);
+  ctx.textAlign = "left"; ctx.fillStyle = "#c4d0e0"; ctx.font = "12px Arial";
+  ctx.fillText(`${Math.round(G())}×`, 6, 16);
+}
+function etatOeil() {
+  const d = DOUBLES[st.double], g = G(), { flou } = turbulence();
+  const gMax = F_MM / Math.min(...OCULAIRES);
+  return { d0: creux(0, d), d1: creux(flou, d), d2: creux(Math.hypot(flou, FLOU_OEIL / g), d), dMax: creux(Math.hypot(flou, FLOU_OEIL / gMax), d) };
+}
+const PHRASES = {
+  diametre: "Les deux taches d'Airy se chevauchent : ce diamètre ne peut pas séparer ce couple, quel que soit l'oculaire.",
+  diametreMasque: "Les deux taches d'Airy se chevauchent : avec ce trou, aucun oculaire ne séparera ce couple. Agrandissez le trou ou retirez le masque.",
+  turbulence: "Le diamètre suffirait, mais la turbulence étale les taches et les confond. Attendez un instant de calme ou une meilleure nuit.",
+  grossir: (m) => `Le télescope sépare le couple, mais l'écart vu à l'oculaire (${m}) est trop petit pour l'œil. Prenez un oculaire plus court.`,
+  auBout: "Le télescope sépare tout juste ce couple, mais même au plus fort grossissement l'œil ne voit qu'une tache allongée : c'est la limite de l'instrument.",
+  limite: "Une encoche entre deux taches qui se touchent : c'est ce que voit un observateur entraîné à la limite de Dawes.",
+  vide: (g) => `Au-delà de 2 × D (${g}×), le grossissement est « vide » : l'image grossit et pâlit sans nouveau détail.`,
+  bout: "La turbulence est grossie elle aussi : l'image bout. Un grossissement plus faible serait plus confortable.",
+  resolvant: "Grossissement résolvant atteint (≈ D en mm) : le bon réglage pour les doubles serrées.",
+  facile: "Couple facile : un faible grossissement suffit à le séparer.",
+  bien: "Les deux étoiles sont nettement séparées.",
+  perte: (p) => `Pupille de sortie de ${p} mm, plus large que celle de l'œil : une partie de la lumière se perd.`,
+};
+function legendeOculaire() {
+  const d = DOUBLES[st.double], g = G(), sep = sepDe(d), s = S.state.seeing, e = etatOeil(), vu = sep * g / 60;
+  const ecart = vu < 1 ? `${ent(sep * g)}″` : `${fr(vu)}′`;
+  let titre, phrase;
+  if (e.d2 >= NET) titre = "Séparée";
+  else if (e.d2 >= SEUIL) titre = "Tout juste séparée";
+  else titre = "Non séparée";
+  if (e.d2 < SEUIL) phrase = e.d0 < SEUIL ? (S.state.masque ? PHRASES.diametreMasque : PHRASES.diametre) : e.d1 < SEUIL ? PHRASES.turbulence : e.dMax < SEUIL ? PHRASES.auBout : PHRASES.grossir(ecart);
+  else if (g > 2 * D()) phrase = PHRASES.vide(2 * D());
+  else if (s > 0 && g * s / 60 >= 5) phrase = PHRASES.bout;
+  else if (e.d2 < NET) phrase = PHRASES.limite;
+  else if (vu >= 4 && g <= 50) phrase = PHRASES.facile;
+  else if (g >= 0.8 * D()) phrase = PHRASES.resolvant;
+  else phrase = PHRASES.bien;
+  if (PS() > PUP_OEIL) phrase += " " + PHRASES.perte(fr(PS()));
+  return `<h2>${titre} · ${nomDe(d)}</h2>
+    <p class="spec">${Math.round(g)}× (oculaire ${mm(st.oculaire)} mm, D = ${D()} mm) · écart ${fr(sep, sep < 10 ? 2 : 1)}″ → ${ecart} à l'œil · pupille de sortie ${fr(PS(), PS() < 1 ? 2 : 1)} mm</p>
+    <p>${phrase}</p>`;
+}
+
+// ---------- Encart 2 : profil de lumière le long de la double ----------
+function dessinerProfil() {
+  const ap = S.apercus[1], cv = ap.canvas, W = cv.clientWidth;
+  if (!W) return;
+  const H = Math.round(W * 0.56), dpr = Math.min(devicePixelRatio, 2);
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  const d = DOUBLES[st.double], sep = sepDe(d), b2 = rapport(d), { flou } = turbulence();
+  const p0 = profil(0), p1 = profil(flou);
+  const ext = Math.min(p1.demi, 2.2 * rayleigh() + 2.5 * flou), xm = sep / 2 + ext;
+  const P0 = ligneDouble(p0, sep, b2), P1 = ligneDouble(p1, sep, b2);
+  const star = (p, s, b) => (x) => b * p.B(x - s);
+  let max = 0;
+  const n = 400, xs = [];
+  for (let k = 0; k <= n; k++) { const x = -xm + 2 * xm * k / n; xs.push(x); max = Math.max(max, P0(x)); }
+  const ml = 8, mr = 8, mt = 10, mb = 22;
+  const X = (x) => ml + (x + xm) / (2 * xm) * (W - ml - mr), Y = (v) => mt + (1 - v / max) * (H - mt - mb);
+  // axe et graduations (″)
+  ctx.strokeStyle = "rgba(255,255,255,0.12)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(ml, Y(0)); ctx.lineTo(W - mr, Y(0)); ctx.stroke();
+  const pasX = [0.2, 0.5, 1, 2, 5, 10, 20].find((p) => 2 * xm / p <= Math.min(8, W / 45)) ?? 20;
+  ctx.font = "10.5px Arial"; ctx.fillStyle = "#8a99ad"; ctx.textAlign = "center";
+  for (let v = Math.ceil(-xm / pasX) * pasX; v <= xm + 1e-9; v += pasX) {
+    ctx.beginPath(); ctx.moveTo(X(v), Y(0)); ctx.lineTo(X(v), Y(0) + 4); ctx.stroke();
+    ctx.fillText(`${frn(v, pasX < 1 ? 1 : 0)}″`, X(v), H - 6);
+  }
+  const trace = (f, couleur, largeur, tirets = []) => {
+    ctx.strokeStyle = couleur; ctx.lineWidth = largeur; ctx.setLineDash(tirets); ctx.beginPath();
+    xs.forEach((x, k) => (k ? ctx.lineTo(X(x), Y(f(x))) : ctx.moveTo(X(x), Y(f(x)))));
+    ctx.stroke(); ctx.setLineDash([]);
+  };
+  // remplissage sous la courbe finale
+  ctx.fillStyle = "rgba(255,200,97,0.10)"; ctx.beginPath(); ctx.moveTo(X(-xm), Y(0));
+  for (const x of xs) ctx.lineTo(X(x), Y(P1(x)));
+  ctx.lineTo(X(xm), Y(0)); ctx.fill();
+  if (flou > 0.01) trace(P0, "rgba(196,208,224,0.45)", 1.2, [2, 3]);           // sans turbulence
+  trace(star(p1, -sep / 2, 1), d.couleurs[0], 1.1, [5, 4]);
+  trace(star(p1, sep / 2, b2), d.couleurs[1], 1.1, [5, 4]);
+  trace(P1, "#f6f9fd", 2);
+  // creux
+  const c = creux(flou, d);
+  if (c > 0.005 && c < 0.995) {
+    let im = 0, vmin = Infinity;
+    for (let k = 0; k <= 200; k++) { const x = -sep / 2 + sep * k / 200, v = P1(x); if (v < vmin) { vmin = v; im = x; } }
+    ctx.fillStyle = css(COULEURS.ambre); ctx.beginPath(); ctx.arc(X(im), Y(vmin), 3.5, 0, 2 * Math.PI); ctx.fill();
+  }
+  ap.legende.innerHTML = legendeProfil(c);
+}
+const pc = (sep) => Math.round(100 * creux(0, { sep, mags: [0, 0] }));   // creux de deux étoiles égales, sans turbulence
+function legendeProfil(c) {
+  const d = DOUBLES[st.double], sep = sepDe(d), s = S.state.seeing;
+  const titre = c >= 0.995 ? "Deux taches bien distinctes" : c > 0.005 ? `Creux de ${Math.round(100 * c)} % entre les deux pics` : "Pas de creux : une seule tache allongée";
+  return `<h2>${titre}</h2>
+    <p class="spec">Écart ${fr(sep, sep < 10 ? 2 : 1)}″ · tache d'Airy ${fr(anneauNoir(), 2)}″ · Rayleigh ${fr(rayleigh(), 2)}″ (creux de ${pc(rayleigh())} %) · Dawes ${fr(dawes(), 2)}″ (creux de ${pc(dawes())} %)</p>
+    <p>La lumière le long de la ligne qui joint les deux étoiles, au foyer : chaque étoile seule en tirets, leur somme en blanc${s > 0 ? ", la même sans turbulence en pointillés gris" : ""}.</p>`;
+}
+
+// Légendes : une hauteur réservée pour le texte le plus long, pour que l'encart du dessous ne saute pas
+const largeurs = [-1, -1];
+function reserver(i, candidats) {
+  const el = S.apercus[i].legende;
+  largeurs[i] = el.clientWidth;
+  el.style.minHeight = "";
+  let h = 0;
+  for (const html of candidats) { el.innerHTML = html; h = Math.max(h, el.getBoundingClientRect().height); }
+  if (h) { el.style.boxSizing = "border-box"; el.style.minHeight = Math.ceil(h) + "px"; }
+}
+function candidatsOculaire() {
+  const bases = [PHRASES.diametre, PHRASES.diametreMasque, PHRASES.turbulence, PHRASES.grossir("12,3′"), PHRASES.auBout, PHRASES.limite, PHRASES.vide(400),
+    PHRASES.bout, PHRASES.resolvant, PHRASES.facile, PHRASES.bien];
+  const spec = `<p class="spec">250× (oculaire 32 mm, D = 200 mm) · écart 34,6″ → 144,2′ à l'œil · pupille de sortie 0,24 mm</p>`;
+  return bases.map((p) => `<h2>Tout juste séparée · Limite de Dawes (3,87″)</h2>${spec}<p>${p} ${PHRASES.perte("6,4")}</p>`);
+}
+function candidatsProfil() {
+  const t = ["Pas de creux : une seule tache allongée", "Creux de 99 % entre les deux pics"];
+  return t.map((h) => `<h2>${h}</h2><p class="spec">Écart 34,6″ · tache d'Airy 9,23″ · Rayleigh 4,61″ (creux de 35 %) · Dawes 3,87″ (creux de 7 %)</p>
+    <p>La lumière le long de la ligne qui joint les deux étoiles, au foyer : chaque étoile seule en tirets, leur somme en blanc, la même sans turbulence en pointillés gris.</p>`);
+}
+
+// ---------- Mise à jour ----------
+let sale = true;
+function maj() { sale = true; }
+function presser() {
+  for (const k in DOUBLES) document.getElementById(`r-db-${k}`).setAttribute("aria-pressed", String(k === st.double));
+  for (const f of OCULAIRES) document.getElementById(`r-oc-${mm(f).replace(",", "-")}`).setAttribute("aria-pressed", String(f === st.oculaire));
+}
+function recalculer() {
+  sale = false;
+  presser();
+  S.afficherCommande("trou", S.state.masque);
+  if (S.state.masque) construireMasque();
+  lentilleOc.position.y = H_FOY + st.oculaire / 100;
+  dessinerLoupe();
+  poserRayons();
+  calculerOculaire();
+  for (const [i, f] of [[0, candidatsOculaire], [1, candidatsProfil]]) if (S.apercus[i].legende.clientWidth !== largeurs[i]) reserver(i, f());
+  S.apercus[0].legende.innerHTML = legendeOculaire();
+  dessinerProfil();
+  if (!S.state.selected || ["masque", "oculaire", "tache", "pupille"].includes(S.state.selected)) S.refreshInfo();
+}
+
+let tailles = "";
+S.onFrame(({ time }) => {
+  const l = S.apercus.map((a) => a.canvas.clientWidth + "/" + a.legende.clientWidth).join();
+  if (l !== tailles) { tailles = l; sale = true; }
+  if (sale) recalculer();
+  rayons.group.visible = rayonsOc.group.visible = pointFoyer.visible = S.state.lumiere;
+  if (S.state.lumiere) { rayons.animer(time, 3); rayonsOc.animer(time * 0.12, 2); }
+  rayons.photons.visible = rayonsOc.photons.visible = S.state.anim || S.reduced;
+  dessinerOculaire(time);
+});
+
+construireMasque();
+construireOculaire();
+S.start();
+</script>
+</body>
+</html>
