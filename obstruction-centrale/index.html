@@ -1,0 +1,802 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Obstruction centrale</title>
+<meta name="description" content="Schéma 3D interactif de l'obstruction centrale d'un Newton 200/1000 : ombre du secondaire, lumière qui passe du disque d'Airy aux anneaux, aigrettes de l'araignée, contraste des détails planétaires comparé à une lunette de même diamètre et à une lunette de D − d.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeX, mesh, faisceau, halo, troncCone, legende, css, alea } from "../commun/schema.js";
+
+// ---------- Échelle : 1 unité = 100 mm ----------
+// Newton 200/1000 couché selon X, entrée du tube vers +X, porte-oculaire vers +Y (même géométrie que telescope-newton).
+// Le tube est coupé et ouvert vers +Z. Coordonnées dans l'ouverture : (y, z), angle a compté depuis +Z vers +Y.
+// Le secondaire a un petit axe de 2ε unités (ε = obstruction, rapport des diamètres). Il doit couvrir le cône f/5
+// à sa hauteur : le foyer est à 230 mm de l'axe, ou plus près du tube pour un petit secondaire.
+const F_MM = 1000, D_MM = 200;
+const F = 10, RM = 1, RT = 1.25, XP = -4.6, TUBE_BACK = -5, TUBE_FRONT = 4.6, N_FD = F_MM / D_MM;
+const H_MAX = 2.3;                               // foyer à 230 mm de l'axe (porte-oculaire standard)
+const LARGEUR_BRANCHE = 0.5;                     // épaisseur réelle des branches de l'araignée (mm)
+const LAMBDA = 5.5e-4, ARCSEC = 206264.8;        // 550 nm (mm) · secondes d'arc par radian
+const LAMBDA_D = LAMBDA / D_MM * ARCSEC;         // λ/D = 0,567″
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+const fr = (v, n = 1) => v.toFixed(n).replace(".", ",");
+const pc = (v) => Math.round(100 * v);
+const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+const TYPIQUES = [
+  { id: "ob-25", label: "Dobson 25 %", v: 25 },
+  { id: "ob-29", label: "Newton 29 %", v: 29 },
+  { id: "ob-31", label: "Maksutov 31 %", v: 31 },
+  { id: "ob-34", label: "Schmidt-Cass. 34 %", v: 34 },
+];
+const ARAIGNEES = [
+  { id: "4", label: "4 branches" },
+  { id: "3", label: "3 branches" },
+  { id: "courbe", label: "Courbe" },
+  { id: "lame", label: "Lame" },
+];
+const st = { araignee: "4", cadrage: "anneaux" };
+
+const eps = () => S.state.obstruction / 100;
+const hFoyer = (e = eps()) => Math.min(H_MAX, 10 * e - 0.05);   // cône f/5 : diamètre h/5 au secondaire
+const xSec = (e = eps()) => XP + F - hFoyer(e);
+
+// ---------- Diffraction d'une ouverture annulaire (symétrie de révolution) ----------
+// jinc(v) = 2 J1(v) / v, tabulée une fois (J1 par son intégrale de Bessel)
+const VMAX = 60, DV = 0.004, JINC = new Float32Array(Math.ceil(VMAX / DV) + 2);
+for (let i = 0; i < JINC.length; i++) {
+  const v = i * DV;
+  if (v < 1e-9) { JINC[i] = 1; continue; }
+  let s = 0;
+  for (let k = 0; k < 200; k++) { const t = (k + 0.5) / 200 * Math.PI; s += Math.cos(t - v * Math.sin(t)); }
+  JINC[i] = 2 * (s / 200) / v;
+}
+const jinc = (v) => { if (v >= VMAX) return 2 * Math.sqrt(2 / (Math.PI * v)) * Math.cos(v - 0.75 * Math.PI) / v; const x = v / DV, i = Math.floor(x), f = x - i; return JINC[i] * (1 - f) + JINC[i + 1] * f; };
+const ampl = (v, e) => (e ? (jinc(v) - e * e * jinc(e * v)) / (1 - e * e) : jinc(v));
+/** Chiffres de la tache d'Airy pour l'obstruction e (à lumière reçue égale). */
+const cacheAiry = new Map();
+function airy(e) {
+  const cle = e.toFixed(3);
+  if (cacheAiry.has(cle)) return cacheAiry.get(cle);
+  const zeros = [];
+  for (let v = 1, a0 = ampl(v, e); v < 12 && zeros.length < 2; v += DV) {
+    const a1 = ampl(v + DV, e);
+    if (a0 * a1 <= 0) zeros.push(v + DV * a0 / (a0 - a1));
+    a0 = a1;
+  }
+  const total = 2 / (1 - e * e);                         // ∫ I v dv de 0 à l'infini
+  const ee = (r) => { let s = 0; for (let v = DV / 2; v < r; v += DV) s += ampl(v, e) ** 2 * v * DV; return s / total; };
+  const coeur = ee(zeros[0]), deux = ee(zeros[1]);
+  const res = { v1: zeros[0], coeur, anneau: deux - coeur, reste: 1 - deux, pic: 1 - e * e };
+  cacheAiry.set(cle, res);
+  return res;
+}
+const diamNoir = (e) => 2 * airy(e).v1 / Math.PI * LAMBDA_D;   // diamètre du premier anneau noir (″)
+
+// Fonction de transfert de modulation (contraste transmis) : recouvrement de deux anneaux décalés
+function recouvrement(R1, R2, s) {
+  if (s >= R1 + R2) return 0;
+  if (s <= Math.abs(R1 - R2)) return Math.PI * Math.min(R1, R2) ** 2;
+  const a = R1 * R1 * Math.acos((s * s + R1 * R1 - R2 * R2) / (2 * s * R1));
+  const b = R2 * R2 * Math.acos((s * s + R2 * R2 - R1 * R1) / (2 * s * R2));
+  const c = 0.5 * Math.sqrt((-s + R1 + R2) * (s + R1 - R2) * (s - R1 + R2) * (s + R1 + R2));
+  return a + b - c;
+}
+/** Contraste transmis à la fréquence nu (fraction de la coupure D/λ) pour l'obstruction e. */
+function ftm(nu, e) {
+  if (nu >= 1) return 0;
+  if (nu <= 0) return 1;
+  const s = 2 * nu;
+  const A = recouvrement(1, 1, s) - (e ? 2 * recouvrement(1, e, s) - recouvrement(e, e, s) : 0);
+  return A / (Math.PI * (1 - e * e));
+}
+/** Diamètre d'une lunette parfaite qui donne le même contraste pour des détails espacés de p secondes d'arc. */
+function diamEquivalent(e, p) {
+  const m = ftm(LAMBDA_D / p, e);
+  let a = 1e-6, b = 0.999999;
+  for (let k = 0; k < 50; k++) { const c = (a + b) / 2; if (ftm(c, 0) > m) a = c; else b = c; }
+  return D_MM * (LAMBDA_D / p) / ((a + b) / 2);
+}
+
+// ---------- Araignée : géométrie partagée par la 3D et le calcul de diffraction (unités, plan (y, z)) ----------
+const R_MOYEU = 0.15, R_ATTACHE = RT - 0.01;
+function arcCourbe(rho = 0.7) {
+  // cercle de rayon rho, centre à la distance c de l'axe : la branche tourne de 120° entre le moyeu et le tube
+  const balayage = (c) => {
+    const u = (r) => Math.max(-1, Math.min(1, (r * r - c * c - rho * rho) / (2 * c * rho)));
+    return { t0: Math.acos(u(R_ATTACHE)), t1: Math.acos(u(0.12)) };
+  };
+  let a = 0.3, b = 1.2;
+  for (let k = 0; k < 60; k++) { const c = (a + b) / 2, s = balayage(c); if (s.t1 - s.t0 > 2 * Math.PI / 3) a = c; else b = c; }
+  const c = (a + b) / 2;
+  return { c, rho, ...balayage(c) };
+}
+const ARC = arcCourbe();
+/** Branches de l'araignée : droites { type, a } ou arcs { type, C:[y,z], rho, t0, t1 } (angles depuis +Z vers +Y). */
+function branches(type = st.araignee) {
+  if (type === "4") return [0, 1, 2, 3].map((k) => ({ type: "droite", a: Math.PI / 4 + k * Math.PI / 2 }));
+  if (type === "3") return [0, 1, 2].map((k) => ({ type: "droite", a: k * 2 * Math.PI / 3 }));
+  if (type === "courbe") return [0, 1, 2].map((k) => {
+    const th = Math.PI / 2 + k * 2 * Math.PI / 3;
+    return { type: "arc", C: [ARC.c * Math.sin(th), ARC.c * Math.cos(th)], rho: ARC.rho, t0: th + ARC.t0, t1: th + ARC.t1 };
+  });
+  return [];
+}
+const angle01 = (t, t0, t1) => { const d = ((t - t0) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI); return d <= t1 - t0; };
+/** Distance signée (unités) d'un point (y, z) à l'axe d'une branche, ou null s'il n'est pas en face de la branche. */
+function distanceBranche(b, y, z) {
+  if (b.type === "droite") {
+    const le = y * Math.sin(b.a) + z * Math.cos(b.a);
+    return le > 0 ? y * Math.cos(b.a) - z * Math.sin(b.a) : null;
+  }
+  const qy = y - b.C[0], qz = z - b.C[1];
+  return angle01(Math.atan2(qy, qz), b.t0, b.t1) ? Math.hypot(qy, qz) - b.rho : null;
+}
+/** Part de la lumière reçue qui tombe sur les branches (et part dans les aigrettes ou le halo). */
+function partBranches(e, type = st.araignee) {
+  let lg = 0;
+  for (const b of branches(type)) {
+    if (b.type === "droite") lg += RM - e;
+    else for (let k = 0; k < 400; k++) {
+      const t = b.t0 + (k + 0.5) / 400 * (b.t1 - b.t0), y = b.C[0] + b.rho * Math.sin(t), z = b.C[1] + b.rho * Math.cos(t);
+      if (Math.hypot(y, z) >= e && Math.hypot(y, z) <= RM) lg += b.rho * (b.t1 - b.t0) / 400;
+    }
+  }
+  return lg * 100 * LARGEUR_BRANCHE / (Math.PI * 1e4 * (1 - e * e));
+}
+
+// ---------- Transformée de Fourier rapide 2D (base 2) ----------
+const plans = {};
+function planFFT(n) {
+  if (plans[n]) return plans[n];
+  const rev = new Uint32Array(n), bits = Math.log2(n), cos = new Float64Array(n / 2), sin = new Float64Array(n / 2);
+  for (let i = 0; i < n; i++) { let r = 0; for (let b = 0; b < bits; b++) r |= ((i >> b) & 1) << (bits - 1 - b); rev[i] = r; }
+  for (let k = 0; k < n / 2; k++) { cos[k] = Math.cos(2 * Math.PI * k / n); sin[k] = Math.sin(2 * Math.PI * k / n); }
+  return (plans[n] = { rev, cos, sin });
+}
+function fft1(re, im, inv) {
+  const n = re.length, { rev, cos, sin } = planFFT(n);
+  for (let i = 0; i < n; i++) { const j = rev[i]; if (j > i) { let t = re[i]; re[i] = re[j]; re[j] = t; t = im[i]; im[i] = im[j]; im[j] = t; } }
+  for (let size = 2; size <= n; size *= 2) {
+    const half = size / 2, pas = n / size;
+    for (let i = 0; i < n; i += size) for (let j = 0; j < half; j++) {
+      const wr = cos[j * pas], wi = inv ? sin[j * pas] : -sin[j * pas], a = i + j, b = a + half;
+      const tr = re[b] * wr - im[b] * wi, ti = re[b] * wi + im[b] * wr;
+      re[b] = re[a] - tr; im[b] = im[a] - ti; re[a] += tr; im[a] += ti;
+    }
+  }
+}
+function fft2(re, im, n, inv = false) {
+  const r = new Float64Array(n), i = new Float64Array(n);
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) { r[x] = re[y * n + x]; i[x] = im[y * n + x]; }
+    fft1(r, i, inv);
+    for (let x = 0; x < n; x++) { re[y * n + x] = r[x]; im[y * n + x] = i[x]; }
+  }
+  for (let x = 0; x < n; x++) {
+    for (let y = 0; y < n; y++) { r[y] = re[y * n + x]; i[y] = im[y * n + x]; }
+    fft1(r, i, inv);
+    for (let y = 0; y < n; y++) { re[y * n + x] = r[y]; im[y * n + x] = i[y]; }
+  }
+  if (inv) { const k = 1 / (n * n); for (let q = 0; q < n * n; q++) { re[q] *= k; im[q] *= k; } }
+}
+/** Transmission de l'ouverture sur une grille n × n (dp pixels pour 200 mm), branches comprises (couverture partielle des pixels). */
+function grilleOuverture(n, dp, e, type) {
+  const px = 2 / dp, T = new Float64Array(n * n), bs = branches(type), w = LARGEUR_BRANCHE / 100 / px;
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const y = (j + 0.5 - n / 2) * px, z = (i + 0.5 - n / 2) * px, r = Math.hypot(y, z);
+    if (r > RM + px) continue;
+    let t;
+    if (Math.abs(r - RM) < px || Math.abs(r - e) < px) {        // pixel à cheval sur un bord : 4 × 4 sous-points
+      t = 0;
+      for (let a = 0; a < 4; a++) for (let b = 0; b < 4; b++) {
+        const rr = Math.hypot(y + ((a + 0.5) / 4 - 0.5) * px, z + ((b + 0.5) / 4 - 0.5) * px);
+        if (rr <= RM && rr >= e) t += 1 / 16;
+      }
+    } else t = r < RM && r > e ? 1 : 0;
+    if (!t) continue;
+    let cache = 0;
+    for (const b of bs) {
+      const d = distanceBranche(b, y, z);
+      if (d === null) continue;
+      // pixel assimilé à un disque d'aire 1 : la branche (fine) y couvre w × la corde de son axe, quelle que soit son orientation
+      const u = d / px, corde = u * u < 1 / Math.PI ? 2 * Math.sqrt(1 / Math.PI - u * u) : 0;
+      cache += w * corde;
+    }
+    T[j * n + i] = t * Math.max(0, 1 - cache);
+  }
+  return T;
+}
+/** Image d'une étoile ponctuelle (|TF de l'ouverture|²), normalisée à une lumière totale de 1, origine en (0, 0). */
+function tacheEtoile(n, dp, e, type) {
+  const re = grilleOuverture(n, dp, e, type), im = new Float64Array(n * n);
+  fft2(re, im, n);
+  let s = 0;
+  for (let q = 0; q < n * n; q++) { re[q] = re[q] * re[q] + im[q] * im[q]; s += re[q]; }
+  for (let q = 0; q < n * n; q++) re[q] /= s;
+  return re;
+}
+
+const S = createSchema({
+  surtitre: "Support de formation · Optique",
+  titre: "Obstruction centrale",
+  sousTitre: "Exemple : Newton 200/1000 · f/5",
+  distanceMin: 0.8,
+  commandes: [
+    { type: "curseur", id: "obstruction", label: "Obstruction", min: 18, max: 50, pas: 1, valeur: 29,
+      format: (v) => `${v} % · Ø ${2 * v} mm`, onInput: () => majGeometrie() },
+    { type: "raccourcis", id: "typiques", label: "Obstruction typique",
+      boutons: TYPIQUES.map((t) => ({ id: t.id, label: t.label, onClick: () => S.regler("obstruction", t.v) })) },
+    { type: "raccourcis", id: "araignee", label: "Araignée",
+      boutons: ARAIGNEES.map((a) => ({ id: "ar-" + a.id, label: a.label, onClick: () => { st.araignee = a.id; st.cadrage = "aigrettes"; majGeometrie(); } })) },
+    { type: "raccourcis", id: "cadrage", label: "Étoile au foyer",
+      boutons: [["anneaux", "Anneaux (7″)"], ["aigrettes", "Aigrettes (2′)"]].map(([id, label]) => ({ id: "ca-" + id, label, onClick: () => { st.cadrage = id; saleEtoile = true; } })) },
+    { type: "curseur", id: "seeing", label: "Turbulence (seeing)", min: 0, max: 3, pas: 0.1, valeur: 0.5, retour: "Instant de calme (0,5″)",
+      format: (v) => (v === 0 ? "aucune" : `${fr(v)}″`), onInput: () => { saleJupiter = true; derniereModif = performance.now(); if (st.cadrage === "aigrettes") saleEtoile = true; } },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [13.5, 7.6, 17], cible: [2.4, 0.5, 0] },
+    { id: "entree", label: "Entrée du tube", pos: [TUBE_FRONT + 9.5, 0.9, 1.6], cible: [0, 0, 0] },
+    { id: "coupe", label: "Coupe", pos: [0.2, 1.0, 21], cible: [0, 0.4, 0] },
+    { id: "secondaire", label: "Secondaire", pos: () => [xSec() + 2.4, 2.6, 4.6], cible: () => [xSec() + 0.2, 0.7, 0] },
+  ],
+  apercu: [{ titre: "L'étoile au foyer" }, { titre: "Le contraste des détails" }],
+  intro: () => {
+    const e = eps(), a0 = airy(0), a = airy(e), d = D_MM * e;
+    return `
+    <div class="eyebrow">Ce que cache le secondaire</div>
+    ${legende([
+      { couleur: SEG[0], texte: `Le secondaire arrête la lumière qui arrive au centre du tube. Il cache ${pc(e)} % du diamètre, mais seulement ${fr(100 * e * e)} % de la surface : à peine ${fr(-2.5 * Math.log10(1 - e * e), 2)} magnitude de perdue.` },
+      { couleur: SEG[1], texte: `L'ouverture devient un anneau, qui diffracte autrement qu'un disque plein. Au foyer, le disque central d'une étoile garde ${pc(a.coeur)} % de la lumière au lieu de ${pc(a0.coeur)} % : le reste passe dans les anneaux.` },
+      { couleur: SEG[2], texte: `Ces anneaux plus brillants étalent la lumière autour de chaque détail. Sur les planètes, le contraste des détails moyens et grands est celui d'une lunette de D − d = ${Math.round(D_MM - d)} mm (diamètre du miroir moins celui du secondaire).` },
+      { couleur: SEG[3], texte: "Les branches de l'araignée diffractent aussi un peu de lumière : ce sont les aigrettes autour des étoiles brillantes." },
+    ])}
+    <p class="spec">Le pouvoir séparateur ne baisse pas : le disque central rétrécit même un peu (${fr(diamNoir(e), 2)}″ au lieu de ${fr(diamNoir(0), 2)}″) et les détails les plus fins gardent la finesse des ${D_MM} mm. Seule exception : près d'une étoile brillante, le 1er anneau plus lumineux peut cacher un compagnon faible.</p>
+    <p>Faites varier l'obstruction, changez d'araignée ou de turbulence, et comparez les encarts à une lunette parfaite du même diamètre.</p>`;
+  },
+});
+
+// ---------- Tube (en coupe, ouvert vers +Z) ----------
+const tubeLen = TUBE_FRONT - TUBE_BACK, tubeMid = (TUBE_FRONT + TUBE_BACK) / 2;
+const demiCyl = (r) => axeX(new THREE.CylinderGeometry(r, r, tubeLen, 72, 1, true, Math.PI / 2, Math.PI));
+const tube = S.part("tube", "Tube optique", {
+  ancre: [-1.5, -RT - 0.05, -0.3],
+  texte: "Il tient les deux miroirs alignés. Il est coupé ici pour montrer le faisceau : la lumière entre par l'avant du tube, sauf au centre, où le miroir secondaire fait écran.",
+  chiffres: "Newton 200/1000 · f/5 · tube de ≈ 1 m",
+});
+S.add(tube, mesh(demiCyl(RT), M.peinture(), tubeMid));
+S.add(tube, mesh(demiCyl(RT - 0.015), M.flocage(), tubeMid));
+
+// ---------- Miroir primaire (paraboloïde : flèche = r²/4F) ----------
+const primaire = S.part("primaire", "Miroir primaire", {
+  ancre: [XP - 0.1, RM + 0.12, 0],
+  texte: "Il collecte la lumière et la renvoie vers le secondaire. Son centre ne reçoit rien : il est dans l'ombre du secondaire (cercle en pointillés). Le miroir n'y est pour rien : c'est l'ouverture du télescope qui devient un anneau.",
+  chiffres: "",
+});
+{
+  const pts = [], T = 0.2;
+  for (let i = 0; i <= 24; i++) { const r = (i / 24) * RM; pts.push(new THREE.Vector2(r, r * r / (4 * F))); }
+  pts.push(new THREE.Vector2(RM, -T), new THREE.Vector2(0.001, -T));
+  const g = new THREE.LatheGeometry(pts, 96);
+  g.rotateZ(-Math.PI / 2);
+  S.add(primaire, mesh(g, M.miroir(), XP)).material.side = THREE.DoubleSide;
+  S.add(primaire, mesh(axeX(new THREE.CylinderGeometry(RM + 0.06, RM + 0.06, 0.1, 72)), M.noir(), XP - T - 0.05));
+}
+
+// ---------- Miroir secondaire et son support ----------
+const secondaire = S.part("secondaire", "Miroir secondaire", {
+  ancre: [0, 0, 0],
+  texte: "Petit miroir plan à 45° qui renvoie la lumière vers l'oculaire. Il doit intercepter tout le cône de lumière, d'autant plus large que le foyer est loin de l'axe du tube. Son petit axe, rapporté au diamètre du primaire, donne l'obstruction.",
+  chiffres: "",
+});
+const araignee = S.part("araignee", "Araignée", { ancre: [0, 0, 0], texte: "", chiffres: "" });
+const lame = S.part("lame", "Lame de fermeture", {
+  ancre: [TUBE_FRONT + 0.05, RT + 0.1, 0.3],
+  texte: "Une lame de verre ferme le tube et porte le secondaire, comme sur les Schmidt-Newton, Schmidt-Cassegrain et Maksutov. Sans branche, il n'y a plus d'aigrettes. L'obstruction centrale, elle, reste la même.",
+  chiffres: "Lame de 250 mm · aucune aigrette · obstruction inchangée",
+});
+const TEXTES_ARAIGNEE = {
+  "4": "Quatre branches fines tiennent le secondaire. Chaque branche diffracte un peu de lumière perpendiculairement à elle-même. Deux branches alignées donnent la même ligne : 4 branches en croix font 4 aigrettes autour des étoiles brillantes.",
+  "3": "Trois branches à 120° tiennent le secondaire. Aucune n'est alignée avec une autre : chacune donne sa propre ligne de diffraction, de part et d'autre de l'étoile, d'où 6 aigrettes.",
+  courbe: "Des branches en arc de cercle tiennent le secondaire. Leur diffraction s'étale dans toutes les directions : plus d'aigrettes, mais un faible halo autour des étoiles brillantes. La lumière diffractée n'est pas supprimée : elle est répartie autrement.",
+};
+
+function construireSecondaire() {
+  const e = eps(), xs = xSec(), h = hFoyer(), lameOn = st.araignee === "lame";
+  const xMoyeu = xs + e + 0.25;
+  S.viderElement(secondaire); S.viderElement(araignee); S.viderElement(lame);
+  // miroir elliptique : petit axe 2e, grand axe 2e√2, incliné à 45° (plan x − xs = y)
+  const g = new THREE.CylinderGeometry(e, e, 0.05, 64);
+  g.rotateX(Math.PI / 2); g.scale(Math.SQRT2, 1, 1);
+  const n = new THREE.Vector3(-1, 1, 0).normalize(), ax = new THREE.Vector3(1, 1, 0).normalize();
+  const m = S.add(secondaire, mesh(g, M.miroir(), xs));
+  m.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(ax, new THREE.Vector3().crossVectors(n, ax), n));
+  const xFin = lameOn ? TUBE_FRONT - 0.05 : xMoyeu;
+  S.add(secondaire, mesh(axeX(new THREE.CylinderGeometry(0.09, 0.09, xFin - xs - 0.05, 24)), M.noir(), (xs + 0.05 + xFin) / 2));
+  secondaire.ancre.set(xs - 0.15, -e - 0.2, 0.2);
+  const d = D_MM * e, champ = (d - (h * 100) / N_FD) * F_MM / (F_MM - h * 100);   // (m F − D h) / (F − h)
+  secondaire.chiffres = `Petit axe ${Math.round(d)} mm · obstruction ${pc(e)} % du diamètre, ${fr(100 * e * e)} % de la surface · foyer à ${Math.round(h * 100)} mm de l'axe · champ de pleine lumière ≈ ${Math.max(0, Math.round(champ))} mm`;
+  araignee.group.visible = !lameOn; lame.group.visible = lameOn;
+  if (S.state.selected === (lameOn ? "araignee" : "lame")) S.select(lameOn ? "lame" : "araignee");
+  if (lameOn) {
+    const verre = M.verre(); verre.opacity = 0.28; verre.depthWrite = false;
+    S.add(lame, mesh(axeX(new THREE.CylinderGeometry(RT - 0.02, RT - 0.02, 0.04, 72)), verre, TUBE_FRONT - 0.05));
+    return;
+  }
+  // araignée : moyeu et branches (dessinées à 1,2 mm pour rester visibles)
+  S.add(araignee, mesh(axeX(new THREE.CylinderGeometry(R_MOYEU, R_MOYEU, 0.16, 24)), M.noir(), xMoyeu));
+  for (const b of branches()) {
+    if (b.type === "droite") {
+      const len = R_ATTACHE - R_MOYEU;
+      const v = S.add(araignee, mesh(new THREE.BoxGeometry(0.12, len, 0.012), M.noir(), xMoyeu));
+      v.rotation.x = Math.PI / 2 - b.a;
+      v.position.y = Math.sin(b.a) * (R_MOYEU + len / 2);
+      v.position.z = Math.cos(b.a) * (R_MOYEU + len / 2);
+    } else {
+      // bande courbe dans le plan (u, v) = (−z, y), extrudée le long de X
+      const forme = new THREE.Shape(), w = 0.006, P = (r, t) => [-(b.C[1] + r * Math.cos(t)), b.C[0] + r * Math.sin(t)];
+      for (let k = 0; k <= 40; k++) { const [u, v] = P(b.rho + w, b.t0 + k / 40 * (b.t1 - b.t0)); k ? forme.lineTo(u, v) : forme.moveTo(u, v); }
+      for (let k = 40; k >= 0; k--) { const [u, v] = P(b.rho - w, b.t0 + k / 40 * (b.t1 - b.t0)); forme.lineTo(u, v); }
+      const geo = new THREE.ExtrudeGeometry(forme, { depth: 0.12, bevelEnabled: false });
+      geo.rotateY(Math.PI / 2);
+      S.add(araignee, mesh(geo, M.noir(), xMoyeu - 0.06));
+    }
+  }
+  const b0 = branches()[st.araignee === "3" ? 1 : 0];
+  if (b0?.type === "arc") { const t = (b0.t0 + b0.t1) / 2; araignee.ancre.set(xMoyeu + 0.1, b0.C[0] + b0.rho * Math.sin(t), b0.C[1] + b0.rho * Math.cos(t)); }
+  if (b0?.type === "droite") araignee.ancre.set(xMoyeu + 0.1, Math.sin(b0.a) * 0.95, Math.cos(b0.a) * 0.95);
+  araignee.texte = TEXTES_ARAIGNEE[st.araignee];
+  const nb = { "4": "4 aigrettes", "3": "6 aigrettes", courbe: "pas d'aigrettes, halo diffus" }[st.araignee];
+  araignee.chiffres = `${branches().length} branches de ${fr(LARGEUR_BRANCHE)} mm · ${fr(100 * partBranches(e), 2)} % de la lumière diffractée · ${nb}`;
+}
+
+// ---------- Ombre du secondaire ----------
+const ombre = S.part("ombre", "Ombre du secondaire", {
+  ancre: [0, 0, 0],
+  texte: "Le secondaire arrête la lumière qui arrive au centre du tube, jusqu'au miroir primaire. La perte de lumière est faible, car le centre ne pèse pas lourd dans la surface. L'effet important est ailleurs : l'ouverture devient un anneau, et un anneau diffracte la lumière autrement qu'un disque plein.",
+  chiffres: "",
+});
+const ouverture = S.part("ouverture", "Ouverture utile", {
+  ancre: [TUBE_FRONT + 0.05, -0.75, 0.7],
+  texte: "La surface qui reçoit vraiment la lumière : un anneau entre le secondaire et le bord du miroir. Sa surface fixe la quantité de lumière captée. Sa forme fixe l'image d'une étoile au foyer, et donc le contraste.",
+  chiffres: "",
+});
+function construireOmbre() {
+  const e = eps(), xs = xSec();
+  S.viderElement(ombre); S.viderElement(ouverture);
+  const x0 = XP + e * e / (4 * F) + 0.01;
+  // l'ombre entoure le secondaire et l'araignée : elle ne doit pas intercepter les clics (son étiquette ouvre sa fiche)
+  S.add(ombre, troncCone(e, e, x0, TUBE_FRONT + 2.4, 0x8a99ad, 0.07, 0.45)).traverse((o) => { if (o.isMesh) o.raycast = () => {}; });
+  // cercle de l'ombre sur le primaire
+  const pts = [];
+  for (let k = 0; k <= 96; k++) { const a = k / 96 * 2 * Math.PI; pts.push(new THREE.Vector3(x0 + 0.005, e * Math.sin(a), e * Math.cos(a))); }
+  const cercle = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineDashedMaterial({ color: 0xc4d0e0, dashSize: 0.06, gapSize: 0.05, transparent: true, opacity: 0.9 }));
+  cercle.computeLineDistances();
+  ombre.group.add(cercle);
+  ombre.ancre.set((x0 + xs) / 2 - 1.2, e + 0.08, 0.15);
+  ombre.chiffres = `Cercle de ${Math.round(D_MM * e)} mm · ${fr(100 * e * e)} % de la surface · perte de ${fr(-2.5 * Math.log10(1 - e * e), 2)} magnitude`;
+  primaire.chiffres = `D = ${D_MM} mm · F = ${F_MM} mm · zone dans l'ombre : Ø ${Math.round(D_MM * e)} mm, ${fr(100 * e * e)} % de la surface`;
+  const anneau = new THREE.RingGeometry(e, RM, 72, 1);
+  anneau.rotateY(Math.PI / 2);
+  S.add(ouverture, mesh(anneau, M.lumineux(COULEURS.etoile, 0.07), TUBE_FRONT + 0.02)).raycast = () => {};   // laisse passer les clics vers l'araignée
+  const surf = Math.PI * (1e4 - (100 * e) ** 2) / 100;   // cm²
+  ouverture.chiffres = `Anneau de ${Math.round(D_MM * e)} à ${D_MM} mm · ${Math.round(surf)} cm² au lieu de ${Math.round(Math.PI * 100)} cm² · autant de lumière qu'un miroir plein de ${Math.round(D_MM * Math.sqrt(1 - e * e))} mm`;
+}
+
+// ---------- Porte-oculaire et oculaire (en coupe, hauteur selon la position du foyer) ----------
+const demiTube = (r, hh) => new THREE.CylinderGeometry(r, r, hh, 48, 1, true, Math.PI / 2, Math.PI);
+const porte = S.part("porte", "Porte-oculaire", {
+  ancre: [0, 0, 0],
+  texte: "Il tient l'oculaire face au secondaire, et le foyer doit tomber juste à son entrée. Plus le foyer est loin de l'axe du tube, plus le cône de lumière est large à la hauteur du secondaire, et plus celui-ci doit être grand. Un porte-oculaire « bas profil » permet un secondaire plus petit.",
+  chiffres: "",
+});
+function construirePorte() {
+  const xs = xSec(), h = hFoyer();
+  S.viderElement(porte);
+  const cyl = (r, hh, y, mat) => { const m = S.add(porte, mesh(demiTube(r, hh), mat, xs, y, 0)); m.material.side = THREE.DoubleSide; return m; };
+  cyl(0.36, 0.06, RT + 0.03, M.noir());                                 // embase
+  const haut = Math.max(RT + 0.12, h - 0.06);
+  cyl(0.24, haut - RT, (RT + haut) / 2, M.noir());                     // tube de tirage
+  cyl(0.159, 0.32, h + 0.12, M.alu());                                  // coulant 31,75 mm de l'oculaire
+  cyl(0.21, 0.3, h + 0.43, M.noir());                                   // corps de l'oculaire
+  cyl(0.2, 0.05, h + 0.6, M.caoutchouc());                              // bonnette
+  porte.ancre.set(xs - 0.45, Math.max(RT + 0.3, h - 0.2), 0);
+  porte.chiffres = `Foyer à ${Math.round(h * 100)} mm de l'axe · cône de ${Math.round(h * 100 / N_FD)} mm de diamètre à la hauteur du secondaire (f/${N_FD})`;
+}
+
+// ---------- Trajets lumineux ----------
+const rayons = faisceau(0.5, 0.12, 96);
+const arretes = faisceau(0.3, 0.1, 24);
+S.scene.add(rayons.group, arretes.group);
+const pointFoyer = halo(COULEURS.orange, 0.14); S.scene.add(pointFoyer);
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+function poserRayons() {
+  const e = eps(), xs = xSec(), h = hFoyer(), foyer = V(xs, h, 0), xAv = TUBE_FRONT + 2.4;
+  const entrees = [];
+  for (let k = 0; k < 6; k++) { const a = Math.PI / 2 + k * Math.PI / 3; entrees.push([0.9 * Math.sin(a), 0.9 * Math.cos(a)]); }
+  const rm = (e + RM) / 2;
+  for (const deg of [90, 270, 165, 345]) { const a = deg * Math.PI / 180; entrees.push([rm * Math.sin(a), rm * Math.cos(a)]); }
+  const liste = [];
+  for (const [y, z] of entrees) {
+    const P0 = V(xAv, y, z), P1 = V(XP + (y * y + z * z) / (4 * F), y, z);
+    const d = V(XP + F, 0, 0).sub(P1), t = (xs - P1.x + P1.y) / (d.x - d.y);
+    const P2 = P1.clone().addScaledVector(d, t), dir = foyer.clone().sub(P2);
+    const P3 = foyer.clone().addScaledVector(dir, 0.32 / dir.y);
+    liste.push({ pts: [P0, P1, P2, foyer, P3], cols: SEG });
+  }
+  rayons.poser(liste);
+  // rayons arrêtés par le dos du secondaire (ou par le moyeu de l'araignée)
+  const xMoyeu = xs + e + 0.25, bloques = [];
+  for (const [y, z] of [[0.6 * e, 0], [-0.6 * e, 0], [0, 0.6 * e]]) {
+    const r = Math.hypot(y, z), fin = st.araignee !== "lame" && r < R_MOYEU ? xMoyeu + 0.08 : xs + y;
+    bloques.push({ pts: [V(xAv, y, z), V(fin, y, z)], cols: [SEG[0]] });
+  }
+  arretes.poser(bloques);
+  pointFoyer.position.copy(foyer);
+}
+S.label("Lumière d'une étoile", () => V(TUBE_FRONT + 2.0, RM + 0.1, 0), { lumiere: true, visible: () => S.state.lumiere });
+S.label("Foyer", () => V(xSec() - 0.42, hFoyer() + 0.05, 0), { lumiere: true, visible: () => S.state.lumiere });
+
+// ---------- Encart 1 : l'étoile au foyer (lunette parfaite | ce télescope) ----------
+// « Anneaux » : |TF de l'ouverture|² sur une grille de 256 px, 24 px pour les 200 mm (0,053″ par pixel) ; on montre
+// les 128 px du centre (6,8″), sans turbulence, en échelle logarithmique.
+// « Aigrettes » : champ de 2′ (0,75″ par pixel). Pour des branches de 0,5 mm, les aigrettes ne dominent le halo des
+// anneaux qu'au-delà de ≈ 15″ : trop loin pour la grille. L'image est donc calculée directement : halo d'Airy de
+// l'ouverture annulaire, flouté par la turbulence (gaussienne, sans les ailes réelles de la turbulence), plus la diffraction de chaque branche. Une branche droite (largeur w,
+// longueur L dans l'ouverture d'aire A) donne, perpendiculairement à elle, une ligne d'éclat (wL/A)² × λ/L × sinc²(πwθ/λ)
+// une fois intégrée en travers ; la turbulence lui donne sa largeur. Une branche courbe étale la même lumière sur
+// toutes les directions. Éclats rapportés au pic d'une lunette parfaite de même diamètre, à lumière égale.
+const NE = 256, CROP_A = 128, K_A = 1e3;
+const CHAMP_G = 120, NG = 160, PX_G = CHAMP_G / NG;
+const anneauxLunette = tacheEtoile(NE, 24, 0, "lame");
+function imageAnneaux(I) {
+  const cv = document.createElement("canvas"); cv.width = cv.height = CROP_A;
+  const ctx = cv.getContext("2d"), img = ctx.createImageData(CROP_A, CROP_A), L = Math.log(1 + K_A);
+  for (let j = 0; j < CROP_A; j++) for (let i = 0; i < CROP_A; i++) {
+    const v = Math.min(1, Math.log(1 + K_A * I[((j - CROP_A / 2 + NE) % NE) * NE + (i - CROP_A / 2 + NE) % NE] / anneauxLunette[0]) / L);
+    peindre(img, j * CROP_A + i, v);
+  }
+  ctx.putImageData(img, 0, 0);
+  return cv;
+}
+const peindre = (img, k, v) => { img.data[4 * k] = 255 * v; img.data[4 * k + 1] = 244 * v; img.data[4 * k + 2] = 214 * v; img.data[4 * k + 3] = 255; };
+// I0(x) e^(−x) (Abramowitz et Stegun 9.8.1 et 9.8.2)
+function i0e(x) {
+  if (x < 3.75) { const t = (x / 3.75) ** 2; return Math.exp(-x) * (1 + t * (3.5156229 + t * (3.0899424 + t * (1.2067492 + t * (0.2659732 + t * (0.0360768 + t * 0.0045813)))))); }
+  const t = 3.75 / x;
+  return (0.39894228 + t * (0.01328592 + t * (0.00225319 + t * (-0.00157565 + t * (0.00916281 + t * (-0.02057706 + t * (0.02635537 + t * (-0.01647633 + t * 0.00392377)))))))) / Math.sqrt(x);
+}
+/** Profil radial du halo (rapporté au pic d'une lunette), flouté par une gaussienne d'écart-type sig (″). */
+function profilHalo(e, sig) {
+  const dr = 0.05, n = Math.ceil(CHAMP_G * 0.75 / dr), I = (r) => (1 - e * e) * ampl(Math.PI * r / LAMBDA_D, e) ** 2, out = new Float64Array(n);
+  const h = Math.min(0.02, sig / 6);
+  for (let k = 0; k < n; k++) {
+    const r = k * dr;
+    let s = 0;
+    for (let rho = Math.max(0, r - 6 * sig) + h / 2; rho < r + 6 * sig; rho += h) {
+      s += I(rho) * rho / (sig * sig) * Math.exp(-((r - rho) ** 2) / (2 * sig * sig)) * i0e(r * rho / (sig * sig)) * h;
+    }
+    out[k] = s;
+  }
+  return (r) => { const x = r / dr, k = Math.floor(x), f = x - k; return k + 1 < n ? out[k] * (1 - f) + out[k + 1] * f : out[n - 1]; };
+}
+const sinc2 = (x) => (Math.abs(x) < 1e-6 ? 1 : (Math.sin(x) / x) ** 2);
+function imageAigrettes(e, type) {
+  const sigT = S.state.seeing / 2.355, sig = Math.hypot(sigT, 0.35 * PX_G);   // turbulence, et moyenne sur le pixel
+  const profil = profilHalo(e, sig), A = Math.PI * 1e4 * (1 - e * e), w = LARGEUR_BRANCHE, k = Math.PI * w / (LAMBDA * ARCSEC);
+  const lignes = new Map();          // direction de l'aigrette (mod 180°) → éclat intégré en travers, largeur
+  let courbe = 0;
+  if (type === "4" || type === "3") {
+    const L = 100 * (RM - e), lam = LAMBDA / L * ARCSEC, Lam = (w * L / A) ** 2 * lam * (1 - e * e);
+    for (const b of branches(type)) {
+      const phi = ((b.a + Math.PI / 2) % Math.PI + Math.PI) % Math.PI, cle = phi.toFixed(4);
+      const s = Math.hypot(sigT, 0.376 * lam, 0.35 * PX_G);
+      lignes.set(cle, { phi, Lam: (lignes.get(cle)?.Lam || 0) + Lam, s });
+    }
+  } else if (type === "courbe") {
+    const Lc = partBranches(e, type) * A / w;     // longueur totale des branches dans l'ouverture (mm)
+    courbe = w * w * Lc * (LAMBDA * ARCSEC) / (A * A) * (1 - e * e) / Math.PI;   // éclat × r (″)
+  }
+  const cv = document.createElement("canvas"); cv.width = cv.height = NG;
+  const ctx = cv.getContext("2d"), img = ctx.createImageData(NG, NG), I_MIN = 1e-8, DEC = 4;
+  for (let j = 0; j < NG; j++) for (let i = 0; i < NG; i++) {
+    const X = (i + 0.5 - NG / 2) * PX_G, Y = (NG / 2 - j - 0.5) * PX_G, r = Math.hypot(X, Y);
+    let I = profil(r);
+    for (const { phi, Lam, s } of lignes.values()) {
+      const dx = Math.cos(phi), dy = Math.sin(phi), le = X * dx + Y * dy, tr = -X * dy + Y * dx;
+      I += Lam * sinc2(k * le) * Math.exp(-tr * tr / (2 * s * s)) / (s * Math.sqrt(2 * Math.PI));
+    }
+    if (courbe) I += courbe * sinc2(k * r) / Math.max(r, 2 * PX_G);
+    peindre(img, j * NG + i, clamp01(Math.log10(I / I_MIN) / DEC) ** 1.5);
+  }
+  ctx.putImageData(img, 0, 0);
+  return cv;
+}
+// la lunette n'est recalculée que si le cadrage ou la turbulence (aigrettes) changent
+let cvEtoileLunette = null, cvEtoileTelescope = null, cleLunette = "";
+function calculerEtoile() {
+  const ag = st.cadrage === "aigrettes", cle = ag ? "a" + S.state.seeing : "n";
+  if (cle !== cleLunette) { cleLunette = cle; cvEtoileLunette = ag ? imageAigrettes(0, "lame") : imageAnneaux(anneauxLunette); }
+  cvEtoileTelescope = ag ? imageAigrettes(eps(), st.araignee) : imageAnneaux(tacheEtoile(NE, 24, eps(), st.araignee));
+}
+
+function disque(ctx, image, x, y, s) {
+  ctx.save();
+  ctx.beginPath(); ctx.arc(x + s / 2, y + s / 2, s / 2 - 1, 0, 2 * Math.PI); ctx.clip();
+  ctx.fillStyle = "#000"; ctx.fillRect(x, y, s, s);
+  if (image) { ctx.imageSmoothingEnabled = true; ctx.drawImage(image, x, y, s, s); }
+  ctx.restore();
+  ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(x + s / 2, y + s / 2, s / 2 - 1, 0, 2 * Math.PI); ctx.stroke();
+}
+function preparer(ap, H) {
+  const cv = ap.canvas, W = cv.clientWidth, dpr = Math.min(devicePixelRatio, 2);
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  return ctx;
+}
+const titresDisques = (petit) => (petit ? ["Lunette", `Newton ${S.state.obstruction} %`] : ["Lunette 200 mm", `Ce Newton · ${S.state.obstruction} %`]);
+function dessinerEtoile() {
+  const ap = S.apercus[0], W = ap.canvas.clientWidth;
+  if (!W) return;
+  const gap = 10, s = Math.floor((W - gap) / 2), petit = W < 200;
+  const hBar = petit ? 10 : 14, yBar = s + 22, H = yBar + 2 * (hBar + 6) + (petit ? 2 : 18);
+  const ctx = preparer(ap, H);
+  disque(ctx, cvEtoileLunette, 0, 0, s);
+  disque(ctx, cvEtoileTelescope, s + gap, 0, s);
+  ctx.font = `${petit ? 9.5 : 11}px Arial`; ctx.fillStyle = "#c4d0e0"; ctx.textAlign = "center";
+  titresDisques(petit).forEach((t, k) => ctx.fillText(t, k * (s + gap) + s / 2, s + 15));
+  // barres : part de la lumière dans le disque central, le premier anneau, le reste
+  const e = eps(), lignes = [airy(0), airy(e)], br = partBranches(e), couleurs = [COULEURS.ambre, COULEURS.orange, COULEURS.corail].map(css);
+  lignes.forEach((a, k) => {
+    const y = yBar + k * (hBar + 6), f = k ? 1 - br : 1, parts = [a.coeur * f, a.anneau * f, a.reste * f + (k ? br : 0)];
+    let x = 0;
+    parts.forEach((p, c) => {
+      const w = p * W;
+      ctx.fillStyle = couleurs[c]; ctx.globalAlpha = 0.85; ctx.fillRect(x, y, Math.max(0, w - 1), hBar); ctx.globalAlpha = 1;
+      if (!petit && w > 30) { ctx.fillStyle = "#070b14"; ctx.font = "bold 10px Arial"; ctx.fillText(`${pc(p)} %`, x + w / 2, y + hBar - 3.5); }
+      x += w;
+    });
+  });
+  if (!petit) {
+    ctx.font = "10.5px Arial"; ctx.textAlign = "left";
+    let noms = ["Disque central", "1er anneau", st.araignee === "lame" ? "Autres anneaux" : st.araignee === "courbe" ? "Autres anneaux et halo" : "Autres anneaux et aigrettes"];
+    if (noms.reduce((x, t) => x + 23 + ctx.measureText(t).width, 0) > W) noms = ["Centre", "1er anneau", "Le reste"];
+    noms.map((t, c) => [t, c]).reduce((x, [t, c]) => {
+      ctx.fillStyle = couleurs[c]; ctx.fillRect(x, H - 9, 8, 8);
+      ctx.fillStyle = "#8a99ad"; ctx.fillText(t, x + 11, H - 1.5);
+      return x + 15 + ctx.measureText(t).width + 8;
+    }, 0);
+  }
+  ap.legende.innerHTML = legendeEtoile();
+}
+function legendeEtoile(e = eps(), type = st.araignee, cadrage = st.cadrage) {
+  const a0 = airy(0), a = airy(e), br = partBranches(e, type);
+  const fin = type === "lame" ? "pas d'aigrettes (lame de fermeture)" : type === "courbe" ? `halo des branches courbes ${fr(100 * br, 1)} %` : `aigrettes ${fr(100 * br, 1)} %`;
+  return `<h2>Disque central : ${pc(a0.coeur)} % → ${pc(a.coeur * (1 - br))} % de la lumière</h2>
+    <p class="spec">1er anneau ${pc(a0.anneau)} % → ${pc(a.anneau * (1 - br))} % · pic central ×${fr(a.pic, 2)} · anneau noir ${fr(diamNoir(0), 2)}″ → ${fr(diamNoir(e), 2)}″ · ${fin}</p>
+    <p>${cadrage === "aigrettes" ? "Champ de 2′ en échelle très étirée, comme une étoile brillante, avec la turbulence choisie : loin de l'étoile, les aigrettes dépassent le halo des anneaux." : "Champ de 7″ en échelle logarithmique : le disque central et ses premiers anneaux."} À lumière égale${cadrage === "aigrettes" ? "" : ", sans turbulence"}. À gauche, une lunette parfaite du même diamètre.</p>`;
+}
+
+// ---------- Encart 2 : Jupiter et le contraste des détails ----------
+// Jupiter (46″ à l'équateur) sur une grille de 256 px de 0,25″ ; tache calculée sur la même grille (113 px pour 200 mm).
+const NJ = 256, PX_J = 0.25, DPJ = NJ * PX_J / LAMBDA_D;
+const objetJ = (() => {
+  const r = alea(11), Re = 23, Rp = 21.5, latY = (l) => Rp * Math.sin(l * Math.PI / 180);
+  const ondes = [0, 1, 2, 3, 4, 5].map(() => [r() * 6.28, 0.25 + r() * 0.5]);
+  const onde = (x, k) => 0.9 * Math.sin(x * ondes[k][1] + ondes[k][0]) + 0.5 * Math.sin(x * ondes[k][1] * 2.3 + ondes[k][0] * 1.7);
+  const BANDES = [   // latitude (°) de la limite sud de chaque bande, couleur
+    [-90, [150, 136, 122]], [-45, [206, 190, 166]], [-36, [172, 126, 92]], [-29, [232, 222, 198]], [-20, [160, 101, 69]],
+    [-8, [238, 228, 205]], [7, [152, 93, 63]], [18, [230, 218, 192]], [24, [174, 129, 96]], [31, [212, 196, 170]], [45, [156, 141, 126]],
+  ];
+  const ovales = [
+    { x: 8, y: latY(-22.5), a: 3.0, b: 2.3, c: [238, 226, 204], k: 0.8 },     // creux autour de la Grande Tache rouge
+    { x: 8, y: latY(-22.5), a: 2.17, b: 1.7, c: [196, 116, 86], k: 1 },       // Grande Tache rouge (≈ 13 500 × 10 500 km, 3 100 km par ″)
+    ...[-12, 2, 13].map((x) => ({ x, y: latY(15 + r()), a: 0.9, b: 0.45, c: [104, 58, 44], k: 0.9 })),   // barges de la NEB
+    ...[-15, -6, 3, 11].map((x) => ({ x, y: latY(-33), a: 0.7, b: 0.6, c: [242, 234, 216], k: 0.9 })),  // ovales blancs
+    ...[-17, -4, 9].map((x) => ({ x, y: latY(27), a: 0.6, b: 0.35, c: [128, 82, 60], k: 0.7 })),
+  ];
+  const festons = [-16, -9, -2, 5, 12, 18].map((x) => [x, latY(7), x - 2.2, latY(2.5)]);
+  function couleur(x, y) {
+    const q = (x / Re) ** 2 + (y / Rp) ** 2;
+    if (q > 1) return null;
+    const lat = Math.asin(Math.max(-1, Math.min(1, y / Rp))) * 180 / Math.PI;
+    let c = BANDES[0][1];
+    for (let k = 1; k < BANDES.length; k++) {
+      const lim = BANDES[k][0] + onde(x, k % 6) * (Math.abs(BANDES[k][0]) < 25 ? 1 : 0.6);
+      const f = clamp01((lat - lim) / 1.2 + 0.5);
+      if (f > 0) c = c.map((v, i) => v + (BANDES[k][1][i] - v) * f);
+    }
+    if (lat > -15 && lat < -12) c = c.map((v, i) => v + ([214, 186, 152][i] - v) * 0.5);   // éclaircie au milieu de la SEB
+    for (const [x0, y0, x1, y1] of festons) {
+      const dx = x1 - x0, dy = y1 - y0, t = clamp01(((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy));
+      const d = Math.hypot(x - x0 - t * dx, y - y0 - t * dy), f = clamp01(1 - d / 0.35) * (1 - 0.5 * t);
+      if (f > 0) c = c.map((v, i) => v + ([118, 122, 138][i] - v) * f);
+    }
+    for (const o of ovales) {
+      const d = Math.hypot((x - o.x) / o.a, (y - o.y) / o.b), f = clamp01((1 - d) / 0.25) * o.k;
+      if (f > 0) c = c.map((v, i) => v + (o.c[i] - v) * f);
+    }
+    const mu = Math.sqrt(1 - q), assomb = 0.42 + 0.58 * Math.pow(mu, 0.45);
+    return c.map((v) => v / 255 * assomb);
+  }
+  const canaux = [0, 1, 2].map(() => new Float64Array(NJ * NJ));
+  for (let j = 0; j < NJ; j++) for (let i = 0; i < NJ; i++) {
+    let s = [0, 0, 0];
+    for (const [a, b] of [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]]) {
+      const c = couleur((i + a - NJ / 2) * PX_J, -(j + b - NJ / 2) * PX_J);
+      if (c) s = s.map((v, k) => v + c[k] / 4);
+    }
+    for (let k = 0; k < 3; k++) canaux[k][j * NJ + i] = s[k];
+  }
+  return canaux.map((re) => { const im = new Float64Array(NJ * NJ); fft2(re, im, NJ); return { re, im }; });
+})();
+/** Fonction de transfert (complexe) d'un télescope sur la grille de Jupiter : TF de la tache, normalisée. */
+function transfert(e, type) {
+  const re = tacheEtoile(NJ, DPJ, e, type), im = new Float64Array(NJ * NJ);
+  fft2(re, im, NJ);
+  return { re, im };
+}
+const transfertLunette = transfert(0, "lame");
+let transfertTelescope = null;
+let attenuation = null, cleAtt = -1;
+function imageJupiter(T) {
+  if (cleAtt !== S.state.seeing) {          // transfert de la turbulence, gardé tant qu'elle ne change pas
+    cleAtt = S.state.seeing;
+    const s = S.state.seeing / 2.355, k = -2 * Math.PI ** 2 * s * s, df = 1 / (NJ * PX_J);
+    attenuation = new Float64Array(NJ * NJ);
+    for (let j = 0; j < NJ; j++) for (let i = 0; i < NJ; i++) {
+      const fx = (i < NJ / 2 ? i : i - NJ) * df, fy = (j < NJ / 2 ? j : j - NJ) * df;
+      attenuation[j * NJ + i] = Math.exp(k * (fx * fx + fy * fy));
+    }
+  }
+  const att = attenuation;
+  const out = objetJ.map(({ re, im }) => {
+    const r = new Float64Array(NJ * NJ), m = new Float64Array(NJ * NJ);
+    for (let q = 0; q < NJ * NJ; q++) {
+      r[q] = (re[q] * T.re[q] - im[q] * T.im[q]) * att[q];
+      m[q] = (re[q] * T.im[q] + im[q] * T.re[q]) * att[q];
+    }
+    fft2(r, m, NJ, true);
+    return r;
+  });
+  const C = 200, o = (NJ - C) / 2, cv = document.createElement("canvas"); cv.width = cv.height = C;
+  const ctx = cv.getContext("2d"), img = ctx.createImageData(C, C);
+  for (let j = 0; j < C; j++) for (let i = 0; i < C; i++) {
+    const q = (j + o) * NJ + i + o, p = (j * C + i) * 4;
+    for (let c = 0; c < 3; c++) img.data[p + c] = 255 * clamp01(out[c][q]);
+    img.data[p + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return cv;
+}
+let cvJupLunette = null, cvJupTelescope = null, cleJupLunette = -1, saleJupiter = true;
+
+function dessinerContraste() {
+  const ap = S.apercus[1], W = ap.canvas.clientWidth;
+  if (!W) return;
+  const gap = 10, s = Math.floor((W - gap) / 2), petit = W < 200;
+  const hG = petit ? Math.round(W * 0.62) : Math.round(W * 0.56), yG = s + 24, H = yG + hG;
+  const ctx = preparer(ap, H);
+  disque(ctx, cvJupLunette, 0, 0, s);
+  disque(ctx, cvJupTelescope, s + gap, 0, s);
+  ctx.font = `${petit ? 9.5 : 11}px Arial`; ctx.fillStyle = "#c4d0e0"; ctx.textAlign = "center";
+  titresDisques(petit).forEach((t, k) => ctx.fillText(t, k * (s + gap) + s / 2, s + 15));
+  // courbe : contraste transmis selon l'écart entre deux détails (échelle logarithmique de 0,5 à 10″)
+  const e = eps(), P0 = 0.5, P1 = 10, ml = petit ? 26 : 36, mr = 6, mt = 8, mb = petit ? 16 : 20;
+  const X = (p) => ml + Math.log(p / P0) / Math.log(P1 / P0) * (W - ml - mr), Y = (c) => yG + mt + (1 - c) * (hG - mt - mb);
+  ctx.strokeStyle = "rgba(255,255,255,0.12)"; ctx.lineWidth = 1; ctx.font = `${petit ? 9 : 10.5}px Arial`; ctx.fillStyle = "#8a99ad";
+  for (const c of [0, 0.5, 1]) {
+    ctx.beginPath(); ctx.moveTo(ml, Y(c)); ctx.lineTo(W - mr, Y(c)); ctx.stroke();
+    ctx.textAlign = "right"; ctx.fillText(`${pc(c)} %`, ml - 4, Y(c) + 3.5);
+  }
+  ctx.textAlign = "center";
+  for (const p of [0.5, 1, 2, 5, 10]) {
+    ctx.beginPath(); ctx.moveTo(X(p), Y(0)); ctx.lineTo(X(p), Y(0) + 3); ctx.stroke();
+    ctx.fillText(`${fr(p, p < 1 ? 1 : 0)}″`, Math.min(W - mr - 8, Math.max(ml + 8, X(p))), H - 4);
+  }
+  const courbe = (f, couleur, largeur, tirets = []) => {
+    ctx.strokeStyle = couleur; ctx.lineWidth = largeur; ctx.setLineDash(tirets); ctx.beginPath();
+    for (let k = 0; k <= 160; k++) { const p = P0 * (P1 / P0) ** (k / 160), y = Y(f(p)); k ? ctx.lineTo(X(p), y) : ctx.moveTo(X(p), y); }
+    ctx.stroke(); ctx.setLineDash([]);
+  };
+  courbe((p) => ftm(LAMBDA_D / p / (1 - e), 0), css(COULEURS.corail), 1.3, [2, 3]);   // lunette de D − d
+  courbe((p) => ftm(LAMBDA_D / p, 0), "#c4d0e0", 1.3, [5, 4]);                        // lunette de 200 mm
+  courbe((p) => ftm(LAMBDA_D / p, e), css(COULEURS.ambre), 2.2);                      // ce télescope
+  if (!petit) {
+    ctx.font = "10.5px Arial"; ctx.textAlign = "left";
+    const items = [["Ce Newton", css(COULEURS.ambre), []], ["Lunette 200", "#c4d0e0", [5, 4]], [`Lunette ${Math.round(D_MM * (1 - e))}`, css(COULEURS.corail), [2, 3]]];
+    let y = yG + mt + 10;
+    for (const [t, c, d] of items) {
+      const x = ml + 8;
+      ctx.strokeStyle = c; ctx.lineWidth = 1.6; ctx.setLineDash(d);
+      ctx.beginPath(); ctx.moveTo(x, y - 3.5); ctx.lineTo(x + 16, y - 3.5); ctx.stroke(); ctx.setLineDash([]);
+      ctx.fillStyle = "#c4d0e0"; ctx.fillText(t, x + 21, y);
+      y += 14;
+    }
+  }
+  ap.legende.innerHTML = legendeContraste();
+}
+function legendeContraste(e = eps(), seeing = S.state.seeing) {
+  const c = (p, ee) => pc(ftm(LAMBDA_D / p, ee));
+  return `<h2>Comme une lunette de ${Math.round(diamEquivalent(e, 3))} mm</h2>
+    <p class="spec">Contraste transmis, bandes espacées de 3″ : ${c(3, 0)} % → ${c(3, e)} % · de 2″ : ${c(2, 0)} % → ${c(2, e)} % · de 1″ : ${c(1, 0)} % → ${c(1, e)} % · règle D − d : ${Math.round(D_MM * (1 - e))} mm</p>
+    <p>Jupiter au foyer (46″), à lumière égale, ${seeing ? `turbulence de ${fr(seeing)}″` : "sans turbulence"}. La courbe, elle, montre l'optique seule, selon l'écart entre deux bandes sombres voisines : pleine pour ce télescope, en tirets pour une lunette parfaite de ${D_MM} mm, en pointillés pour une lunette de D − d. Pour les détails les plus fins (≈ 1″), le Newton garde l'avantage de ses ${D_MM} mm.</p>`;
+}
+
+// Légendes : une hauteur réservée pour le texte le plus long, pour que l'encart du dessous ne saute pas
+const largeurs = [-1, -1];
+function reserver(i, candidats) {
+  const el = S.apercus[i].legende;
+  largeurs[i] = el.clientWidth;
+  el.style.minHeight = "";
+  let h = 0;
+  for (const html of candidats) { el.innerHTML = html; h = Math.max(h, el.getBoundingClientRect().height); }
+  if (h) { el.style.boxSizing = "border-box"; el.style.minHeight = Math.ceil(h) + "px"; }
+}
+const candidatsEtoile = () => [0.18, 0.5].flatMap((e) => ARAIGNEES.flatMap((a) => ["anneaux", "aigrettes"].map((c) => legendeEtoile(e, a.id, c))));
+const candidatsContraste = () => [0.18, 0.5].flatMap((e) => [0, 2.5].map((s) => legendeContraste(e, s)));
+
+// ---------- Mise à jour ----------
+// Jupiter (5 FFT) n'est recalculée qu'une fois le curseur immobile depuis 150 ms ; l'étoile suit en direct.
+let saleGeo = true, saleEtoile = true, saleTransfert = true, redessiner = false, derniereModif = 0;
+function majGeometrie() { saleGeo = saleEtoile = saleTransfert = saleJupiter = true; derniereModif = performance.now(); }
+function presser() {
+  for (const t of TYPIQUES) document.getElementById(`r-${t.id}`).setAttribute("aria-pressed", String(t.v === S.state.obstruction));
+  for (const a of ARAIGNEES) document.getElementById(`r-ar-${a.id}`).setAttribute("aria-pressed", String(a.id === st.araignee));
+  for (const c of ["anneaux", "aigrettes"]) document.getElementById(`r-ca-${c}`).setAttribute("aria-pressed", String(c === st.cadrage));
+}
+let tailles = "";
+S.onFrame(({ time }) => {
+  const l = S.apercus.map((a) => a.canvas.clientWidth + "/" + a.legende.clientWidth).join();
+  if (l !== tailles) {
+    tailles = l;
+    if (S.apercus[0].legende.clientWidth !== largeurs[0]) reserver(0, candidatsEtoile());
+    if (S.apercus[1].legende.clientWidth !== largeurs[1]) reserver(1, candidatsContraste());
+    redessiner = true;
+  }
+  if (saleGeo) {
+    saleGeo = false;
+    presser();
+    construireSecondaire(); construireOmbre(); construirePorte(); poserRayons();
+    if (!S.state.selected || ["secondaire", "araignee", "lame", "ombre", "ouverture", "porte", "primaire"].includes(S.state.selected)) S.refreshInfo();
+  }
+  if (saleEtoile) {
+    saleEtoile = false;
+    presser();
+    calculerEtoile();
+    redessiner = true;
+  }
+  const calme = performance.now() - derniereModif > 150;
+  if (saleTransfert && calme) { saleTransfert = false; transfertTelescope = transfert(eps(), st.araignee); }
+  if (saleJupiter && !saleTransfert && calme) {
+    saleJupiter = false;
+    if (cleJupLunette !== S.state.seeing) { cleJupLunette = S.state.seeing; cvJupLunette = imageJupiter(transfertLunette); }
+    cvJupTelescope = imageJupiter(transfertTelescope);
+    redessiner = true;
+  }
+  if (redessiner) { redessiner = false; dessinerEtoile(); if (cvJupTelescope) dessinerContraste(); }
+  rayons.group.visible = arretes.group.visible = pointFoyer.visible = S.state.lumiere;
+  if (S.state.lumiere) { rayons.animer(time, 4); arretes.animer(time, 3); }
+  rayons.photons.visible = arretes.photons.visible = S.state.anim || S.reduced;
+});
+
+S.start();
+</script>
+</body>
+</html>
