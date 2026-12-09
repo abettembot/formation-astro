@@ -1,0 +1,952 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Imagerie planétaire</title>
+<meta name="description" content="Schéma 3D interactif de l'imagerie planétaire : filmer Jupiter derrière une Barlow, figer la turbulence en poses de quelques millisecondes, trier les meilleures images, les empiler et les accentuer par ondelettes.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeX, mesh, legende, faisceau, halo, lentille, textures, alea } from "../commun/schema.js";
+
+// ---------- Échelle ----------
+// 1 unité = 100 mm pour le télescope, la caméra et l'ordinateur (Newton 200/1000 en proportions réelles).
+// Jupiter, l'air turbulent (altitude très comprimée) et la chaîne de traitement sur la table sont des schémas de principe.
+// Les images de Jupiter sont simulées pixel par pixel, à l'échantillonnage réel de la caméra.
+const D_MM = 200, F0 = 1000, D = D_MM / 1000;   // Newton 200/1000
+const PIX = 2.9;                                // pixel de l'IMX585 (µm)
+const LAMBDA = 550e-9, ARCSEC = 206264.8;
+const LD = LAMBDA / D * ARCSEC;                 // λ/D ≈ 0,57″
+const SIG_DIFF = 1.03 * LD / 2.355;             // tache de diffraction (écart-type, ″)
+const DAWES = 116 / D_MM;                       // 0,58″
+const JUP = 45;                                 // diamètre équatorial apparent de Jupiter (″)
+const APLAT = 0.935;                            // rayon polaire ÷ rayon équatorial (aplatissement 6,5 %)
+const ROTATION = 35730;                         // rotation de Jupiter : 9 h 55 min 30 s
+const CHAMP = 56;                               // largeur des images simulées (″)
+const FPS_MAX = 200;                            // cadence maximale en fenêtre 640 × 480, 8 bits
+const S_REF = 160;                              // e⁻ par pixel dans les zones claires : pose de 10 ms à f/15
+const RN = 0.8;                                 // bruit de lecture au gain fort (e⁻)
+const TAU = 0.010, TAU_TILT = 0.040;            // temps d'évolution des déformations et du déplacement d'ensemble (s)
+const FB = -50;                                 // focale de la Barlow (mm) : coefficient = 1 + tirage ÷ 50
+const BARLOWS = {
+  sans: { M: 1, bouton: "Sans · f/5", nom: "Sans Barlow" },
+  x2: { M: 2, bouton: "×2 · f/10", nom: "Barlow ×2", tirage: 50 },
+  x3: { M: 3, bouton: "×3 · f/15", nom: "Barlow ×3", tirage: 100 },
+};
+let barlow = "x3";
+
+const fr = (x, d = 1) => x.toFixed(d).replace(".", ",");
+const ent = (x) => Math.round(x).toLocaleString("fr-FR");
+const cadence = (ms) => Math.min(FPS_MAX, Math.floor(1000 / ms));
+const duree = (s) => s < 60 ? `${s} s` : `${Math.floor(s / 60)} min${s % 60 ? ` ${s % 60} s` : ""}`;
+const clamp = (x, a, b) => Math.min(b, Math.max(a, x));
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+
+// ---------- Schéma ----------
+// Sur ordinateur, l'encart occupe la droite de l'écran : les vues d'ensemble visent un point décalé vers la droite.
+const tel = () => innerWidth < 760;
+const S = createSchema({
+  surtitre: "Support de formation · Astrophotographie",
+  titre: "Imagerie planétaire",
+  sousTitre: "Exemple : Newton 200/1000 + Barlow ×3 · f/15",
+  distanceMax: 120,
+  commandes: [
+    { type: "curseur", id: "seeing", label: "Turbulence", min: 0.5, max: 4, pas: 0.1, valeur: 2, retour: "Soirée moyenne (2″)",
+      format: (x) => `${fr(x)}″`, onInput: () => aRefaire() },
+    { type: "curseur", id: "pose", label: "Temps de pose", min: 1, max: 40, pas: 1, valeur: 10,
+      format: (t) => `${t} ms · ${cadence(t)} i/s`, onInput: () => aRefaire() },
+    { type: "curseur", id: "duree", label: "Durée de la vidéo", min: 10, max: 300, pas: 10, valeur: 120, format: duree, onInput: () => aRefaire() },
+    { type: "curseur", id: "garde", label: "Images gardées", min: 1, max: 100, pas: 1, valeur: 10, format: (p) => `${p} %`, onInput: () => aRefaire() },
+    { type: "raccourcis", id: "barlows", label: "Barlow", boutons: Object.entries(BARLOWS).map(([id, b]) => ({ id: "b-" + id, label: b.bouton, onClick: () => choisirBarlow(id) })) },
+    { type: "bascule", id: "ondelettes", label: "Ondelettes", actif: true, onChange: () => aRefaire() },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => tel() ? [64.6, 40.1, 52.8] : [41, 33, 51], cible: () => tel() ? [9, 12, -2] : [13.5, 15, -6] },
+    { id: "camera", label: "Caméra et Barlow", pos: () => pres().add(new THREE.Vector3(4.2, 2.6, 6.4).multiplyScalar(tel() ? 1.6 : 1)).toArray(),
+      cible: () => pres().add(new THREE.Vector3(tel() ? 0.3 : 1.3, 0.1, 0)).toArray(), fov: 30, exacte: true },
+    { id: "brute", label: "Image brute", pos: () => tel() ? [10.5, 14.4, 31.5] : [12.6, 11.8, 17.5], cible: () => tel() ? [13.6, 9, 2.5] : [16.5, 8.7, 2.5], fov: 32 },
+    { id: "empilee", label: "Image empilée", pos: () => tel() ? [19.4, 14.2, 25.5] : [20.5, 12.5, 19.5], cible: () => tel() ? [23.3, 9.5, 2.5] : [25.2, 9.3, 2.5], fov: 32 },
+  ],
+  apercu: { titre: "Brute et empilée" },
+  intro: () => {
+    const m = mod;
+    return `
+    <div class="eyebrow">Filmer pour figer la turbulence</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La lumière de Jupiter traverse l'air turbulent. L'image ondule, se déforme et se brouille, et change d'aspect des dizaines de fois par seconde." },
+      { couleur: SEG[1], texte: "Une Barlow allonge la focale du télescope : l'image de Jupiter couvre assez de pixels pour enregistrer les détails fins." },
+      { couleur: SEG[2], texte: "Une caméra planétaire filme des milliers d'images de quelques millisecondes. Chacune fige un instant de la turbulence : certaines sont nettes, la plupart non." },
+      { couleur: SEG[3], texte: "Le logiciel trie les images, garde les meilleures, les aligne morceau par morceau et les empile. Les ondelettes accentuent ensuite les détails." },
+    ])}
+    <p>Cette technique s'appelle le <em>lucky imaging</em>, l'imagerie « chanceuse » : parmi des milliers d'images, la chance en offre quelques centaines de nettes. Réglez la turbulence, la pose, la durée et le tri, puis comparez l'image brute et l'image empilée dans l'encart.</p>
+    <p class="spec">${BARLOWS[barlow].nom} · focale ${ent(m.F)} mm · f/${m.N} · ${fr(m.ech, 2)}″ par pixel · Jupiter ≈ ${Math.round(JUP / m.ech)} pixels de diamètre</p>
+    <p class="spec">Règle courante : F/D ≈ 3,5 à 5 × la taille du pixel en µm, soit f/10 à f/15 pour des pixels de 2,9 µm</p>`;
+  },
+});
+
+// ---------- Modèle : échantillonnage, turbulence, tri, empilement ----------
+// Turbulence : seeing s (largeur de l'image en pose longue) → paramètre de Fried r₀ = 0,98 λ / s.
+// Une image courte se décale d'un bloc (agitation, écart-type sigT) et garde un flou propre (sigS).
+// Ce flou varie d'une image à l'autre (facteur X, loi log-normale) : d'autant plus que le miroir couvre peu de cellules d'air.
+// Une pose plus longue que TAU mélange plusieurs états de l'air : les images se ressemblent et le tri perd son intérêt.
+const gaussien = (r) => {
+  let reste = null;
+  return () => {
+    if (reste !== null) { const s = reste; reste = null; return s; }
+    const u = Math.max(r(), 1e-12), w = r(), m = Math.sqrt(-2 * Math.log(u));
+    reste = m * Math.sin(2 * Math.PI * w);
+    return m * Math.cos(2 * Math.PI * w);
+  };
+};
+// variations lentes de la turbulence pendant la vidéo (bouffées de quelques secondes)
+const LENT = (() => { const r = alea(5); return [7, 13, 23, 41].map((P) => [P, r() * 6.28]); })();
+const lent = (t) => LENT.reduce((s, [P, ph]) => s + Math.sin(2 * Math.PI * t / P + ph), 0) / Math.sqrt(LENT.length / 2);
+const K = 360; // images de l'échantillon (graphique de qualité)
+let mod = {};
+function modele() {
+  const st = S.state, b = BARLOWS[barlow];
+  const F = F0 * b.M, N = F / D_MM, ech = 206.265 * PIX / F;
+  const s = st.seeing, t = st.pose / 1000, T = st.duree, p = st.garde / 100;
+  const fps = cadence(st.pose), Ntot = Math.round(fps * T), Nk = Math.max(1, Math.round(Ntot * p));
+  const r0 = 0.98 * LAMBDA / (s / ARCSEC), DR = D / r0;
+  const sigL = s / 2.355;
+  const sigT = Math.min(0.42 * LD * Math.pow(DR, 5 / 6), 0.9 * sigL);
+  const sigS = Math.sqrt(Math.max(sigL * sigL - sigT * sigT, (0.45 * LD) ** 2));
+  const nInd = 1 + t / TAU;
+  const eps = clamp(0.9 / Math.sqrt(DR), 0.22, 0.6) / Math.sqrt(nInd);
+  const smear = Math.min(sigT, sigT * Math.SQRT2 * (t / TAU_TILT) / Math.sqrt(12)); // filé de l'agitation pendant la pose
+  const tilt = sigT / Math.sqrt(1 + t / TAU_TILT);
+  const sig2 = (X) => SIG_DIFF ** 2 + (sigS * X) ** 2 + smear ** 2;
+  // échantillon de K images réparties sur la vidéo. Le logiciel mesure la qualité sur des images bruitées :
+  // plus la pose est courte, moins son classement est sûr et moins l'alignement est précis.
+  const Speak = S_REF * (st.pose / 10) * (15 / N) ** 2;
+  const sigQ = 0.5 * Math.sqrt(16 / Speak);
+  const r = gaussien(alea(77)), ech_ = [];
+  for (let k = 0; k < K; k++) {
+    const g = 0.75 * r() + 0.66 * lent(T * (k + 0.5) / K);
+    const X = Math.exp(eps * g - eps * eps), s2 = sig2(X);
+    ech_.push({ X, s2, qm: Math.max(0.02, (1 / s2) * (1 + sigQ * r())) });
+  }
+  const qMax = Math.max(...ech_.map((e) => e.qm));
+  for (const e of ech_) e.q = e.qm / qMax;
+  const tri = [...ech_].sort((a, b2) => b2.q - a.q);
+  const Kk = Math.max(1, Math.round(K * p));
+  const s2k = tri.slice(0, Kk).reduce((a, e) => a + e.s2, 0) / Kk;
+  const s2all = ech_.reduce((a, e) => a + e.s2, 0) / K;
+  const ali = Math.hypot(0.2 * tilt, 0.12 * Math.sqrt(S_REF / Speak)); // déformations locales et bruit mal corrigés par l'alignement
+  const rot = Math.PI * JUP / ROTATION * T;                  // déplacement d'un détail au centre du disque (″)
+  const sigE = Math.sqrt(s2k + ali * ali);
+  mod = {
+    F, N, ech, s, T, p, fps, Ntot, Nk, r0, DR, sigT, sigS, eps, smear, tilt, ech_, tri, Kk, qSeuil: tri[Kk - 1].q, qMax, sigQ,
+    sigE, rot, Speak, sig2,
+    fwhmBrute: 2.355 * Math.sqrt(s2all), fwhmEmp: 2.355 * Math.sqrt(sigE * sigE + rot * rot / 12),
+  };
+  return mod;
+}
+
+// ---------- Jupiter « vraie », à l'échantillonnage de la caméra ----------
+const CARTE = (() => {
+  const cv = textures.carteJupiter();
+  return { w: cv.width, h: cv.height, px: cv.getContext("2d").getImageData(0, 0, cv.width, cv.height).data };
+})();
+const LON0 = 25 * Math.PI / 180; // longitude au centre du disque : Grande Tache rouge un peu à droite du centre
+function lireCarte(lon, lat, o) {
+  const x = ((0.5 + lon / (2 * Math.PI)) * CARTE.w - 0.5 + CARTE.w * 4) % CARTE.w, y = clamp((0.5 - lat / Math.PI) * CARTE.h - 0.5, 0, CARTE.h - 1.001);
+  const i = Math.floor(x), j = Math.floor(y), fx = x - i, fy = y - j, i2 = (i + 1) % CARTE.w;
+  for (let c = 0; c < 3; c++) {
+    const a = CARTE.px[(j * CARTE.w + i) * 4 + c], b = CARTE.px[(j * CARTE.w + i2) * 4 + c];
+    const d = CARTE.px[((j + 1) * CARTE.w + i) * 4 + c], e = CARTE.px[((j + 1) * CARTE.w + i2) * 4 + c];
+    o[c] = ((a * (1 - fx) + b * fx) * (1 - fy) + (d * (1 - fx) + e * fx) * fy) / 255;
+  }
+}
+function verite(G, ech, ss) {
+  const out = new Float32Array(G * G * 3), R = JUP / 2, o = [0, 0, 0];
+  for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) {
+    let r = 0, g = 0, b = 0;
+    for (let sy = 0; sy < ss; sy++) for (let sx = 0; sx < ss; sx++) {
+      const x = (i + (sx + 0.5) / ss - G / 2) * ech, y = (G / 2 - j - (sy + 0.5) / ss) * ech;
+      const u = x / R, v = y / (R * APLAT), q = u * u + v * v;
+      if (q >= 1) continue;
+      const z = Math.sqrt(1 - q);
+      lireCarte(Math.atan2(u, z) + LON0, Math.asin(v), o);
+      const limbe = 0.95 * (0.1 + 0.9 * Math.pow(z, 0.55));   // assombrissement centre-bord
+      r += o[0] * limbe; g += o[1] * limbe; b += o[2] * limbe;
+    }
+    const k = (j * G + i) * 3, n = ss * ss;
+    out[k] = r / n; out[k + 1] = g / n; out[k + 2] = b / n;
+  }
+  return out;
+}
+
+// ---------- Flous (images RVB entrelacées) ----------
+function noyau(sigma) {
+  const R = Math.ceil(3 * sigma), k = new Float32Array(2 * R + 1);
+  let s = 0;
+  for (let i = -R; i <= R; i++) { const v = Math.exp(-i * i / (2 * sigma * sigma)); k[i + R] = v; s += v; }
+  for (let i = 0; i < k.length; i++) k[i] /= s;
+  return k;
+}
+function flouExact(src, w, h, sigma) {
+  const k = noyau(sigma), R = (k.length - 1) / 2, tmp = new Float32Array(src.length), out = new Float32Array(src.length);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let r = 0, g = 0, b = 0;
+    for (let d = -R; d <= R; d++) { const q = (y * w + clamp(x + d, 0, w - 1)) * 3, c = k[d + R]; r += src[q] * c; g += src[q + 1] * c; b += src[q + 2] * c; }
+    const o = (y * w + x) * 3; tmp[o] = r; tmp[o + 1] = g; tmp[o + 2] = b;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let r = 0, g = 0, b = 0;
+    for (let d = -R; d <= R; d++) { const q = (clamp(y + d, 0, h - 1) * w + x) * 3, c = k[d + R]; r += tmp[q] * c; g += tmp[q + 1] * c; b += tmp[q + 2] * c; }
+    const o = (y * w + x) * 3; out[o] = r; out[o + 1] = g; out[o + 2] = b;
+  }
+  return out;
+}
+function boite(s, d, w, h, r, horiz) {
+  const inv = 1 / (2 * r + 1), n = horiz ? w : h, m = horiz ? h : w;
+  const idx = horiz ? (l, i) => (l * w + i) * 3 : (l, i) => (i * w + l) * 3;
+  for (let l = 0; l < m; l++) for (let c = 0; c < 3; c++) {
+    let acc = 0;
+    for (let i = -r; i <= r; i++) acc += s[idx(l, clamp(i, 0, n - 1)) + c];
+    for (let i = 0; i < n; i++) {
+      d[idx(l, i) + c] = acc * inv;
+      acc += s[idx(l, Math.min(n - 1, i + r + 1)) + c] - s[idx(l, Math.max(0, i - r)) + c];
+    }
+  }
+}
+function flouGauss(src, w, h, sigma) {
+  if (sigma < 0.25) return Float32Array.from(src);
+  if (sigma <= 3) return flouExact(src, w, h, sigma);
+  // trois flous « boîte » successifs approchent un flou gaussien
+  const wi = Math.sqrt(4 * sigma * sigma + 1);
+  let wl = Math.floor(wi); if (wl % 2 === 0) wl--;
+  const mm = Math.round((12 * sigma * sigma - 3 * wl * wl - 12 * wl - 9) / (-4 * wl - 4));
+  let a = Float32Array.from(src), b = new Float32Array(src.length);
+  for (let k = 0; k < 3; k++) { const r = ((k < mm ? wl : wl + 2) - 1) / 2; boite(a, b, w, h, r, true); boite(b, a, w, h, r, false); }
+  return a;
+}
+
+// Jupiter floutée à plusieurs niveaux (calculés une fois par Barlow) : un flou intermédiaire mélange deux niveaux voisins
+const NIVEAUX = [0, 0.6, 0.9, 1.3, 1.8, 2.5, 3.5, 5, 7, 10, 14, 20];
+const PAS_LUT = 0.05, LUT_K = new Uint8Array(401), LUT_A = new Float32Array(401);
+for (let q = 0; q <= 400; q++) {
+  const s = q * PAS_LUT;
+  let k = 0;
+  while (k < NIVEAUX.length - 2 && NIVEAUX[k + 1] <= s) k++;
+  LUT_K[q] = k;
+  LUT_A[q] = clamp((s * s - NIVEAUX[k] ** 2) / (NIVEAUX[k + 1] ** 2 - NIVEAUX[k] ** 2), 0, 1);
+}
+const CACHE = {};
+function images(id) {
+  if (CACHE[id]) return CACHE[id];
+  const F = F0 * BARLOWS[id].M, ech = 206.265 * PIX / F, G = Math.round(CHAMP / ech);
+  const v = verite(G, ech, ech > 0.4 ? 3 : 2);
+  return (CACHE[id] = { G, ech, niveaux: NIVEAUX.map((s) => flouGauss(v, G, G, s)) });
+}
+
+// bruit : table de tirages gaussiens, lue à partir d'un point différent à chaque image
+const NT = 1 << 19, MASQUE = NT - 1, TAB = new Float32Array(NT);
+{ const g = gaussien(alea(1234)); for (let i = 0; i < NT; i++) TAB[i] = g(); }
+
+// ---------- Une image brute du film ----------
+const NC = 6;  // grille de contrôle des déformations locales (≈ 11″ entre deux points)
+const rndF = alea(991), gF = gaussien(rndF);
+let nImg = 0;
+const cvBrute = document.createElement("canvas");
+const brute = { X: 1, gardee: false, q: 0 };
+function grille(amp) { const a = new Float32Array(NC * NC); for (let i = 0; i < a.length; i++) a[i] = gF() * amp; return a; }
+function interp(a, fx, fy) {
+  const i = Math.min(NC - 2, Math.floor(fx)), j = Math.min(NC - 2, Math.floor(fy));
+  let u = fx - i, v = fy - j; u = u * u * (3 - 2 * u); v = v * v * (3 - 2 * v);
+  return (a[j * NC + i] * (1 - u) + a[j * NC + i + 1] * u) * (1 - v) + (a[(j + 1) * NC + i] * (1 - u) + a[(j + 1) * NC + i + 1] * u) * v;
+}
+function genererBrute() {
+  const m = mod, im = images(barlow), G = im.G, L = im.niveaux;
+  nImg++;
+  const g = 0.75 * gF() + 0.66 * lent((nImg / m.fps) % m.T);
+  const X = Math.exp(m.eps * g - m.eps * m.eps);
+  const sf = Math.sqrt(m.sig2(X)) / im.ech;                 // flou de l'image (px)
+  const tx = gF() * m.tilt / im.ech, ty = gF() * m.tilt / im.ech;
+  const dX = grille(0.45 * m.tilt / im.ech), dY = grille(0.45 * m.tilt / im.ech), var_ = grille(0.3);
+  brute.X = X; brute.q = Math.max(0.02, (1 / m.sig2(X)) * (1 + m.sigQ * gF())) / m.qMax; brute.gardee = brute.q >= m.qSeuil;
+  if (cvBrute.width !== G) { cvBrute.width = cvBrute.height = G; }
+  const ctx = cvBrute.getContext("2d"), img = ctx.createImageData(G, G), d = img.data;
+  const S0 = m.Speak, base = Math.floor(rndF() * NT), sc = (NC - 1) / (G - 1);
+  for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) {
+    const fx = i * sc, fy = j * sc;
+    const x = clamp(i + tx + interp(dX, fx, fy), 0, G - 1.001), y = clamp(j + ty + interp(dY, fx, fy), 0, G - 1.001);
+    const s = sf * (1 + interp(var_, fx, fy));
+    const q = Math.min(400, Math.round(Math.max(0, s) / PAS_LUT)), k = LUT_K[q], a = LUT_A[q];
+    const A = L[k], B = L[k + 1];
+    const xi = Math.floor(x), yi = Math.floor(y), u = x - xi, v = y - yi;
+    const p00 = (yi * G + xi) * 3, p10 = p00 + 3, p01 = p00 + G * 3, p11 = p01 + 3;
+    const w00 = (1 - u) * (1 - v), w10 = u * (1 - v), w01 = (1 - u) * v, w11 = u * v;
+    const o = (j * G + i) * 4;
+    for (let c = 0; c < 3; c++) {
+      const va = A[p00 + c] * w00 + A[p10 + c] * w10 + A[p01 + c] * w01 + A[p11 + c] * w11;
+      const vb = B[p00 + c] * w00 + B[p10 + c] * w10 + B[p01 + c] * w01 + B[p11 + c] * w11;
+      const val = va + (vb - va) * a;
+      const bruit = Math.sqrt(Math.max(val, 0) * S0 + RN * RN) / S0;
+      d[o + c] = 255 * (val + bruit * TAB[(base + o + c) & MASQUE]);
+    }
+    d[o + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+// ---------- L'image empilée, puis accentuée par ondelettes ----------
+const cvEmp = document.createElement("canvas"), cvOnd = document.createElement("canvas");
+function versCanvas(cv, arr, G) {
+  if (cv.width !== G) cv.width = cv.height = G;
+  const ctx = cv.getContext("2d"), img = ctx.createImageData(G, G);
+  for (let i = 0; i < G * G; i++) { for (let c = 0; c < 3; c++) img.data[i * 4 + c] = 255 * arr[i * 3 + c]; img.data[i * 4 + 3] = 255; }
+  ctx.putImageData(img, 0, 0);
+}
+function empiler() {
+  const m = mod, im = images(barlow), G = im.G, L = im.niveaux;
+  const s = m.sigE / im.ech, q = Math.min(400, Math.round(s / PAS_LUT)), k = LUT_K[q], a = LUT_A[q];
+  let E = new Float32Array(G * G * 3);
+  for (let i = 0; i < E.length; i++) E[i] = L[k][i] + (L[k + 1][i] - L[k][i]) * a;
+  // rotation de Jupiter pendant la vidéo : les détails glissent horizontalement
+  const Lpx = m.rot / im.ech;
+  if (Lpx > 0.3) {
+    const n = Math.ceil(Lpx * 2) + 1, R = new Float32Array(E.length);
+    for (let j = 0; j < G; j++) for (let i = 0; i < G; i++) for (let c = 0; c < 3; c++) {
+      let acc = 0;
+      for (let t = 0; t < n; t++) {
+        const x = clamp(i + (t / (n - 1) - 0.5) * Lpx * Math.sqrt(Math.max(0, 1 - ((j - G / 2) / (G * 0.4)) ** 2)), 0, G - 1.001);
+        const xi = Math.floor(x), f = x - xi;
+        acc += E[(j * G + xi) * 3 + c] * (1 - f) + E[(j * G + xi + 1) * 3 + c] * f;
+      }
+      R[(j * G + i) * 3 + c] = acc / n;
+    }
+    E = R;
+  }
+  // bruit résiduel : celui d'une image, divisé par √N (motif fixe, il ne scintille pas)
+  const S0 = m.Speak, rac = Math.sqrt(m.Nk);
+  for (let i = 0; i < E.length; i++) E[i] += Math.sqrt(Math.max(E[i], 0) * S0 + RN * RN) / S0 / rac * TAB[(i * 7 + 12345) & MASQUE];
+  versCanvas(cvEmp, E.map((x) => clamp(x, 0, 1)), G);
+  // ondelettes : couches de détails (différences de flous) renforcées, des plus fines aux plus larges
+  const B1 = flouGauss(E, G, G, 1), B2 = flouGauss(B1, G, G, 1.7), B3 = flouGauss(B2, G, G, 3.5);
+  const O = new Float32Array(E.length);
+  for (let i = 0; i < E.length; i++) O[i] = clamp(E[i] + 1.5 * (E[i] - B1[i]) + 1.1 * (B1[i] - B2[i]) + 0.35 * (B2[i] - B3[i]), 0, 1);
+  versCanvas(cvOnd, O, G);
+}
+
+// =====================================================================
+// Scène 3D
+// =====================================================================
+{
+  const sol = mesh(new THREE.CircleGeometry(150, 96).rotateX(-Math.PI / 2), M.sol(), 6, 0, -6);
+  S.scene.add(sol);
+}
+// ---------- Instrument : repère local d'axe X (vers l'avant du tube), Y vers le porte-oculaire ----------
+const F = 10, RM = 1.0, RT = 1.25, XP = -4.6, TUBE_BACK = -5.0, TUBE_FRONT = 4.6;
+const DF = RT + 1.05;           // foyer du Newton seul : 105 mm hors du tube
+const XS = XP + F - DF;         // centre du secondaire
+const SEC_R = 0.29;
+const EL = 45 * Math.PI / 180, AXE = new THREE.Vector3(0, Math.sin(EL), -Math.cos(EL));
+const P0 = new THREE.Vector3(0, 12, 0);
+const instrument = new THREE.Group();
+instrument.position.copy(P0);
+{
+  const y2 = new THREE.Vector3(1, 0, 0), z2 = new THREE.Vector3().crossVectors(AXE, y2);
+  instrument.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(AXE, y2, z2));
+}
+S.scene.add(instrument);
+instrument.updateMatrixWorld(true);
+const monde = (x, y, z) => new THREE.Vector3(x, y, z).applyMatrix4(instrument.matrixWorld);
+
+// position du train selon la Barlow (unités, axe Y local) : lentille à u avant le foyer, capteur à v derrière elle
+function train() {
+  const b = BARLOWS[barlow];
+  if (!b.tirage) return { yL: null, yS: DF };
+  const v = b.tirage, u = v * FB / (FB - v);
+  return { yL: DF - u / 100, yS: DF - u / 100 + v / 100, u, v };
+}
+const yCam = () => train().yS;
+const pres = () => monde(XS, yCam() - 0.5, 0).add(new THREE.Vector3(0, -0.3, 0)); // centre de la vue « Caméra et Barlow »
+
+const tube = S.part("tube", "Newton 200/1000", {
+  parent: instrument, ancre: [-1.5, 0, -(RT + 0.2)],
+  texte: "Son miroir de 200 mm fixe la finesse des détails accessibles : 0,58″ (limite de Dawes). Seul, il forme au foyer une image de Jupiter de 0,22 mm, qui ne couvre que 75 pixels de la caméra : trop peu pour enregistrer tout ce qu'il sépare. Il doit passer une heure dehors avant de filmer : un miroir plus chaud que l'air ajoute sa propre turbulence dans le tube.",
+  chiffres: "D = 200 mm · F = 1 000 mm · f/5 · limite de Dawes 0,58″ · Jupiter au foyer : 0,22 mm, soit 75 pixels de 2,9 µm",
+});
+{
+  const len = TUBE_FRONT - TUBE_BACK, mil = (TUBE_FRONT + TUBE_BACK) / 2;
+  // tube ouvert du côté de l'observateur pour montrer le trajet de la lumière
+  const coupe = (r, mat) => mesh(axeX(new THREE.CylinderGeometry(r, r, len, 72, 1, true, -Math.PI / 2 - 0.55, Math.PI + 0.55)), mat, mil);
+  S.add(tube, coupe(RT, M.peinture()));
+  S.add(tube, coupe(RT - 0.015, M.flocage()));
+  // miroir primaire parabolique (flèche r² / 4F) et barillet
+  const pts = [], T = 0.2;
+  for (let i = 0; i <= 24; i++) { const r = (i / 24) * RM; pts.push(new THREE.Vector2(r, r * r / (4 * F))); }
+  pts.push(new THREE.Vector2(RM, -T), new THREE.Vector2(0.001, -T));
+  const prim = S.add(tube, mesh(new THREE.LatheGeometry(pts, 96).rotateZ(-Math.PI / 2), M.miroir(), XP));
+  prim.material.side = THREE.DoubleSide;
+  S.add(tube, mesh(axeX(new THREE.CylinderGeometry(RT + 0.04, RT + 0.04, 0.14, 72)), M.noir(), TUBE_BACK - 0.07));
+  // miroir secondaire elliptique à 45° et son support
+  const g = new THREE.CylinderGeometry(SEC_R, SEC_R, 0.06, 64).rotateX(Math.PI / 2).scale(Math.SQRT2, 1, 1);
+  const n = new THREE.Vector3(-1, 1, 0).normalize(), ax = new THREE.Vector3(1, 1, 0).normalize(), ay = new THREE.Vector3().crossVectors(n, ax);
+  const sec = S.add(tube, mesh(g, M.miroir(), XS));
+  sec.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(ax, ay, n));
+  S.add(tube, mesh(axeX(new THREE.CylinderGeometry(0.11, 0.11, 0.55, 24)), M.noir(), XS + 0.36));
+  for (let k = 0; k < 4; k++) {
+    const a = Math.PI / 4 + k * Math.PI / 2, l = RT - 0.16;
+    const v = S.add(tube, mesh(new THREE.BoxGeometry(0.1, l, 0.02), M.noir(), XS + 0.55));
+    v.rotation.x = Math.PI / 2 - a;
+    v.position.y = Math.sin(a) * (0.16 + l / 2); v.position.z = Math.cos(a) * (0.16 + l / 2);
+  }
+  // colliers et queue d'aronde (côté monture, axe Z local)
+  for (const x of [-2.2, 1.6]) {
+    S.add(tube, mesh(axeX(new THREE.TorusGeometry(RT + 0.06, 0.06, 10, 72).rotateX(Math.PI / 2)), M.noir(), x));
+  }
+  S.add(tube, mesh(new THREE.BoxGeometry(5.6, 0.45, 0.16), M.alu(), -0.3, 0, RT + 0.14));
+}
+
+// ---------- Monture ----------
+const monture = S.part("monture", "Monture motorisée", {
+  ancre: [1.6, 9.8, 1.6],
+  texte: "Elle suit Jupiter dans le ciel. La planète doit rester dans la petite fenêtre lue sur le capteur pendant toute la vidéo : une monture équatoriale bien mise en station, ou une monture azimutale motorisée, suffit. Les poses de quelques millisecondes sont trop courtes pour qu'une petite erreur de suivi se voie sur une image.",
+});
+{
+  const tete = new THREE.Vector3(0, 9.4, 0.6), queue = monde(-0.3, 0, RT + 0.3);
+  for (let k = 0; k < 3; k++) {
+    const a = k * 2 * Math.PI / 3 + 0.4, pied = new THREE.Vector3(Math.cos(a) * 3.4, 0, 0.6 + Math.sin(a) * 3.4);
+    const haut = tete.clone().add(new THREE.Vector3(Math.cos(a) * 0.45, -1.2, Math.sin(a) * 0.45));
+    const l = pied.distanceTo(haut), jambe = mesh(new THREE.CylinderGeometry(0.1, 0.08, l, 12), M.alu());
+    jambe.position.copy(pied).add(haut).multiplyScalar(0.5);
+    jambe.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), haut.clone().sub(pied).normalize());
+    S.add(monture, jambe);
+  }
+  S.add(monture, mesh(new THREE.CylinderGeometry(0.75, 0.6, 1.1, 32), M.noir(), tete.x, tete.y - 1.05, tete.z));
+  // axe horaire incliné vers le pôle, puis axe de déclinaison jusqu'à la queue d'aronde
+  const bloc = S.add(monture, mesh(new THREE.BoxGeometry(1.1, 1.1, 1.6), M.peinture(), tete.x, tete.y, tete.z));
+  bloc.rotation.x = -0.82;
+  const dir = queue.clone().sub(tete), l = dir.length();
+  const decl = S.add(monture, mesh(new THREE.CylinderGeometry(0.32, 0.32, l, 24), M.peinture()));
+  decl.position.copy(tete).add(queue).multiplyScalar(0.5);
+  decl.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dir.normalize());
+  const barre = S.add(monture, mesh(new THREE.CylinderGeometry(0.07, 0.07, 3.2, 12), M.alu()));
+  const dBar = new THREE.Vector3(0, -0.55, 0.85).normalize();
+  barre.position.copy(tete).addScaledVector(dBar, 1.7);
+  barre.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), dBar);
+  const contre = S.add(monture, mesh(new THREE.CylinderGeometry(0.5, 0.5, 0.5, 32), M.alu()));
+  contre.position.copy(tete).addScaledVector(dBar, 2.8);
+  contre.quaternion.copy(barre.quaternion);
+}
+
+// ---------- Porte-oculaire, Barlow, caméra (reconstruits quand la Barlow change) ----------
+const focuser = S.part("focuser", "Porte-oculaire", {
+  parent: instrument, etiquette: false,
+  texte: "Son tube coulissant avance ou recule pour amener le foyer exactement sur le capteur. Avec la Barlow, le foyer s'éloigne : il faut sortir le tube, et la course du porte-oculaire doit suffire. La mise au point se fait sur un satellite de Jupiter ou sur le bord net de la planète.",
+  chiffres: "Tube coulissant de 50,8 mm (2″) · Barlow et nez de caméra au coulant de 31,75 mm · molette démultipliée",
+});
+const barlowP = S.part("barlow", "Barlow", { parent: instrument, etiquette: false });
+const camera = S.part("camera", "Caméra planétaire", {
+  parent: instrument, ancre: [XS + 0.55, 3.4, -0.2],
+  texte: "Petite caméra rapide, sans obturateur, reliée à l'ordinateur en USB 3. On ne lit qu'une fenêtre de 640 × 480 pixels autour de la planète : moins de données à transférer, donc plus d'images par seconde. Ses pixels de 2,9 µm et son bruit de lecture très faible permettent des poses de quelques millisecondes.",
+  chiffres: "Capteur IMX585 couleur · 3 840 × 2 160 pixels de 2,9 µm · bruit de lecture ≈ 0,8 e⁻ au gain fort · jusqu'à ≈ 200 i/s en fenêtre 640 × 480, 8 bits",
+});
+S.label("Barlow", () => barlowP.group.localToWorld(barlowP.ancre.clone()), { partId: "barlow", visible: () => barlow !== "sans" });
+const demi = (r, y0, y1, mat, ouvert = true) => {
+  const g = ouvert ? new THREE.CylinderGeometry(r, r, y1 - y0, 48, 1, true, -Math.PI / 2 - 0.3, Math.PI + 0.3) : new THREE.CylinderGeometry(r, r, y1 - y0, 48);
+  const m = mesh(g, mat, XS, (y0 + y1) / 2, 0);
+  m.material.side = THREE.DoubleSide;
+  return m;
+};
+function construireTrain() {
+  for (const p of [focuser, barlowP, camera]) S.viderElement(p);
+  const t = train(), yS = t.yS;
+  const camBas = yS - 0.12;                                  // face avant de la caméra (capteur 12 mm en retrait)
+  const haut = t.yL === null ? camBas - 0.05 : t.yL + 0.15;  // bout du tube coulissant
+  // porte-oculaire : embase, tube coulissant, molettes
+  S.add(focuser, demi(0.36, RT - 0.05, RT + 0.3, M.noir()));
+  S.add(focuser, demi(0.25, RT + 0.05, haut, M.alu()));
+  S.add(focuser, demi(0.24, RT + 0.05, haut, M.flocage()));
+  S.add(focuser, mesh(new THREE.CylinderGeometry(0.035, 0.035, 1.3, 10).rotateX(Math.PI / 2), M.alu(), XS - 0.45, RT + 0.2, 0));
+  for (const s of [-1, 1]) S.add(focuser, mesh(new THREE.CylinderGeometry(0.17, 0.17, 0.09, 24).rotateX(Math.PI / 2), M.caoutchouc(), XS - 0.45, RT + 0.2, s * 0.62));
+  S.add(focuser, mesh(new THREE.BoxGeometry(0.22, 0.3, 0.5), M.noir(), XS - 0.36, RT + 0.2, 0));
+  // Barlow : lentille divergente au bas du fût, allonge éventuelle jusqu'à la caméra
+  if (t.yL !== null) {
+    const b = BARLOWS[barlow];
+    const lent = lentille(0.13, 0.025, 0.05, -0.012, -0.012);
+    lent.rotation.z = -Math.PI / 2; lent.position.set(XS, t.yL, 0);
+    S.add(barlowP, lent);
+    S.add(barlowP, demi(0.165, t.yL - 0.05, t.yL + 0.35, M.noir()));
+    S.add(barlowP, demi(0.2, t.yL + 0.26, t.yL + 0.35, M.alu()));
+    if (camBas > t.yL + 0.36) {
+      S.add(barlowP, demi(0.19, t.yL + 0.35, camBas, M.noir()));
+      for (let k = 0; k <= 3; k++) S.add(barlowP, mesh(new THREE.TorusGeometry(0.192, 0.012, 6, 32, Math.PI + 0.3).rotateX(Math.PI / 2), M.alu(), XS, t.yL + 0.35 + (camBas - t.yL - 0.35) * k / 3, 0));
+    }
+    barlowP.ancre.set(XS - 0.5, t.yL + 0.15, -0.4);
+    barlowP.nom = b.nom;
+    barlowP.texte = barlow === "x3"
+      ? "Lentille divergente glissée dans le porte-oculaire, avant le foyer : elle ouvre un peu le cône de lumière, qui converge plus loin. Avec une allonge, le capteur est à 100 mm de la lentille : la focale est triplée, 3 000 mm à f/15. Jupiter couvre alors ≈ 225 pixels, et chaque pixel voit 0,20″ : trois pixels pour la plus petite distance que le miroir sépare. C'est le bon réglage pour des pixels de 2,9 µm."
+      : "Lentille divergente glissée dans le porte-oculaire, avant le foyer : elle ouvre un peu le cône de lumière, qui converge plus loin. Vissée directement sur la caméra, le capteur est à 50 mm de la lentille : la focale double, 2 000 mm à f/10. Chaque pixel voit 0,30″, juste ce que demande le critère d'échantillonnage (λ/2D = 0,28″) : c'est la limite basse. Une caméra couleur, dont chaque couleur n'occupe qu'une partie des pixels, gagne à aller jusqu'à f/15.";
+    barlowP.chiffres = `Focale ≈ −50 mm · tirage ${b.tirage} mm → ×${b.M} · coefficient = 1 + tirage ÷ 50 · lumière par pixel divisée par ${b.M * b.M} par rapport à f/5`;
+  }
+  // caméra : boîtier cylindrique ouvert pour montrer le capteur, nez au coulant 31,75 mm
+  if (t.yL === null) S.add(camera, demi(0.16, haut - 0.3, camBas, M.alu()));
+  S.add(camera, demi(0.31, camBas, yS + 0.3, M.noir()));
+  S.add(camera, mesh(new THREE.CylinderGeometry(0.31, 0.31, 0.02, 48), M.noir(), XS, yS + 0.3, 0));
+  for (let k = 0; k < 4; k++) S.add(camera, mesh(new THREE.TorusGeometry(0.312, 0.014, 6, 48, Math.PI + 0.3).rotateX(Math.PI / 2), M.alu(), XS, yS + 0.05 + k * 0.07, 0));
+  const plaque = S.add(camera, mesh(new THREE.BoxGeometry(0.3, 0.02, 0.3), M.noir(), XS, yS - 0.01, 0));
+  plaque.material.color.set(0x2a2d34);
+  const capteur = S.add(camera, mesh(new THREE.BoxGeometry(0.112, 0.012, 0.063), M.noir(), XS, yS + 0.005, 0));
+  capteur.material.color.set(0x1d2740);
+  S.add(camera, mesh(new THREE.BoxGeometry(0.16, 0.1, 0.12), M.noir(), XS + 0.12, yS + 0.36, 0));
+  camera.ancre.set(XS + 0.45, yS + 0.55, -0.35);
+  poserRayons();
+  poserCable();
+}
+
+// ---------- Câble USB et ordinateur ----------
+const ordi = S.part("ordi", "Ordinateur d'acquisition", {
+  ancre: [7.0, 9.3, 1.6],
+  texte: "Un logiciel de capture (FireCapture, SharpCap) règle la caméra et enregistre la vidéo, image par image, dans un fichier SER. On choisit d'abord une pose courte, pour figer la turbulence, puis le gain, pour que les zones claires de Jupiter atteignent 60 à 70 % de l'histogramme : au-delà, elles saturent. Il faut un disque rapide et de la place : une vidéo de 2 minutes pèse plusieurs gigaoctets.",
+});
+const ECRAN = document.createElement("canvas"); ECRAN.width = 320; ECRAN.height = 200;
+const texEcran = new THREE.CanvasTexture(ECRAN); texEcran.colorSpace = THREE.SRGBColorSpace;
+{
+  const x = 5.8, z = 2.7;
+  S.add(ordi, mesh(new THREE.BoxGeometry(3.0, 0.12, 2.1), M.noir(), x, 7.06, z));
+  const pivot = new THREE.Group(); pivot.position.set(x, 7.12, z - 1.03); pivot.rotation.x = -0.22;
+  S.add(ordi, pivot);
+  const dos = mesh(new THREE.BoxGeometry(3.0, 2.0, 0.06), M.noir(), 0, 1.0, -0.04);
+  pivot.add(dos); dos.userData.partId = "ordi"; ordi.materials.add(dos.material);
+  const ecran = mesh(new THREE.PlaneGeometry(2.8, 1.75), new THREE.MeshBasicMaterial({ map: texEcran, toneMapped: false }), 0, 1.0, 0.0);
+  pivot.add(ecran); ecran.userData.partId = "ordi";
+  const clavier = S.add(ordi, mesh(new THREE.PlaneGeometry(2.6, 1.1).rotateX(-Math.PI / 2), M.caoutchouc(), x, 7.125, z + 0.25));
+  clavier.material.color.set(0x24272e);
+}
+const cable = S.part("cable", "Câble USB 3", { etiquette: false,
+  texte: "Il transporte la vidéo vers l'ordinateur : des centaines d'images par seconde. Un câble USB 3 court et de bonne qualité évite les images perdues.",
+  chiffres: "640 × 480 pixels × 8 bits × 200 i/s ≈ 60 Mo/s" });
+function poserCable() {
+  S.viderElement(cable);
+  const t = train(), a = monde(XS + 0.12, t.yS + 0.4, 0);
+  const courbe = new THREE.CatmullRomCurve3([a, a.clone().add(new THREE.Vector3(0.6, 0.6, 0.4)), new THREE.Vector3(4.6, 10.5, 0.6),
+    new THREE.Vector3(4.4, 7.6, 1.6), new THREE.Vector3(4.25, 7.08, 2.2)]);
+  S.add(cable, mesh(new THREE.TubeGeometry(courbe, 80, 0.035, 8), M.caoutchouc()));
+}
+
+// ---------- Table de la chaîne de traitement ----------
+{
+  const plateau = mesh(new THREE.BoxGeometry(23.4, 0.14, 3.6), M.bois(), 15.1, 6.93, 2.5);
+  S.scene.add(plateau);
+  for (const x of [3.8, 26.4]) for (const z of [1.0, 4.0]) S.scene.add(mesh(new THREE.CylinderGeometry(0.08, 0.08, 6.86, 10), M.alu(), x, 3.43, z));
+}
+
+// ---------- Jupiter et air turbulent ----------
+const C_AIR = P0.clone().addScaledVector(AXE, (21 - P0.y) / AXE.y); // l'axe du tube traverse la couche d'air
+const jupiter = S.part("jupiter", "Jupiter", {
+  ancre: [0, 0, 0],
+  texte: "La plus grosse planète du Système solaire, et la plus facile à filmer. Elle tourne sur elle-même en moins de 10 heures : ses détails défilent visiblement en quelques minutes, ce qui limite la durée de chaque vidéo. Bandes claires (zones) et sombres (ceintures), Grande Tache rouge, festons bleutés et ovales blancs sont les détails à aller chercher.",
+  chiffres: "Diamètre apparent 44 à 50″ à l'opposition (ici 45″) · rotation 9 h 55 min (9 h 50 à l'équateur) · aplatissement 6,5 %",
+});
+const P_JUP = P0.clone().addScaledVector(AXE, 31);
+{
+  const g = new THREE.SphereGeometry(2, 64, 48).scale(1, APLAT, 1);
+  const sph = S.add(jupiter, mesh(g, M.astre(textures.jupiter()), P_JUP.x, P_JUP.y, P_JUP.z));
+  sph.rotation.y = -2.0;
+  jupiter.ancre.copy(P_JUP).add(new THREE.Vector3(0, 2.4, 0));
+}
+const air = S.part("air", "Air turbulent", {
+  ancre: [C_AIR.x + 3.3, C_AIR.y + 1.8, C_AIR.z],
+  texte: "Des bulles d'air de températures différentes dévient la lumière, chacune un peu à sa façon. Au foyer, l'image de Jupiter se décale, se déforme et se brouille, et cela change des dizaines de fois par seconde. Une pose d'une seconde mélangerait tous ces instants en une image floue ; une pose de quelques millisecondes en fige un seul. Voir le support « Seeing et turbulence ».",
+});
+const LARG = 5.2, Y0_AIR = 19.5, Y1_AIR = 22.5;
+const bulles = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(0.5, 1), M.air(0xffffff, 0.2), 4000);
+bulles.frustumCulled = false;
+S.add(air, bulles);
+let cellules = [];
+const chaud = new THREE.Color(COULEURS.orange), froid = new THREE.Color(COULEURS.froid);
+function remplirAir() {
+  const r = alea(11), r0 = mod.r0 * 10, pas = Math.max(r0, 0.22);
+  cellules = [];
+  const n = Math.floor(LARG / pas), ny = Math.max(1, Math.floor((Y1_AIR - Y0_AIR) / pas));
+  for (let i = 0; i < n; i++) for (let j = 0; j < ny; j++) for (let k = 0; k < n; k++) {
+    if (r() > 0.42 || cellules.length >= 4000) continue;
+    cellules.push({ x: -LARG / 2 + (i + 0.2 + r() * 0.6) * pas, y: Y0_AIR + (j + 0.2 + r() * 0.6) * pas, z: -LARG / 2 + (k + 0.2 + r() * 0.6) * pas,
+      t: r0 * (0.75 + r() * 0.5), ph: r() * 6.28, c: r() < 0.5 });
+  }
+  cellules.forEach((c, q) => bulles.setColorAt(q, c.c ? chaud : froid));
+  if (bulles.instanceColor) bulles.instanceColor.needsUpdate = true;
+  bulles.count = cellules.length;
+}
+const m4 = new THREE.Matrix4(), q0 = new THREE.Quaternion(), v3 = new THREE.Vector3(), sc = new THREE.Vector3();
+function animerAir(time) {
+  const enr = (v) => ((v + LARG / 2) % LARG + LARG) % LARG - LARG / 2;
+  cellules.forEach((c, q) => {
+    v3.set(C_AIR.x + enr(c.x + 0.5 * time), c.y + 0.08 * Math.sin(time * 0.7 + c.ph), C_AIR.z + c.z);
+    const bord = Math.min(1, (LARG / 2 - Math.abs(v3.x - C_AIR.x)) / 0.4);
+    sc.setScalar(Math.max(0.001, c.t * bord * (1 + 0.12 * Math.sin(time * 1.3 + c.ph * 2))));
+    bulles.setMatrixAt(q, m4.compose(v3, q0, sc));
+  });
+  bulles.instanceMatrix.needsUpdate = true;
+}
+
+// ---------- Trajet de la lumière ----------
+const lum = faisceau(0.5, 0.26, 80);
+S.scene.add(lum.group);
+const ENTREES = [[0.75, 0], [-0.75, 0], [0, 0.75], [0, -0.75], [0.4, 0.45], [-0.45, -0.35]];
+function poserRayons(time = 0) {
+  const t = train(), ampl = 0.05 + 0.06 * (S.state.seeing ?? 2);
+  const foyer = new THREE.Vector3(XS, DF, 0), capteur = new THREE.Vector3(XS, t.yS, 0);
+  lum.poser(ENTREES.map(([y, z], i) => {
+    const e = monde(TUBE_FRONT, y, z);
+    const haut = (Y1_AIR + 0.4 - e.y) / AXE.y, bas = (Y0_AIR - 0.4 - e.y) / AXE.y;
+    const d1 = e.clone().addScaledVector(AXE, haut + 6), d2 = e.clone().addScaledVector(AXE, haut);
+    const ond = (k) => new THREE.Vector3(Math.sin(time * 3.1 + i * 1.7 + k) * ampl, 0, Math.cos(time * 2.3 + i * 2.9 + k * 1.3) * ampl);
+    const m1 = e.clone().addScaledVector(AXE, haut * 0.68 + bas * 0.32).add(ond(0));
+    const m2 = e.clone().addScaledVector(AXE, haut * 0.34 + bas * 0.66).add(ond(2));
+    const d3 = e.clone().addScaledVector(AXE, bas);
+    // dans le tube : primaire, secondaire (plan x − XS = y), puis Barlow et capteur
+    const r = Math.hypot(y, z), P = new THREE.Vector3(XP + r * r / (4 * F), y, z), Ff = new THREE.Vector3(XP + F, 0, 0);
+    const s = (XS - P.x + P.y) / ((Ff.x - P.x) - (Ff.y - P.y)), Q = P.clone().lerp(Ff, s);
+    const pts = [d1, d2, m1, m2, d3, e, monde(P.x, P.y, P.z), monde(Q.x, Q.y, Q.z)];
+    const cols = [SEG[0], SEG[0], SEG[0], SEG[0], SEG[0], SEG[1], SEG[2]];
+    if (t.yL === null) { pts.push(monde(capteur.x, capteur.y, capteur.z)); cols.push(SEG[2]); }
+    else {
+      const L = Q.clone().lerp(foyer, (t.yL - Q.y) / (foyer.y - Q.y));
+      pts.push(monde(L.x, L.y, L.z), monde(capteur.x, capteur.y, capteur.z)); cols.push(SEG[2], SEG[3]);
+    }
+    return { pts, cols };
+  }));
+}
+const visLum = () => S.state.lumiere;
+S.label("Lumière de Jupiter", () => P0.clone().addScaledVector(AXE, 25.5).add(new THREE.Vector3(1.2, 0, 0)), { lumiere: true, visible: visLum });
+
+// ---------- Le film, le tri, l'empilement ----------
+const Y_FILM = 9.25, Z_FILM = 2.5, X_FILM0 = 7.75, X_TRI = 15.3, X_PILE = 18.6, X_EMP = 21.7, X_OND = 25.0;
+const PAS = 1.45, DT_PLAQUE = 0.5, VIT = PAS / DT_PLAQUE, PLAQUE = 1.2;
+const film = S.part("film", "Le film", {
+  ancre: [10.4, Y_FILM + 1.05, Z_FILM],
+  texte: "La vidéo est une suite de milliers d'images très courtes. Chacune n'a reçu que peu de lumière : elle est bruitée. Et chacune fige un instant différent de la turbulence : Jupiter s'y décale, s'y étire, s'y brouille plus ou moins. Le film défile ici au ralenti ; après le tri, le cadre des images gardées s'allume.",
+});
+const tri = S.part("tri", "Tri des images", {
+  ancre: [X_TRI, 10.75, Z_FILM],
+  texte: "Le logiciel d'empilement (AutoStakkert!, gratuit) mesure la netteté de chaque image, puis les classe de la meilleure à la pire. On ne garde que les meilleures, en général 5 à 25 % : garder trop d'images ajoute du flou, en garder trop peu laisse du bruit. Le bon réglage dépend de la nuit.",
+});
+const pile = S.part("pile", "Alignement et empilement", {
+  ancre: [X_PILE, 10.35, Z_FILM],
+  texte: "La turbulence ne déplace pas toute la planète de la même façon : le logiciel aligne séparément des centaines de petits carrés (points d'alignement), puis fait la moyenne des images gardées. Le bruit, différent sur chaque image, s'efface : il est divisé par la racine carrée du nombre d'images. Jupiter tourne pendant ce temps : au-delà de ≈ 2 minutes de vidéo, ses détails s'étalent.",
+});
+const emp = S.part("empilee", "Image empilée", { ancre: [X_EMP, 11.25, Z_FILM],
+  texte: "Le résultat de l'empilement : beaucoup moins de bruit qu'une image brute, et plus net que la moyenne des images. Elle paraît pourtant douce : la diffraction et la turbulence restante ont étalé chaque détail sur quelques pixels. C'est l'étape suivante qui va les faire ressortir." });
+const ond = S.part("ondelettes", "Ondelettes", { ancre: [X_OND, 11.25, Z_FILM],
+  texte: "RegiStax (gratuit) décompose l'image empilée en couches de détails, des plus fins aux plus larges, et l'on renforce chaque couche à la main. Les détails ressortent, mais le bruit aussi : il faut avoir empilé des centaines d'images pour accentuer sans faire apparaître de grain. Trop forcées, les ondelettes dessinent des contours artificiels le long des bandes et du bord du disque.",
+  chiffres: "Couches 1 et 2 renforcées · ensuite : couleurs, contraste, et dérotation des vidéos successives (WinJUPOS)" });
+
+// bande de film perforée
+{
+  const x0 = X_FILM0 - 0.8, x1 = X_TRI + 0.1, l = x1 - x0;
+  const fond = S.add(film, mesh(new THREE.BoxGeometry(l, 1.7, 0.03), M.noir(), (x0 + x1) / 2, Y_FILM, Z_FILM - 0.06));
+  fond.material.color.set(0x15171c);
+  const trous = Math.floor(l / 0.26);
+  const geo = new THREE.PlaneGeometry(0.1, 0.12), mat = M.lumineux(0x5a6270);
+  const inst = new THREE.InstancedMesh(geo, mat, trous * 2);
+  for (let k = 0; k < trous; k++) for (const s of [-1, 1]) {
+    inst.setMatrixAt(k * 2 + (s > 0), m4.compose(v3.set(x0 + 0.13 + k * 0.26, Y_FILM + s * 0.74, Z_FILM - 0.04), q0, sc.set(1, 1, 1)));
+  }
+  S.add(film, inst);
+}
+// portique du tri et corbeille des images écartées
+{
+  for (const s of [-1, 1]) S.add(tri, mesh(new THREE.BoxGeometry(0.12, 3.5, 0.12), M.alu(), X_TRI, 7 + 1.75, Z_FILM + s * 0.95));
+  S.add(tri, mesh(new THREE.BoxGeometry(0.16, 0.16, 2.1), M.alu(), X_TRI, 10.5, Z_FILM));
+  const fente = S.add(tri, mesh(new THREE.BoxGeometry(0.04, 0.06, 1.7), M.lumineux(COULEURS.ambre, 0.8), X_TRI, 10.38, Z_FILM));
+  fente.userData.lueur = true;
+  const XB = X_TRI + 0.85;
+  for (const [w, d, x, z] of [[1.7, 0.05, XB, Z_FILM + 0.85], [1.7, 0.05, XB, Z_FILM - 0.85], [0.05, 1.7, XB - 0.85, Z_FILM], [0.05, 1.7, XB + 0.85, Z_FILM]])
+    S.add(tri, mesh(new THREE.BoxGeometry(w, 0.9, d), M.noir(), x, 7.45, z));
+  S.add(tri, mesh(new THREE.BoxGeometry(1.7, 0.04, 1.7), M.noir(), XB, 7.02, Z_FILM));
+}
+const haloTri = halo(COULEURS.ambre, 0.8); haloTri.position.set(X_TRI, 10.3, Z_FILM); S.scene.add(haloTri);
+
+// plaques : une image du film (cadre coloré selon le tri)
+const matImage = (tex) => new THREE.MeshBasicMaterial({ map: tex, toneMapped: false, transparent: true });
+function plaque(part, tex, taille = PLAQUE) {
+  const g = new THREE.Group();
+  const cadre = mesh(new THREE.BoxGeometry(taille + 0.12, taille + 0.12, 0.04), M.noir());
+  cadre.material.color.set(0x2a2e36);
+  const image = mesh(new THREE.PlaneGeometry(taille, taille), matImage(tex), 0, 0, 0.025);
+  g.add(cadre, image);
+  S.add(part, g);
+  return { g, cadre, image };
+}
+const N_PLAQUES = 12, PX_PLAQUE = 96;
+const plaques = [];
+for (let k = 0; k < N_PLAQUES; k++) {
+  const cv = document.createElement("canvas"); cv.width = cv.height = PX_PLAQUE;
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const p = plaque(film, tex);
+  p.cv = cv; p.tex = tex; p.t0 = -1e9; p.g.visible = false;
+  plaques.push(p);
+}
+let prochaine = 0, kPlaque = 0; // instant de la prochaine plaque
+function lancerPlaque(t0) {
+  const p = plaques[kPlaque++ % N_PLAQUES];
+  const ctx = p.cv.getContext("2d");
+  ctx.imageSmoothingEnabled = cvBrute.width >= PX_PLAQUE;
+  ctx.drawImage(cvBrute, 0, 0, PX_PLAQUE, PX_PLAQUE);
+  p.tex.needsUpdate = true;
+  p.t0 = t0; p.gardee = brute.gardee; p.g.visible = true;
+}
+const A_TRI = (X_TRI - X_FILM0) / VIT, A_PILE = A_TRI + (X_PILE - X_TRI) / VIT;
+const cAmbre = new THREE.Color(COULEURS.ambre), cGris = new THREE.Color(0x2a2e36);
+function animerPlaques(time) {
+  for (const p of plaques) {
+    if (!p.g.visible) continue;
+    const a = time - p.t0;
+    let x = X_FILM0 + VIT * a, y = Y_FILM, op = 1, ech = 1, rz = 0, z = Z_FILM;
+    if (a > A_TRI) {
+      p.cadre.material.color.copy(p.gardee ? cAmbre : cGris);
+      if (p.gardee) {
+        if (a > A_PILE) { const f = Math.min(1, (a - A_PILE) / 0.45); x = X_PILE; z = Z_FILM + 0.25 - 0.2 * f; op = 1 - f; if (f >= 1) p.g.visible = false; }
+      } else {
+        const f = Math.min(1, (a - A_TRI) / 0.75);
+        x = X_TRI + 0.85 * f; y = Y_FILM - 1.9 * f * f; ech = 1 - 0.55 * f; rz = 0.9 * f; op = 1 - 0.7 * f;
+        if (f >= 1) p.g.visible = false;
+      }
+    } else p.cadre.material.color.copy(cGris);
+    p.g.position.set(x, y, z + 0.02);
+    p.g.scale.setScalar(ech); p.g.rotation.z = rz;
+    p.image.material.opacity = op;
+  }
+}
+
+// pile alignée et images finales (textures de taille fixe, redessinées à chaque changement)
+const PX_TEX = 256;
+const cvTexEmp = document.createElement("canvas"), cvTexOnd = document.createElement("canvas");
+cvTexEmp.width = cvTexEmp.height = cvTexOnd.width = cvTexOnd.height = PX_TEX;
+const texEmp = new THREE.CanvasTexture(cvTexEmp), texOnd = new THREE.CanvasTexture(cvTexOnd);
+for (const t of [texEmp, texOnd]) t.colorSpace = THREE.SRGBColorSpace;
+const PAQUET = [];
+{
+  const r = alea(321);
+  for (let k = 0; k < 9; k++) {
+    const p = plaque(pile, texEmp);
+    p.image.material.opacity = 0.5;
+    p.dx = (r() - 0.5) * 2; p.dy = (r() - 0.5) * 2; p.rot = (r() - 0.5) * 2;
+    PAQUET.push(p);
+  }
+  S.add(pile, mesh(new THREE.CylinderGeometry(0.05, 0.05, 1.6, 10), M.alu(), X_PILE, 7.8, Z_FILM - 0.6));
+  S.add(pile, mesh(new THREE.CylinderGeometry(0.4, 0.5, 0.1, 24), M.noir(), X_PILE, 7.05, Z_FILM - 0.6));
+}
+const TAILLE_FIN = 2.4;
+const finEmp = plaque(emp, texEmp, TAILLE_FIN), finOnd = plaque(ond, texOnd, TAILLE_FIN);
+for (const [f, x, part] of [[finEmp, X_EMP, emp], [finOnd, X_OND, ond]]) {
+  f.g.position.set(x, 9.6, Z_FILM); f.g.rotation.x = -0.08;
+  S.add(part, mesh(new THREE.CylinderGeometry(0.06, 0.06, 1.6, 12), M.alu(), x, 7.8, Z_FILM - 0.2));
+  S.add(part, mesh(new THREE.CylinderGeometry(0.45, 0.55, 0.1, 24), M.noir(), x, 7.05, Z_FILM - 0.2));
+}
+const flux = faisceau(0.35, 0.3, 40);
+S.scene.add(flux.group);
+flux.poser([
+  { pts: [[X_PILE + 0.8, Y_FILM, Z_FILM], [X_EMP - TAILLE_FIN / 2 - 0.15, 9.6, Z_FILM]], cols: [SEG[2]] },
+  { pts: [[X_EMP + TAILLE_FIN / 2 + 0.15, 9.6, Z_FILM], [X_OND - TAILLE_FIN / 2 - 0.15, 9.6, Z_FILM]], cols: [SEG[3]] },
+]);
+function nbPaquet() { return clamp(Math.round(Math.log10(mod.Nk + 1) * 2.6), 1, 9); }
+function animerPaquet(time) {
+  const n = nbPaquet(), fige = S.reduced || !S.state.anim;
+  const c = time % 5, a = fige ? 1 : c < 1.2 ? 0 : c < 3 ? (1 - Math.cos(Math.PI * (c - 1.2) / 1.8)) / 2 : 1;
+  PAQUET.forEach((p, k) => {
+    p.g.visible = k < n;
+    p.g.position.set(X_PILE + p.dx * 0.12 * (1 - a), Y_FILM + p.dy * 0.12 * (1 - a), Z_FILM - 0.06 - k * 0.11);
+    p.g.rotation.z = p.rot * 0.06 * (1 - a);
+    p.image.material.opacity = k === 0 ? 1 : 0.45;
+  });
+}
+
+const lblFilm = S.label("", () => new THREE.Vector3(11.4, Y_FILM - 1.25, Z_FILM + 0.3), { lumiere: true });
+const lblGard = S.label("", () => new THREE.Vector3((X_TRI + X_PILE) / 2 + 0.2, Y_FILM + 1.0, Z_FILM + 0.2), { lumiere: true });
+const lblEcart = S.label("", () => new THREE.Vector3(X_TRI + 0.85, 8.25, Z_FILM + 1.0), { lumiere: true });
+
+// ---------- Écran de l'ordinateur ----------
+function dessinerEcran() {
+  const c = ECRAN.getContext("2d"), m = mod;
+  c.fillStyle = "#0b1019"; c.fillRect(0, 0, 320, 200);
+  c.fillStyle = "#182133"; c.fillRect(0, 0, 320, 20);
+  c.fillStyle = "#c4d0e0"; c.font = "11px Arial"; c.textAlign = "left";
+  c.fillText("Capture planétaire · Jupiter", 8, 14);
+  c.fillStyle = "#000"; c.fillRect(8, 28, 164, 164);
+  c.imageSmoothingEnabled = cvBrute.width >= 164;
+  if (cvBrute.width) c.drawImage(cvBrute, 8, 28, 164, 164);
+  c.fillStyle = "#c4d0e0"; c.font = "12px Arial";
+  const lignes = [`Pose ${S.state.pose} ms`, `${m.fps} images/s`, "Fenêtre 640 × 480", "Histogramme"];
+  lignes.forEach((l, i) => c.fillText(l, 184, 44 + i * 22));
+  c.fillStyle = "#26314a"; c.fillRect(184, 116, 124, 8);
+  c.fillStyle = "#ffc861"; c.fillRect(184, 116, 124 * 0.68, 8);
+  c.fillStyle = "#ff6b5e"; c.beginPath(); c.arc(190, 160, 5, 0, 2 * Math.PI); c.fill();
+  c.fillStyle = "#c4d0e0"; c.fillText("Enregistrement", 200, 164);
+  c.fillText(`${ent(Math.min(nImg * Math.max(1, Math.round(m.fps / 8)), m.Ntot))} / ${ent(m.Ntot)}`, 184, 184);
+  texEcran.needsUpdate = true;
+}
+
+// ---------- Encart : image brute, image empilée, graphique de qualité ----------
+function dessinerApercu() {
+  const ap = S.apercu, cv = ap.canvas, W0 = cv.clientWidth, m = mod;
+  if (!W0) return;
+  const dpr = Math.min(devicePixelRatio, 2), gap = 10, lab = 18, s = Math.floor((W0 - gap) / 2), hg = Math.round(W0 * 0.26);
+  const H = s + lab + gap + hg + 4;
+  if (cv.width !== Math.round(W0 * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W0 * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W0, H);
+  const petit = W0 < 300, ond_ = S.state.ondelettes;
+  const vues = [{ img: cvBrute, x: 0, t: petit ? "Brute" : "Une image brute" }, { img: ond_ ? cvOnd : cvEmp, x: s + gap, t: petit ? (ond_ ? "Ondelettes" : "Empilée") : (ond_ ? "Empilée + ondelettes" : "Empilée") }];
+  for (const v of vues) {
+    ctx.fillStyle = "#000"; ctx.fillRect(v.x, 0, s, s);
+    ctx.imageSmoothingEnabled = v.img.width >= s * dpr * 0.9;
+    if (v.img.width) ctx.drawImage(v.img, v.x, 0, s, s);
+    ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1; ctx.strokeRect(v.x + 0.5, 0.5, s - 1, s - 1);
+    ctx.font = `${petit ? 10 : 11.5}px Arial`; ctx.textAlign = "center"; ctx.fillStyle = "#c4d0e0";
+    ctx.fillText(v.t, v.x + s / 2, s + 13);
+  }
+  // pastille de tri sur l'image brute
+  ctx.font = `${petit ? 9 : 10.5}px Arial`; ctx.textAlign = "left";
+  ctx.fillStyle = brute.gardee ? "#ffc861" : "#8b96a8";
+  ctx.fillText(brute.gardee ? "gardée" : "écartée", 5, 13);
+  // graphique de qualité : points dans l'ordre du film, courbe après tri, part gardée
+  const y0 = s + lab + gap, xc = W0 * m.p;
+  ctx.fillStyle = "rgba(255,200,97,0.12)"; ctx.fillRect(0, y0, xc, hg);
+  ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.strokeRect(0.5, y0 + 0.5, W0 - 1, hg - 1);
+  const yq = (q) => y0 + hg - 3 - q * (hg - 8);
+  ctx.fillStyle = "rgba(196,208,224,0.45)";
+  m.ech_.forEach((e, k) => ctx.fillRect(k / (K - 1) * (W0 - 4) + 1.5, yq(e.q) - 0.8, 1.6, 1.6));
+  ctx.strokeStyle = "#ffc861"; ctx.lineWidth = 1.6; ctx.beginPath();
+  m.tri.forEach((e, k) => ctx[k ? "lineTo" : "moveTo"](k / (K - 1) * (W0 - 4) + 2, yq(e.q)));
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(255,200,97,0.8)"; ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(xc, y0); ctx.lineTo(xc, y0 + hg); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = "#c4d0e0"; ctx.font = `${petit ? 9 : 10.5}px Arial`;
+  ctx.textAlign = "right"; ctx.fillText("qualité", W0 - 5, y0 + 12);
+  ctx.textAlign = xc > W0 * 0.6 ? "right" : "left";
+  ctx.fillStyle = "#ffc861"; ctx.fillText(`${Math.round(m.p * 100)} % gardées`, xc + (xc > W0 * 0.6 ? -4 : 4), y0 + hg - 6);
+}
+function legendeApercu() {
+  const m = mod, st = S.state, rac = Math.sqrt(m.Nk);
+  let h2, p;
+  if (m.Nk < 40) {
+    h2 = "Trop peu d'images empilées";
+    p = `${ent(m.Nk)} image${m.Nk > 1 ? "s" : ""} ne divise${m.Nk > 1 ? "nt" : ""} le bruit que par ${fr(rac)} : il reste du grain, que les ondelettes font ressortir. Gardez un pourcentage plus élevé, ou filmez plus longtemps.`;
+  } else if (m.Speak < 45) {
+    h2 = "Images trop sombres";
+    p = `En ${st.pose} ms, chaque image ne reçoit que ≈ ${Math.round(m.Speak)} e⁻ par pixel dans les zones claires : le bruit est si fort que le logiciel trie et aligne mal les images. Allongez un peu la pose : 5 à 10 ms à f/15.`;
+  } else if (st.pose >= 25) {
+    h2 = "La turbulence n'est plus figée";
+    p = `Une pose de ${st.pose} ms mélange plusieurs états de l'air : toutes les images se ressemblent, floues, et le tri n'a plus rien à choisir. Raccourcissez la pose, quitte à monter le gain.`;
+  } else if (m.rot > DAWES) {
+    h2 = "Jupiter a tourné pendant la vidéo";
+    p = `En ${duree(m.T)}, un détail au centre du disque s'est déplacé de ${fr(m.rot, 2)}″, plus que la limite de Dawes du miroir (0,58″) : il s'étale. Limitez la vidéo à ≈ 2 minutes, ou utilisez la dérotation (WinJUPOS).`;
+  } else if (m.p > 0.5) {
+    h2 = "Trop d'images gardées";
+    p = "Les images floues diluent les bonnes : l'empilement ressemble alors à une pose longue. Ne gardez que les meilleures, en général 5 à 25 %.";
+  } else if (barlow === "sans") {
+    h2 = "Image sous-échantillonnée";
+    p = "À f/5, chaque pixel voit 0,6″, autant que la limite de Dawes : les détails les plus fins tombent entre deux pixels. Une Barlow ×2 ou ×3 agrandit l'image sur le capteur.";
+  } else if (m.s > 3) {
+    h2 = "Nuit très turbulente";
+    p = `Par ${fr(m.s)}″ de seeing, même les meilleures images restent floues : le tri limite les dégâts, il ne fait pas de miracle. Mieux vaut filmer quand Jupiter est haute dans le ciel, une autre nuit.`;
+  } else {
+    h2 = "Les détails sortent de la turbulence";
+    p = `Le tri ne garde que les instants où l'air était calme, l'empilement efface le bruit. ${st.ondelettes ? "Les ondelettes font ensuite ressortir les festons, la Grande Tache rouge et les ovales blancs." : "Activez les ondelettes pour accentuer les détails."}`;
+  }
+  S.apercu.legende.innerHTML = `<h2>${h2}</h2>
+    <p class="spec">${ent(m.Ntot)} images (${m.fps} i/s pendant ${duree(m.T)}) · ${ent(m.Nk)} gardées · bruit ÷ ${fr(rac, rac < 10 ? 1 : 0)}</p>
+    <p class="spec">Netteté : ${fr(m.fwhmBrute)}″ en moyenne sur une image → ${fr(m.fwhmEmp)}″ après tri et empilement · limite de Dawes 0,58″</p>
+    <p>${p}</p>
+    <p>Graphique : qualité de chaque image, points dans l'ordre du film, courbe ambre après tri. Images simulées.</p>`;
+}
+
+// ---------- Mise à jour ----------
+function choisirBarlow(id) {
+  barlow = id;
+  for (const k in BARLOWS) document.getElementById(`r-b-${k}`).setAttribute("aria-pressed", String(k === barlow));
+  document.querySelector("#panel header p").textContent = `Exemple : Newton 200/1000${barlow === "sans" ? " seul · f/5" : ` + Barlow ×${BARLOWS[barlow].M} · f/${5 * BARLOWS[barlow].M}`}`;
+  construireTrain();
+  aRefaire();
+}
+let sale = true;
+function aRefaire() { sale = true; }
+let r0Air = 0;
+function maj() {
+  sale = false;
+  const m = modele();
+  if (m.r0 !== r0Air) { r0Air = m.r0; remplirAir(); }
+  empiler();
+  for (const [cv, src] of [[cvTexEmp, cvEmp], [cvTexOnd, cvOnd]]) {
+    const c = cv.getContext("2d");
+    c.imageSmoothingEnabled = src.width >= PX_TEX; c.clearRect(0, 0, PX_TEX, PX_TEX); c.drawImage(src, 0, 0, PX_TEX, PX_TEX);
+  }
+  texEmp.needsUpdate = texOnd.needsUpdate = true;
+  finOnd.image.material.opacity = S.state.ondelettes ? 1 : 0.3;
+  genererBrute();
+  // fiches et étiquettes
+  const st = S.state;
+  lblFilm.el.textContent = `Film : ${m.fps} images par seconde (ralenti)`;
+  lblGard.el.textContent = `Gardées : ${st.garde} %`;
+  lblEcart.el.textContent = `Écartées : ${100 - st.garde} %`;
+  air.chiffres = `Seeing ${fr(m.s)}″ · cellules d'air (r₀) ≈ ${Math.round(m.r0 * 100)} cm : le miroir de 200 mm en couvre ≈ ${Math.max(1, Math.round(m.DR ** 2))} · l'image s'agite de ≈ ±${fr(m.sigT)}″ · altitude très comprimée sur le schéma`;
+  film.chiffres = `Pose ${st.pose} ms · ${m.fps} images par seconde · ≈ ${ent(m.Speak)} e⁻ par pixel dans les zones claires → bruit ≈ ${Math.round(100 / Math.sqrt(m.Speak))} % sur une image`;
+  tri.chiffres = `${st.garde} % gardées : ${ent(m.Nk)} images sur ${ent(m.Ntot)}`;
+  pile.chiffres = `${ent(m.Nk)} images → bruit divisé par ${fr(Math.sqrt(m.Nk), Math.sqrt(m.Nk) < 10 ? 1 : 0)} · en ${duree(m.T)}, un détail au centre du disque tourne de ${fr(m.rot, 2)}″`;
+  emp.chiffres = `Netteté ≈ ${fr(m.fwhmEmp)}″ (largeur à mi-hauteur d'un détail ponctuel) · une image brute : ${fr(m.fwhmBrute)}″ en moyenne · pose longue : ${fr(m.s)}″`;
+  monture.chiffres = `Fenêtre de 640 × 480 pixels à ${ent(m.F)} mm : ${fr(640 * m.ech / 60)}′ × ${fr(480 * m.ech / 60)}′, pour un disque de Jupiter de 0,75′`;
+  ordi.chiffres = `${m.fps} i/s × ${duree(m.T)} = ${ent(m.Ntot)} images · ≈ ${fr(m.Ntot * 640 * 480 / 1e9)} Go en 640 × 480, 8 bits · fichier SER`;
+  poserRayons(S.time);
+  legendeApercu();
+  dessinerApercu();
+  dessinerEcran();
+  S.refreshInfo();
+}
+
+// ---------- Animation ----------
+let prochaineImage = 0, largeur = 0, prochainsRayons = 0;
+S.onFrame(({ time }) => {
+  if (sale) maj();
+  lum.group.visible = S.state.lumiere;
+  lum.photons.visible = S.state.anim && !S.reduced;
+  if (S.state.lumiere) {
+    if (time >= prochainsRayons || time < prochainsRayons - 1) { poserRayons(time); prochainsRayons = time + 0.07; }
+    lum.animer(time, 3);
+  }
+  flux.photons.visible = S.state.anim && !S.reduced;
+  flux.animer(time, 3);
+  animerAir(time);
+  // le film : une nouvelle image brute tous les 1/8 s ; une plaque toutes les 0,5 s, à intervalles exacts
+  if (time >= prochaineImage) {
+    prochaineImage = time + 0.125;
+    genererBrute();
+    dessinerApercu();
+    dessinerEcran();
+  }
+  if (time >= prochaine) {
+    if (time - prochaine > 2) prochaine = time;
+    lancerPlaque(prochaine);
+    prochaine += DT_PLAQUE;
+  }
+  animerPlaques(time);
+  animerPaquet(time);
+  const w = S.apercu.canvas.clientWidth;
+  if (w !== largeur) { largeur = w; dessinerApercu(); }
+});
+
+modele();
+construireTrain();
+// au départ, le film est déjà plein
+for (let k = 6; k >= 1; k--) { genererBrute(); lancerPlaque(-k * DT_PLAQUE); }
+for (const k in BARLOWS) document.getElementById(`r-b-${k}`).setAttribute("aria-pressed", String(k === barlow));
+S.start();
+</script>
+</body>
+</html>

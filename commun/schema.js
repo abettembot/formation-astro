@@ -306,6 +306,91 @@ function cvMercure() {
     }
   });
 }
+let _cvJupiter;
+function cvJupiter() {
+  return _cvJupiter ??= canvasDessin(1024, 512, (ctx, w, h) => {
+    // bandes : zones claires et ceintures sombres, du pôle Nord (haut) au pôle Sud [latitude, couleur]
+    const BANDES = [[90, "#77746d"], [58, "#86806f"], [46, "#958a76"], [40, "#b1a387"], [35, "#c8b99b"], [31, "#bba98a"],
+      [28.5, "#9e8266"], [24, "#a2876a"], [22, "#d8c9ab"], [19.5, "#ddcfb1"], [18, "#a27454"], [15, "#8d5c40"], [10, "#93644a"],
+      [8, "#a67f63"], [6.5, "#d8c7aa"], [3, "#ebdfc6"], [-3, "#ece0c8"], [-6.5, "#d9c6a8"], [-8, "#a57a5a"], [-11, "#94664a"],
+      [-13.5, "#b39276"], [-16, "#9f7254"], [-19.5, "#956a4d"], [-21, "#cfbb9b"], [-25, "#e2d4b8"], [-27, "#d3c1a2"],
+      [-29, "#a88c6e"], [-33, "#a48a6d"], [-36, "#c4b598"], [-44, "#a79b84"], [-58, "#8a8376"], [-90, "#77746d"]];
+    const g = ctx.createLinearGradient(0, 0, 0, h);
+    for (const [lat, c] of BANDES) g.addColorStop((90 - lat) / 180, c);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, w, h);
+    const r = alea(53);
+    // tache elliptique : demi-axes en degrés de longitude et de latitude, répétée de part et d'autre de la couture
+    const tache = (lon, lat, dl, db, couleur) => {
+      ctx.fillStyle = couleur;
+      for (const dx of [0, -w, w]) { ctx.beginPath(); ctx.ellipse(ux(lon, w) + dx, vy(lat, h), dl / 360 * w, db / 180 * h, 0, 0, 2 * Math.PI); ctx.fill(); }
+    };
+    // bords de bandes irréguliers : des volutes prennent la couleur d'une latitude voisine
+    const col = ctx.getImageData(0, 0, 1, h).data;
+    const teinte = (lat, a) => {
+      const y = Math.round(Math.min(h - 1, Math.max(0, vy(lat, h))));
+      return `rgba(${col[y * 4]},${col[y * 4 + 1]},${col[y * 4 + 2]},${a})`;
+    };
+    for (let i = 0; i < 2600; i++) {
+      const lat = (r() - 0.5) * 120, dlat = (r() - 0.5) * 5;
+      tache(r() * 360 - 180, lat, 1.5 + r() * 5, 0.5 + r() * 1.2, teinte(lat + dlat, 0.35 + r() * 0.3));
+    }
+    // stries fines le long des parallèles
+    for (let i = 0; i < 1400; i++) {
+      const lat = (r() - 0.5) * 150, x0 = r() * w, L = 20 + r() * r() * 260, y = vy(lat, h), amp = 0.5 + r() * 1.5, ph = r() * 6.28;
+      ctx.strokeStyle = r() < 0.5 ? `rgba(80,52,34,${0.05 + r() * 0.08})` : `rgba(250,240,220,${0.05 + r() * 0.08})`;
+      ctx.lineWidth = 0.6 + r() * 1.6;
+      for (const dx of [0, -w]) {
+        ctx.beginPath();
+        for (let k = 0; k <= 8; k++) ctx[k ? "lineTo" : "moveTo"](x0 + dx + L * k / 8, y + amp * Math.sin(ph + k * 0.9));
+        ctx.stroke();
+      }
+    }
+    // régions polaires marbrées
+    for (let i = 0; i < 500; i++) {
+      const lat = (r() < 0.5 ? 1 : -1) * (45 + r() * 40);
+      tache(r() * 360 - 180, lat, 1 + r() * 4, 0.6 + r() * 1.5, r() < 0.5 ? "rgba(70,62,52,0.08)" : "rgba(220,214,200,0.07)");
+    }
+    // ceinture équatoriale nord : déchirures claires et « barges » rouge sombre
+    for (let i = 0; i < 26; i++) {
+      const lon = r() * 360 - 180, lat = 10 + r() * 5;
+      ctx.strokeStyle = `rgba(236,222,196,${0.25 + r() * 0.25})`; ctx.lineWidth = 1 + r() * 1.5;
+      for (const dx of [0, -w, w]) {
+        ctx.beginPath(); ctx.moveTo(ux(lon, w) + dx, vy(lat, h));
+        ctx.quadraticCurveTo(ux(lon + 6, w) + dx, vy(lat + 1.5, h), ux(lon + 14 + r() * 8, w) + dx, vy(lat + 2.5, h)); ctx.stroke();
+      }
+    }
+    for (let i = 0; i < 6; i++) tache(-170 + i * 60 + r() * 20, 16.5, 2.6, 0.8, "rgba(104,58,40,0.85)");
+    // festons de la zone équatoriale : points chauds sombres au bord de la ceinture, panaches blancs, traînées bleutées
+    for (let i = 0; i < 11; i++) {
+      const lon = -180 + i * 33 + r() * 16, f = 0.6 + r() * 0.6;
+      tache(lon + 4.5, 7.4, 2.4 * f, 1, "rgba(250,246,236,0.45)");
+      tache(lon, 6.9, 1.6 * f, 0.6, "rgba(84,94,104,0.45)");
+      ctx.strokeStyle = `rgba(88,100,110,${0.3 + r() * 0.15})`; ctx.lineWidth = 2 + r() * 2;
+      const L = 10 + r() * 12;
+      for (const dx of [0, -w, w]) {
+        ctx.beginPath(); ctx.moveTo(ux(lon, w) + dx, vy(6.9, h));
+        ctx.bezierCurveTo(ux(lon - 3, w) + dx, vy(4.5, h), ux(lon - L * 0.5, w) + dx, vy(2.6, h), ux(lon - L, w) + dx, vy(1.4 + r(), h)); ctx.stroke();
+      }
+    }
+    // sillage turbulent de la ceinture équatoriale sud, à l'ouest de la Grande Tache rouge
+    for (let i = 0; i < 45; i++) tache(52 + r() * 70, -9 - r() * 9, 0.8 + r() * 1.6, 0.4 + r() * 0.7, `rgba(245,238,222,${0.3 + r() * 0.35})`);
+    // Grande Tache rouge (≈ 14° × 10°) dans sa baie claire
+    tache(40, -22, 10, 6.6, "rgba(239,227,201,0.85)");
+    {
+      const x = ux(40, w), y = vy(-22, h), a = 7.5 / 360 * w, b = 5 / 180 * h;
+      ctx.save(); ctx.translate(x, y); ctx.scale(a, b);
+      const gg = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+      gg.addColorStop(0, "#c0603a"); gg.addColorStop(0.65, "#c8724a"); gg.addColorStop(1, "rgba(214,150,110,0.6)");
+      ctx.fillStyle = gg; ctx.beginPath(); ctx.arc(0, 0, 1, 0, 2 * Math.PI); ctx.fill();
+      ctx.restore();
+    }
+    // ovales blancs de la bande tempérée sud, dont l'ovale BA, rosé
+    for (const lon of [-60, -15, 95]) tache(lon, -33, 1.6, 1.1, "rgba(246,241,230,0.85)");
+    tache(160, -33.5, 2.3, 1.6, "rgba(226,196,172,0.9)");
+    // petites taches sombres de la bande tempérée nord
+    for (let i = 0; i < 10; i++) tache(r() * 360 - 180, 24 + r() * 3, 0.9 + r() * 1.2, 0.5, "rgba(96,66,46,0.6)");
+  });
+}
 let _cvSaturne, _cvAnneaux;
 function cvSaturne() {
   return _cvSaturne ??= canvasDessin(512, 256, (ctx, w, h) => {
@@ -350,6 +435,12 @@ export const textures = {
    *  u = 1 au bord extérieur de l'anneau A (136 800 km). Anneaux C, B, division de Cassini, A, division de Encke.
    *  Le canal alpha donne l'opacité de l'anneau (à utiliser avec transparent: true). */
   anneauxSaturne: () => versTexture(cvAnneaux()),
+  /** Jupiter : zones claires et ceintures sombres, festons, Grande Tache rouge, ovales blancs. Texture pour une sphère
+   *  (Grande Tache rouge à la longitude 40°, soit u ≈ 0,61). */
+  jupiter: () => versTexture(cvJupiter()),
+  /** Jupiter, carte équirectangulaire de 1024 × 512 px (longitude −180…180, latitude 90…−90), pour les dessins 2D
+   *  (projection sur un disque, simulation d'images au foyer). */
+  carteJupiter: () => cvJupiter(),
   /** Vénus : couche de nuages jaune pâle, presque uniforme. Texture pour une sphère. */
   venus: () => versTexture(cvVenus()),
   /** Mercure : sol gris criblé de cratères. Texture pour une sphère. */
