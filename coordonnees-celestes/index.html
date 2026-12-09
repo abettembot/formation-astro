@@ -100,11 +100,6 @@ function fmtHM(a) {
   const m = Math.round(mod(a, 360) / 15 * 60) % 1440;
   return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`;
 }
-/** Angle horaire (degrés, −180 à +180) en heures et minutes signées. */
-function fmtH(H) {
-  const m = Math.round(Math.abs(H) / 15 * 60);
-  return `${H < 0 && m > 0 ? "−" : "+"}${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`;
-}
 /** Déclinaison (degrés) en degrés et minutes d'arc. */
 function fmtDec(d) {
   const m = Math.round(Math.abs(d) * 60);
@@ -118,7 +113,7 @@ const ASTRES = [
   { id: "vega", nom: "Véga", hip: 91262,
     texte: "L'étoile principale de la Lyre, au sommet du Triangle d'été. Sa déclinaison est juste sous la limite des circumpolaires de Rouvroy (+40,4°) : elle culmine presque au zénith les soirs d'été, puis passe quelques heures à peine sous l'horizon nord, de très peu.",
     chiffres: "Magnitude 0,0 · à 25 années-lumière" },
-  { id: "polaire", nom: "Polaire", hip: 11767,
+  { id: "polaire", nom: "Polaire", sujet: "La Polaire", hip: 11767,
     texte: "L'étoile brillante la plus proche du pôle nord céleste, à moins de 1° de lui : elle a donc, elle aussi, une ascension droite. Son azimut reste à environ 1° du nord, et sa hauteur est presque égale à la latitude du lieu.",
     chiffres: "Magnitude 2,0 · à ≈ 430 années-lumière" },
   { id: "betelgeuse", nom: "Bételgeuse", hip: 27989,
@@ -134,7 +129,10 @@ const ASTRES = [
     texte: "La galaxie d'Andromède, l'un des objets les plus lointains visibles à l'œil nu. Sa déclinaison la place tout juste au-dessus de la limite des circumpolaires de Rouvroy : au plus bas, elle rase l'horizon nord à moins de 1°.",
     chiffres: "Magnitude 3,4 · ≈ 3° de long · à 2,5 millions d'années-lumière" },
 ];
-for (const a of ASTRES) if (a.hip) [a.ad, a.dec] = ETOILES.find((e) => e[4] === a.hip);
+for (const a of ASTRES) {
+  if (a.hip) [a.ad, a.dec] = ETOILES.find((e) => e[4] === a.hip);
+  a.sujet ??= a.nom;   // en début de phrase (« La Polaire est… »)
+}
 
 // ---------- État ----------
 // 15 juillet 2026 à 23 h solaires : Véga passe au méridien, à 79° de hauteur
@@ -149,11 +147,18 @@ const LIVE = {
   ad: () => fmtAD(sim.astre.ad),
   dec: () => fmtDec(sim.astre.dec),
   tsl: () => fmtHM(v.T),
-  H: () => fmtH(v.H),
+  H: () => fmtMin(calculH().h),
   az: () => `${fmt(v.az, 1)}° (${direction(v.az)})`,
   h: () => v.h >= 0 ? `${fmt(v.h, 1)}°` : `${fmtSigne(v.h)}° (sous l'horizon)`,
   nom: () => sim.astre.nom,
 };
+// angle horaire calculé comme à la main : TSL − AD, en minutes de temps, ramené entre −12 h et +12 h
+const minutesDe = (a) => Math.round(mod(a, 360) / 15 * 60) % 1440;
+function calculH() {
+  const t = minutesDe(v.T), a = minutesDe(sim.astre.ad), brut = t - a;
+  return { t, a, brut, h: brut > 720 ? brut - 1440 : brut <= -720 ? brut + 1440 : brut };
+}
+const fmtMin = (m, signe = true) => { const x = Math.abs(m); return `${signe ? (m < 0 ? "−" : "+") : ""}${Math.floor(x / 60)} h ${String(x % 60).padStart(2, "0")} min`; };
 const live = (k) => `<span data-live="${k}">${LIVE[k]()}</span>`;
 const ligneReleve = (couleur, nom, k) => `<dt><span class="sw" style="background:${css(couleur)}"></span>${nom}</dt><dd>${live(k)}</dd>`;
 
@@ -203,6 +208,7 @@ const S = createSchema({
     // de l'ouest, face au plan du méridien : nord à gauche, sud à droite
     { id: "meridien", label: "Méridien de profil", pos: [-34, 2.5, 0], cible: [0, 2.5, 0] },
   ],
+  apercu: [{ titre: "Le cadran horaire, face au nord" }, { titre: "Dans le ciel de l'observateur" }],
   aide: "3/4, Depuis le pôle, Méridien : glisser pour tourner autour, molette ou pincer pour zoomer · Par les yeux : vous êtes l'observateur, glisser pour regarder autour, molette ou pincer pour élargir le champ · Cliquer un élément ou une étiquette : l'expliquer",
   intro: () => `
     <div class="eyebrow">Deux repères pour situer un astre</div>
@@ -747,6 +753,245 @@ function majMonture() {
   visee.computeLineDistances();
 }
 
+// ---------- Encarts : le cadran horaire (H = TSL − AD) et le ciel de l'observateur ----------
+const [apCadran, apCiel] = S.apercus;
+const BRILLANTES = ETOILES.filter((e) => e[2] < 3.2);
+const DEC_MIN = -40;   // le cadran montre le ciel jusqu'à δ = −40°
+const rgba = (hex, a) => `rgba(${(hex >> 16) & 255},${(hex >> 8) & 255},${hex & 255},${a})`;
+const fmtDureeMin = (m) => m < 60 ? `${m} min` : `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`;
+const faceA = (az) => { const d = direction(az); return /^[eo]/.test(d) ? `face à l'${d}` : `face au ${d}`; };
+function preparer(ap, ratio) {
+  const cv = ap.canvas, W = cv.clientWidth;
+  if (!W) return null;
+  const H = Math.round(W * ratio), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  return { ctx, W, H, f: Math.max(9, W / 34) };
+}
+/** Petite flèche au point (x, y), pointée selon la direction (dx, dy). */
+function pointe(ctx, x, y, dx, dy, t, couleur) {
+  const n = Math.hypot(dx, dy) || 1; dx /= n; dy /= n;
+  ctx.fillStyle = couleur; ctx.beginPath();
+  ctx.moveTo(x + dx * t, y + dy * t);
+  ctx.lineTo(x - dx * t * 0.6 - dy * t * 0.7, y - dy * t * 0.6 + dx * t * 0.7);
+  ctx.lineTo(x - dx * t * 0.6 + dy * t * 0.7, y - dy * t * 0.6 - dx * t * 0.7);
+  ctx.closePath(); ctx.fill();
+}
+function texte(ctx, txt, x, y, couleur, taille, gras = false, align = "center") {
+  ctx.font = `${gras ? "bold " : ""}${taille}px Arial`; ctx.fillStyle = couleur; ctx.textAlign = align; ctx.textBaseline = "middle";
+  ctx.fillText(txt, x, y);
+}
+function etoilePoint(ctx, x, y, f) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, f * 1.1);
+  g.addColorStop(0, "rgba(255,255,255,0.95)"); g.addColorStop(0.35, "rgba(246,231,176,0.55)"); g.addColorStop(1, "rgba(246,231,176,0)");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, f * 1.1, 0, 2 * Math.PI); ctx.fill();
+}
+
+// Cadran horaire : le ciel vu de la Terre, face au nord, centré sur le pôle nord céleste.
+// Le méridien est en haut, l'ouest à gauche ; le ciel tourne dans le sens inverse des aiguilles d'une montre.
+function dessinerCadran() {
+  const p = preparer(apCadran, 0.94); if (!p) return;
+  const { ctx, W, H, f } = p, c = calculH(), petit = W < 200;   // encart réduit sur téléphone : moins de textes
+  const cx = W / 2, cy = H / 2, Rm = Math.min(W, H) / 2 - f * 2.2;
+  const rD = (d) => Rm * (90 - Math.max(d, DEC_MIN - 4)) / (90 - DEC_MIN);
+  const ang = (Hd) => -Math.PI / 2 - Hd * DEG;               // angle horaire → angle du canvas
+  const pt = (Hd, r) => [cx + r * Math.cos(ang(Hd)), cy + r * Math.sin(ang(Hd))];
+  const T = v.T, Hs = c.h / 4, a = sim.astre;                // Hs : angle horaire en degrés (1 min = 0,25°)
+
+  // fond : ciel au-dessus de l'horizon, plus sombre en dessous
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx, cy, Rm, 0, 2 * Math.PI); ctx.clip();
+  ctx.fillStyle = "#0d1a33"; ctx.fillRect(0, 0, W, H);
+  const phi = sim.lat;
+  const horizon = [];
+  if (Math.abs(phi) > 0.2) for (let k = 0; k <= 180; k++) {
+    const Hd = k * 2, dh = Math.atan(-Math.cos(Hd * DEG) / Math.tan(phi * DEG)) / DEG;
+    horizon.push(pt(Hd, Math.min(rD(dh), Rm + 2)));
+  }
+  if (horizon.length) {
+    ctx.beginPath(); horizon.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath();
+    if (phi > 0) ctx.arc(cx, cy, Rm + 4, 0, 2 * Math.PI, true);   // ce qui est hors de la courbe est sous l'horizon
+    ctx.fillStyle = "rgba(2,4,10,0.82)"; ctx.fill("evenodd");
+  }
+  // cercles de déclinaison et cercles horaires (ils tournent avec le ciel)
+  ctx.lineWidth = 1;
+  for (const d of [60, 30, -30]) { ctx.strokeStyle = rgba(C_EQ, 0.16); ctx.beginPath(); ctx.arc(cx, cy, rD(d), 0, 2 * Math.PI); ctx.stroke(); }
+  for (let k = 0; k < 12; k++) {
+    const [x, y] = pt(T - k * 30, Rm); ctx.strokeStyle = rgba(C_EQ, 0.12);
+    ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(x, y); ctx.stroke();
+  }
+  ctx.strokeStyle = rgba(C_EQ, 0.6); ctx.lineWidth = 1.3; ctx.beginPath(); ctx.arc(cx, cy, rD(0), 0, 2 * Math.PI); ctx.stroke();
+  // étoiles brillantes
+  for (const [ad, dec, m] of BRILLANTES) {
+    if (dec < DEC_MIN) continue;
+    const [x, y] = pt(T - ad, rD(dec));
+    ctx.fillStyle = `rgba(230,236,245,${Math.min(0.9, 1.05 - 0.2 * m)})`;
+    ctx.beginPath(); ctx.arc(x, y, Math.max(0.7, 2.3 - 0.45 * m), 0, 2 * Math.PI); ctx.fill();
+  }
+  // ascensions droites, graduées sur le ciel (elles tournent avec lui)
+  const pasAD = W < 300 ? 3 : 2;
+  if (!petit) for (let h = 0; h < 24; h += pasAD) { const [x, y] = pt(T - h * 15, rD(DEC_MIN + 6)); texte(ctx, `${h} h`, x, y, rgba(C_EQ, 0.85), f * 0.82); }
+  ctx.restore();
+
+  // anneau fixe : l'angle horaire, 0 h au méridien, positif vers l'ouest
+  ctx.strokeStyle = "rgba(196,208,224,0.35)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.arc(cx, cy, Rm, 0, 2 * Math.PI); ctx.stroke();
+  for (let h = 0; h < 24; h++) {
+    const [x0, y0] = pt(h * 15, Rm), [x1, y1] = pt(h * 15, Rm + (h % 3 ? 3 : 6));
+    ctx.strokeStyle = rgba(C_H, h % 3 ? 0.45 : 0.9); ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+  }
+  for (let h = -9; h <= 12; h += 3) {
+    if (petit && h % 12) continue;
+    const [x, y] = pt(h * 15, Rm + f * 1.35);
+    texte(ctx, h === 0 ? "0 h" : h === 12 ? "12 h" : `${h > 0 ? "+" : "−"}${Math.abs(h)} h`, x, y, rgba(C_H, 0.95), f * 0.85, h === 0);
+  }
+  texte(ctx, "← ouest", f * 0.4, H - f * 0.7, "rgba(196,208,224,0.7)", f * 0.8, false, "left");
+  texte(ctx, "est →", W - f * 0.4, H - f * 0.7, "rgba(196,208,224,0.7)", f * 0.8, false, "right");
+
+  // méridien
+  ctx.setLineDash([4, 4]); ctx.strokeStyle = "rgba(230,236,245,0.7)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(cx, cy - Rm); ctx.stroke(); ctx.setLineDash([]);
+
+  // les trois arcs : TSL (méridien → γ), AD (γ → astre, vers l'est), H (méridien → astre)
+  const r0 = rD(0), e = f * 0.95;
+  const arc = (r, H0, H1, couleur, lw) => {
+    if (Math.abs(H1 - H0) < 0.3) return;
+    ctx.strokeStyle = couleur; ctx.lineWidth = lw;
+    ctx.beginPath(); ctx.arc(cx, cy, r, ang(H0), ang(H1), H1 > H0); ctx.stroke();
+    const [x, y] = pt(H1, r), s = Math.sign(H1 - H0);
+    pointe(ctx, x, y, -Math.cos(H1 * DEG) * s, Math.sin(H1 * DEG) * s, lw * 2.6, couleur);
+  };
+  arc(r0 + e, 0, T, css(C_TSL), 2.2);
+  arc(r0, T, T - a.ad, css(C_EQ), 2.6);
+  arc(r0 - e, 0, Hs, css(C_H), 2.6);
+  const etiquetteArc = (txt, Hm, r, couleur, ampleur) => { if (ampleur < 8 || petit) return; const [x, y] = pt(Hm, r); texte(ctx, txt, x, y, couleur, f * 0.9, true); };
+  etiquetteArc("TSL", T / 2, r0 + e * 2.1, css(C_TSL), T);
+  etiquetteArc("AD", T - a.ad / 2, r0 + e * 0.5, css(C_EQ), a.ad);
+  etiquetteArc("H", Hs / 2, r0 - e * 2.1, css(C_H), Math.abs(Hs));
+
+  // point vernal, Soleil, pôle, astre et son cercle horaire
+  { const [x, y] = pt(T, r0); ctx.fillStyle = css(C_TSL); ctx.beginPath(); ctx.arc(x, y, 3.4, 0, 2 * Math.PI); ctx.fill();
+    const [xl, yl] = pt(T, r0 - e * 1.4); texte(ctx, "γ", xl, yl, css(C_TSL), f * 1.05, true); }
+  const sj = soleilDuJour(sim.j, sim.heure);
+  if (sj.dec >= DEC_MIN) { const [x, y] = pt((sim.heure - 12) * 15, rD(sj.dec)); ctx.fillStyle = "#ffd98a"; ctx.beginPath(); ctx.arc(x, y, f * 0.42, 0, 2 * Math.PI); ctx.fill(); }
+  ctx.fillStyle = "rgba(230,236,245,0.8)"; ctx.beginPath(); ctx.arc(cx, cy, 1.8, 0, 2 * Math.PI); ctx.fill();
+  const [xa, ya] = pt(Hs, rD(a.dec));
+  ctx.strokeStyle = css(C_EQ); ctx.lineWidth = 1.2; ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(...pt(Hs, Rm)); ctx.stroke();
+  etoilePoint(ctx, xa, ya, f);
+  texte(ctx, a.nom, xa + f * 0.9, ya - f * 0.9, "#f6f9fd", f * 0.95, true, "left");
+
+  // légende : le calcul, fait comme à la main
+  const brut = c.brut !== c.h;
+  const calcul = `TSL ${fmtMin(c.t, false)} − AD ${fmtMin(c.a, false)} = ${brut ? `${fmtMin(c.brut)}, ${c.brut < 0 ? "+" : "−"} 24 h → ` : ""}H ${fmtMin(c.h)}`;
+  const soleil = (m) => fmtDureeMin(Math.round(Math.abs(m) * JOUR_SIDERAL));
+  let etat = Math.abs(c.h) <= 2 ? `${a.sujet} passe au méridien : c'est sa culmination, le meilleur moment pour l'observer.`
+    : c.h < 0 ? `${a.sujet} est à l'est du méridien et monte : culmination dans ${soleil(c.h)}.`
+    : `${a.sujet} a passé le méridien il y a ${soleil(c.h)} et redescend vers l'ouest.`;
+  if (v.h < 0) etat += " Pour l'instant, sous l'horizon.";
+  const html = `<h2>H = TSL − AD</h2><p class="spec">${calcul}</p><p>${etat}</p>`
+    + `<p class="spec">Le ciel tourne autour du pôle : l'AD reste attachée à l'astre, l'angle horaire grandit d'une heure par heure sidérale. Zone sombre : sous l'horizon.</p>`;
+  if (html !== apCadran._html) { apCadran.legende.innerHTML = html; apCadran._html = html; }
+}
+
+// Ciel de l'observateur : carte en coordonnées horizontales, zénith au centre, horizon au bord,
+// vue en levant la tête (nord en haut, est à gauche), comme une carte du ciel tournante.
+function dessinerCiel(hSol) {
+  const p = preparer(apCiel, 0.94); if (!p) return;
+  const { ctx, W, H, f } = p, a = sim.astre, petit = W < 200;
+  const cx = W / 2, cy = H / 2, Ra = Math.min(W, H) / 2 - f * 1.8;
+  const rH = (h) => Ra * (90 - h) / 90;
+  const angA = (az) => -Math.PI / 2 - az * DEG;
+  const ptA = (az, h) => [cx + rH(h) * Math.cos(angA(az)), cy + rH(h) * Math.sin(angA(az))];
+  const T = v.T, phi = sim.lat;
+
+  ctx.save();
+  ctx.beginPath(); ctx.arc(cx, cy, Ra, 0, 2 * Math.PI); ctx.clip();
+  ctx.fillStyle = hSol > 0 ? "#2b4b78" : hSol > -6 ? "#172a4b" : hSol > -12 ? "#101e38" : "#0b1529";
+  ctx.fillRect(0, 0, W, H);
+  ctx.lineWidth = 1;
+  for (const h of [30, 60]) { ctx.strokeStyle = rgba(C_HOR, 0.3); ctx.beginPath(); ctx.arc(cx, cy, rH(h), 0, 2 * Math.PI); ctx.stroke(); }
+  for (let az = 0; az < 360; az += 30) { const [x, y] = ptA(az, 0); ctx.strokeStyle = rgba(C_HOR, 0.14); ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(x, y); ctx.stroke(); }
+  if (!petit) for (const h of [30, 60]) { const [x, y] = ptA(135, h); texte(ctx, `${h}°`, x, y, rgba(C_HOR, 0.75), f * 0.75); }
+  // étoiles brillantes (moins visibles de jour)
+  const jour = hSol > -6;
+  for (const [ad, dec, m] of BRILLANTES) {
+    if (jour && m > 1) continue;
+    const Hd = T - ad, h = hauteur(phi, dec, Hd);
+    if (h < 0) continue;
+    const [x, y] = ptA(azimut(phi, dec, Hd), h);
+    ctx.fillStyle = `rgba(230,236,245,${Math.min(0.9, 1.05 - 0.2 * m)})`;
+    ctx.beginPath(); ctx.arc(x, y, Math.max(0.7, 2.3 - 0.45 * m), 0, 2 * Math.PI); ctx.fill();
+  }
+  const sj = soleilDuJour(sim.j, sim.heure);
+  if (hSol > 0) { const [x, y] = ptA(azimut(phi, sj.dec, (sim.heure - 12) * 15), hSol); ctx.fillStyle = "#ffd98a"; ctx.beginPath(); ctx.arc(x, y, f * 0.55, 0, 2 * Math.PI); ctx.fill(); }
+  // trajet de l'astre au cours d'un jour sidéral
+  ctx.setLineDash([3, 4]); ctx.strokeStyle = rgba(C_EQ, 0.8); ctx.lineWidth = 1.4; ctx.beginPath();
+  let ouvert = false;
+  for (let k = 0; k <= 240; k++) {
+    const Hd = -180 + k * 1.5, h = hauteur(phi, a.dec, Hd);
+    if (h < 0) { ouvert = false; continue; }
+    const [x, y] = ptA(azimut(phi, a.dec, Hd), h);
+    if (ouvert) ctx.lineTo(x, y); else { ctx.moveTo(x, y); ouvert = true; }
+  }
+  ctx.stroke(); ctx.setLineDash([]);
+  ctx.restore();
+
+  // bord : l'horizon, et les points cardinaux (est à gauche quand on lève la tête)
+  ctx.strokeStyle = rgba(C_HOR, 0.7); ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(cx, cy, Ra, 0, 2 * Math.PI); ctx.stroke();
+  for (const [nom, az] of [["N", 0], ["E", 90], ["S", 180], ["O", 270]]) { const [x, y] = ptA(az, -f * 1.05 / Ra * 90); texte(ctx, nom, x, y, "#f6f9fd", f * 0.95, true); }
+  // lever, culmination, coucher
+  const c = parcours(phi, a.dec);
+  const repere = (Hd, mot) => {
+    const h = Math.max(0, hauteur(phi, a.dec, Hd)), az = azimut(phi, a.dec, Hd), [x, y] = ptA(az, h);
+    ctx.fillStyle = rgba(C_EQ, 0.95); ctx.beginPath(); ctx.arc(x, y, 2.6, 0, 2 * Math.PI); ctx.fill();
+    if (petit) return;
+    const [xl, yl] = ptA(az, mot === "culmination" ? h - 8 : h + 7.5); texte(ctx, mot, xl, yl, rgba(C_EQ, 0.95), f * 0.75);
+  };
+  if (c.type !== "jamais") repere(0, "culmination");
+  if (c.type === "leve") {
+    const H0 = Math.acos(Math.min(1, Math.max(-1, -Math.tan(phi * DEG) * Math.tan(a.dec * DEG)))) / DEG;
+    repere(-H0, "lever"); repere(H0, "coucher");
+  }
+  // azimut le long de l'horizon, hauteur le long du rayon
+  if (v.az > 0.5) {
+    ctx.strokeStyle = css(C_HOR); ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(cx, cy, Ra, angA(0), angA(v.az), true); ctx.stroke();
+    const [x, y] = ptA(v.az, 0);
+    pointe(ctx, x, y, -Math.cos(v.az * DEG), Math.sin(v.az * DEG), 7, css(C_HOR));
+  }
+  if (v.h >= 0) {
+    const [x0, y0] = ptA(v.az, 0), [x1, y1] = ptA(v.az, v.h);
+    ctx.strokeStyle = css(C_HOR); ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+    etoilePoint(ctx, x1, y1, f);
+    texte(ctx, a.nom, x1 + f * 0.9, y1 - f * 0.9, "#f6f9fd", f * 0.95, true, "left");
+  } else {
+    const [x, y] = ptA(v.az, 0);
+    ctx.strokeStyle = "#f6f9fd"; ctx.lineWidth = 1.2; ctx.beginPath(); ctx.arc(x, y, f * 0.45, 0, 2 * Math.PI); ctx.stroke();
+  }
+
+  // légende
+  const h = v.h;
+  const mots = h < 10 ? "juste au-dessus de l'horizon" : h < 30 ? "assez bas" : h < 60 ? "à mi-hauteur" : h < 80 ? "haut dans le ciel" : "presque au zénith";
+  const poings = h >= 5 && h <= 80 ? ` À bout de bras, un poing fermé couvre ≈ 10° : environ ${Math.round(h / 10)} poing${Math.round(h / 10) > 1 ? "s" : ""} au-dessus de l'horizon.` : "";
+  const conseil = h < 0 ? `${a.sujet} est sous l'horizon : on ne peut pas l'observer maintenant.` : `Se tourner ${faceA(v.az)} et regarder ${mots}.${poings}`;
+  const trajet = c.type === "circ" ? "un cercle complet, jamais sous l'horizon" : c.type === "jamais" ? "il reste sous l'horizon toute la journée" : "du lever, côté est, au coucher, côté ouest";
+  const html = `<h2>Azimut ${fmt(v.az, 1)}° · hauteur ${fmtSigne(h)}°</h2><p>${conseil}</p>`
+    + `<p class="spec">Centre : zénith · bord : horizon · pointillés : le trajet sur 24 h, ${trajet}.</p>`;
+  if (html !== apCiel._html) { apCiel.legende.innerHTML = html; apCiel._html = html; }
+}
+let cleEncarts = "";
+function dessinerEncarts(hSol) {
+  const cle = [v.T.toFixed(3), sim.astre.id, sim.lat.toFixed(3), sim.j, sim.heure.toFixed(3), apCadran.canvas.clientWidth, apCiel.canvas.clientWidth].join();
+  if (cle === cleEncarts) return;
+  cleEncarts = cle;
+  dessinerCadran();
+  dessinerCiel(hSol);
+}
+
 // ---------- Animation ----------
 const _v = new THREE.Vector3();
 let tPrec = 0, ficheCle = "";
@@ -794,7 +1039,7 @@ S.onFrame(({ time }) => {
   const soleilCache = soleil.getWorldPosition(_v).y < 0;
   disqueSoleil.material.opacity = soleilCache ? 0.35 : 1;
   haloSoleil.material.opacity = soleilCache ? 0.2 : 1;
-  S.notice(v.h < 0 ? `${sim.astre.nom} est sous l'horizon : sa hauteur est négative, on ne peut pas l'observer maintenant.`
+  S.notice(v.h < 0 ? `${sim.astre.sujet} est sous l'horizon : sa hauteur est négative, on ne peut pas l'observer maintenant.`
     : yeux && hSol > -6 ? (hSol > 0 ? "Il fait jour : les étoiles sont toujours là, mais la lumière du Soleil les cache." : "Crépuscule : seules les étoiles les plus brillantes apparaissent.") : null);
 
   // constructions
@@ -817,14 +1062,16 @@ S.onFrame(({ time }) => {
   const t = (L, txt) => { if (L.el.textContent !== txt) L.el.textContent = txt; };
   t(lblAz, `Azimut ${fmt(v.az, 1)}°`);
   t(lblHaut, `Hauteur ${fmtSigne(v.h)}°`);
-  t(lblH, `H ${fmtH(v.H)}`);
+  t(lblH, `H ${fmtMin(calculH().h)}`);
   t(lblTSL, `TSL ${fmtHM(v.T)}`);
-  t(lblCercleAD, `H ${fmtH(v.H)}`);
+  t(lblCercleAD, `H ${fmtMin(calculH().h)}`);
   t(lblCercleDec, `δ ${fmtDec(sim.astre.dec)}`);
   for (const el of document.querySelectorAll("#info [data-live]")) {
     const txt = LIVE[el.dataset.live]();
     if (el.textContent !== txt) el.textContent = txt;
   }
+
+  dessinerEncarts(hSol);
 
   // raccourcis actifs
   for (const a of ASTRES) document.getElementById("r-" + a.id).setAttribute("aria-pressed", String(a === sim.astre));
