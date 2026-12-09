@@ -1,0 +1,754 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Miroir parabolique</title>
+<meta name="description" content="Schéma 3D interactif du miroir parabolique : aberration de sphéricité d'un miroir sphérique, étoile vue à l'oculaire, et test de Foucault au centre de courbure avec l'écran de Couder.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeX, axeZ, mesh, legende, faisceau, halo, imageEtoile, vuesRondes, css } from "../commun/schema.js";
+
+// ---------- Échelles ----------
+// Scène : 1 unité = 100 mm. Le miroir est debout en x = 0 (sommet), son axe vers +X.
+// Optique : calculée en mm, par un vrai tracé de rayons sur une conique de constante K = −correction
+// (0 % : sphère, 100 % : parabole, au-delà : hyperbole, miroir surcorrigé).
+// Loupes : ×250 le long de l'axe, ×2 000 en travers (les écarts sont d'un millimètre en long,
+// de quelques centièmes en travers : un grossissement identique ne les montrerait pas ensemble).
+const U = 0.01;              // mm → unités de la scène
+const LAMBDA = 5.5e-4;       // longueur d'onde (mm), lumière verte
+const ARC = 206264.8;        // secondes d'arc par radian
+const KX = 2.5, KY = 20;     // loupes : unités par mm, en long et en travers
+const SIGMA = 0.012;         // test de Foucault : demi-largeur de l'image de la fente sur la lame (mm)
+const ZF = [0.1, 0.35, 0.6, 0.8, 1.0];   // écran de Couder : limites des 4 zones (fraction du rayon)
+const ANG = 18 * Math.PI / 180;           // demi-ouverture angulaire des fenêtres
+const ZCOL = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail]; // du centre au bord
+const YB = -1.35;            // dessus du banc de test
+const YS = 0.12, YK = -0.12; // fente au-dessus de l'axe, son image (et la lame) au-dessous
+const YLOUPE = 4.6;          // hauteur du centre des loupes
+
+const MODELES = {
+  m114: { D: 114, F: 900, ep: 15, bouton: "114/900 · f/7,9", nom: "Newton 114/900" },
+  m200f6: { D: 200, F: 1200, ep: 25, bouton: "200/1200 · f/6", nom: "Newton 200/1200" },
+  m200f5: { D: 200, F: 1000, ep: 25, bouton: "200/1000 · f/5", nom: "Newton 200/1000" },
+};
+const st = { mode: "ciel", mod: "m200f5" };
+
+// ---------- Formats ----------
+const v = (x, d = 0) => x.toFixed(d).replace(".", ",").replace(/^-/, "−");
+const signe = (x, d = 2) => (Math.abs(x) < 0.5 * 10 ** -d ? v(0, d) : (x > 0 ? "+" : "−") + Math.abs(x).toFixed(d).replace(".", ","));
+const mille = (x) => Math.round(x).toLocaleString("fr-FR");
+const fd = (o) => "f/" + v(o.F / o.D, Math.abs(o.F / o.D - Math.round(o.F / o.D)) > 0.05 ? 1 : 0);
+const pct = (c) => v(Math.round(c * 100)) + " %";
+
+// ---------- Optique (mm, sommet du miroir à l'origine, axe +x vers le ciel) ----------
+// q = 1 + K = 1 − c : sphère q = 1, parabole q = 0, hyperbole q < 0
+const fleche = (h, R, q) => (h * h) / (R + Math.sqrt(R * R - q * h * h));
+const pente = (h, R, q) => h / Math.sqrt(R * R - q * h * h);        // dx/dh de la surface
+/** Réflexion en hauteur h d'un rayon de direction (dx, dy) : renvoie le point et la direction réfléchie. */
+function reflechir(h, R, q, dx, dy) {
+  const xs = fleche(h, R, q), m = pente(h, R, q), n = Math.hypot(1, m), nx = 1 / n, ny = -m / n;
+  const dn = dx * nx + dy * ny;
+  return { xs, rx: dx - 2 * dn * nx, ry: dy - 2 * dn * ny };
+}
+/** Rayon d'étoile (parallèle à l'axe) en hauteur h : abscisse où il recoupe l'axe. */
+function croisementCiel(h, R, q) {
+  const r = reflechir(h, R, q, -1, 0);
+  return { xs: r.xs, xc: r.xs - h * r.rx / r.ry };
+}
+/** Test de Foucault, source mobile : fente sur l'axe en x = R + s. Rayon qui touche la zone h. */
+function rayonFoucault(h, R, q, s) {
+  const xs = fleche(h, R, q), L = Math.hypot(xs - (R + s), h);
+  const r = reflechir(h, R, q, (xs - (R + s)) / L, h / L);
+  return { xs, rx: r.rx, ry: r.ry, yLame: h + (R + s - xs) * r.ry / r.rx, xc: xs - h * r.rx / r.ry };
+}
+/** Centre de courbure de la zone h (là où sa normale coupe l'axe), compté depuis R : la lecture de Couder en source mobile. */
+const lecture = (h, R, q) => fleche(h, R, q) + Math.sqrt(R * R - q * h * h) - R;
+
+let O = null; // optique du moment
+function calculer() {
+  const m = MODELES[st.mod], c = S.state.corr / 100, q = 1 - c, s = S.state.couteau;
+  const a = m.D / 2, R = 2 * m.F, N = m.F / m.D;
+  const zones = ZF.slice(0, 4).map((f1, k) => {
+    const r1 = f1 * a, r2 = ZF[k + 1] * a, hm = Math.sqrt((r1 * r1 + r2 * r2) / 2);
+    return { k, r1, r2, hm, col: ZCOL[k], lec: lecture(hm, R, q), lecPar: hm * hm / (2 * R) };
+  });
+  // meilleure mise au point sur le ciel : plan où la plus grande hauteur de rayon est la plus petite
+  const hs = []; for (let i = 1; i <= 48; i++) hs.push(a * i / 48);
+  const rays = hs.map((h) => { const r = croisementCiel(h, R, q); return { h, ...r }; });
+  const largeur = (x) => Math.max(...rays.map((r) => Math.abs(r.h * (r.xc - x) / (r.xc - r.xs))));
+  let lo = Math.min(...rays.map((r) => r.xc)), hi = Math.max(...rays.map((r) => r.xc));
+  for (let i = 0; i < 60; i++) { const m1 = lo + (hi - lo) / 3, m2 = hi - (hi - lo) / 3; if (largeur(m1) < largeur(m2)) hi = m2; else lo = m1; }
+  const rBest = largeur((lo + hi) / 2);                     // plus petite tache géométrique (cercle de moindre diffusion)
+  const xPar = R / 2, xMarg = croisementCiel(a, R, q).xc;
+  const xBest = (xPar + xMarg) / 2;                          // meilleur foyer pour l'œil : à mi-chemin, l'erreur d'onde y est la plus faible
+  const pvSphere = a ** 4 / (16 * R ** 3) / LAMBDA;  // erreur d'onde crête à crête d'une sphère, au meilleur foyer (λ)
+  const tol = 0.25 / pvSphere;                        // écart de correction toléré (critère de Rayleigh)
+  // table de l'ombre de Foucault : position du rayon de chaque zone sur la lame (mm, + : au-dessus de l'image)
+  const NH = 160, yk = new Float32Array(NH + 1);
+  for (let i = 1; i <= NH; i++) yk[i] = rayonFoucault(a * i / NH, R, q, s).yLame;
+  O = {
+    m, a, R, N, c, q, s, zones, yk, NH,
+    xPar, xMarg,                                // foyers des rayons proches de l'axe et des rayons du bord
+    xBest, rBest,
+    flou: 2 * rBest / m.F * ARC,                // diamètre de la plus petite tache géométrique (″)
+    airy: 2.44 * LAMBDA / m.D * ARC,            // diamètre du disque d'Airy (″)
+    pvSphere, pv: Math.abs(q) * pvSphere, tol,
+    ecartSphere: a ** 4 / (32 * R ** 3) * 1000,  // écart sphère-parabole (même centre, même bord), µm
+  };
+  return O;
+}
+
+// ---------- Schéma ----------
+// points de vue [position, cible, décalage] : sur ordinateur, la vue glisse vers la gauche
+// (décalage le long de la droite de l'écran) pour dégager les encarts de droite
+const vuesDe = {
+  ciel: () => {
+    const xm = O.R / 2 * U * 0.5;
+    return {
+      iso: [[xm + 6, 7.4, 19.5], [xm, 2.4, 0], 3.0],
+      pres: [[4.6, 2.4, 6.0], [1.3, 0, 0], 1.2],
+      loupe: [[xm, YLOUPE, 18.5], [xm, YLOUPE - 0.2, 0], 2.6],
+      face: [[5.5, 0.5, 1.2], [0, 0, 0], 0.5],
+    };
+  },
+  foucault: () => {
+    const Xr = O.R * U;
+    return {
+      iso: [[Xr * 0.5 + 6.5, 13, 47], [Xr * 0.5, 1.2, 0], 8],
+      pres: [[Xr + 2.1, 0.8, -2.9], [Xr + 0.2, -0.12, 0.05], 0.5],
+      loupe: [[Xr * 0.5, YLOUPE, 26], [Xr * 0.5, YLOUPE - 0.2, 0], 3.4],
+    };
+  },
+};
+const cam = (id, k) => {
+  const [p, c, d] = vuesDe[st.mode]()[id].map((x) => (Array.isArray(x) ? new THREE.Vector3(...x) : x));
+  // téléphone : recul supplémentaire (la vue 3D est haute et étroite, encarts en haut, panneau en bas)
+  if (innerWidth <= 760) return k ? c : p.sub(c).multiplyScalar(1.7).add(c);
+  const droite = new THREE.Vector3().subVectors(c, p).cross(new THREE.Vector3(0, 1, 0)).normalize().multiplyScalar(d);
+  return (k ? c : p).add(droite);
+};
+const oeilVue = () => new THREE.Vector3(O.R * U + 0.24, -0.1, 0);
+
+const S = createSchema({
+  surtitre: "Support de formation · Optique",
+  titre: "Miroir parabolique",
+  sousTitre: "Exemple : Newton 200/1000 · f/5",
+  distanceMin: 1.5,
+  distanceMax: 80,
+  commandes: [
+    { type: "raccourcis", id: "situation", label: "Situation", boutons: [
+      { id: "s-ciel", label: "Sur le ciel", onClick: () => choisirMode("ciel") },
+      { id: "s-foucault", label: "Test de Foucault", onClick: () => choisirMode("foucault") },
+    ] },
+    { type: "raccourcis", id: "miroirs", label: "Miroir", boutons: Object.entries(MODELES).map(([id, m]) => ({ id: "m-" + id, label: m.bouton, onClick: () => choisirModele(id) })) },
+    { type: "raccourcis", id: "formes", label: "Forme", boutons: [
+      { id: "f-sphere", label: "Sphère", onClick: () => S.regler("corr", 0) },
+      { id: "f-parabole", label: "Parabole", onClick: () => S.regler("corr", 100) },
+    ] },
+    { type: "curseur", id: "corr", label: "Correction", min: 0, max: 130, pas: 1, valeur: 100,
+      format: (x) => (x === 0 ? "0 % · sphère" : x === 100 ? "100 % · parabole" : x + " %"), onInput: () => maj() },
+    { type: "curseur", id: "couteau", label: "Position de la lame", min: -1, max: 3.5, pas: 0.01, valeur: 1,
+      format: (x) => signe(x) + " mm", onInput: () => maj() },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true, onChange: () => maj() },
+    { type: "bascule", id: "couder", label: "Écran de Couder", actif: true, onChange: () => maj() },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => cam("iso", 0), cible: () => cam("iso", 1) },
+    { id: "pres", label: "De près", pos: () => cam("pres", 0), cible: () => cam("pres", 1) },
+    { id: "loupe", label: "Loupe", pos: () => cam("loupe", 0), cible: () => cam("loupe", 1) },
+    { id: "face", label: "Face au miroir",
+      pos: () => (st.mode === "foucault" ? oeilVue() : cam("face", 0)),
+      cible: () => (st.mode === "foucault" ? new THREE.Vector3(0, 0, innerWidth > 760 ? -0.8 * O.a * U : 0) : cam("face", 1)),
+      fov: () => (st.mode === "foucault" ? 2 * Math.atan(1.75 * O.a / O.R / Math.min(1, S.camera.aspect)) * 180 / Math.PI : 38),
+      exacte: true },
+  ],
+  apercu: [{ titre: "Vu à l'oculaire" }, { titre: "Lectures de Couder" }],
+  intro: () => (st.mode === "ciel" ? introCiel() : introFoucault()),
+});
+
+function introCiel() {
+  const o = O;
+  return `
+    <div class="eyebrow">Sphère ou parabole</div>
+    ${legende([
+      { couleur: ZCOL[0], texte: "La lumière d'une étoile arrive en rayons parallèles sur tout le miroir." },
+      { couleur: ZCOL[1], texte: "Le miroir la renvoie vers le foyer. Avec une parabole, tous les rayons, du centre au bord, se rejoignent au même point." },
+      { couleur: ZCOL[2], texte: "Avec une sphère, les rayons du bord se croisent un peu avant ceux du centre : c'est l'aberration de sphéricité." },
+      { couleur: ZCOL[3], texte: "L'étoile n'est plus un point mais une petite tache floue. La loupe montre l'écart, de l'ordre du millimètre." },
+    ])}
+    <p class="spec">Une sphère suffit pour un miroir peu ouvert : un 114/900 sphérique est bon. Pour un 200 mm, il faut une parabole dès que le miroir est plus ouvert que f/9 environ. Essayez « Forme » et « Miroir », et regardez l'encart « Vu à l'oculaire ».</p>`;
+}
+function introFoucault() {
+  return `
+    <div class="eyebrow">Le test de Foucault</div>
+    ${legende([
+      { couleur: ZCOL[0], texte: "Une LED éclaire une fente fine placée au centre de courbure du miroir, à deux fois sa focale." },
+      { couleur: ZCOL[1], texte: "Le miroir renvoie la lumière vers une lame de rasoir, juste sous la fente." },
+      { couleur: ZCOL[2], texte: "La lame coupe une partie des rayons. L'œil, derrière elle, voit le miroir s'assombrir zone par zone." },
+      { couleur: ZCOL[3], texte: "Une sphère s'éteint d'un coup, en gris uniforme. Une parabole montre un relief en « beignet » : chaque zone a son propre centre de courbure." },
+    ])}
+    <p class="spec">Inventé par Léon Foucault en 1858, ce test sert à contrôler un miroir pendant qu'on le polit. Avec l'écran de Couder et une vis micrométrique, on mesure le centre de courbure de chaque zone et on le compare à celui d'une parabole parfaite. Essayez la vue « Face au miroir ».</p>`;
+}
+
+// ---------- Groupes de chaque situation ----------
+const gCiel = new THREE.Group(), gFouc = new THREE.Group();
+S.scene.add(gCiel, gFouc);
+const gTest = new THREE.Group(); gFouc.add(gTest);       // testeur, posé au centre de courbure
+const gLoupeC = new THREE.Group(); gCiel.add(gLoupeC);   // loupe sur le foyer
+const gLoupeF = new THREE.Group(); gFouc.add(gLoupeF);   // loupe sur la lame
+
+// ---------- Miroir ----------
+const miroir = S.part("miroir", "Miroir", {
+  texte: "Disque de verre épais dont la face avant est creusée puis aluminée. En frottant deux disques l'un sur l'autre, on obtient naturellement une sphère. Pour en faire une parabole, on creuse un peu plus le centre que le bord : c'est la parabolisation, une retouche de quelques dixièmes de micromètre seulement.",
+  chiffres: "",
+  extra: () => ficheMiroir(),
+});
+function ficheMiroir() {
+  const o = O, ok = o.pv <= 0.25;
+  const plage = o.tol >= 1 ? "même une sphère convient" : `de ${pct(Math.max(0, 1 - o.tol))} à ${pct(1 + o.tol)}`;
+  return `
+    <p><strong>Correction ${pct(o.c)}</strong> : ${o.c < 0.005 ? "sphère" : Math.abs(o.c - 1) < 0.005 ? "parabole" : o.c < 1 ? "entre la sphère et la parabole (sous-corrigé)" : "plus creusé qu'une parabole (surcorrigé, hyperbole)"}.
+    Erreur sur l'onde lumineuse : <strong>${o.pv < 0.005 ? "nulle" : v(o.pv, 2) + " λ"}</strong> crête à crête, au meilleur foyer. ${ok ? "C'est moins de λ/4 : l'image est limitée par la diffraction (critère de Rayleigh)." : "C'est plus que λ/4 : les étoiles ne sont jamais nettes."}</p>
+    <p class="spec">Écart entre sphère et parabole : ${v(o.ecartSphere, 2)} µm, moins d'un centième de l'épaisseur d'un cheveu · correction acceptable : ${plage}</p>`;
+}
+
+// ---------- Banc, support et testeur (test de Foucault) ----------
+const banc = S.part("banc", "Banc de test", {
+  parent: gFouc,
+  texte: "Le miroir et le testeur sont posés face à face, à une distance égale au rayon de courbure du miroir : deux fois sa focale. L'air doit être calme et le miroir à la température de la pièce : un courant d'air chaud ou la chaleur des mains suffisent à déformer les ombres.",
+  chiffres: "",
+});
+const support = S.part("support", "Support du miroir", {
+  parent: gFouc,
+  texte: "Le miroir est posé debout sur deux taquets et s'appuie contre une planche, sans serrage : un miroir serré se déforme et fausse le test. Son centre est à la hauteur de la fente. On le teste nu, sans aluminure : le verre poli renvoie assez de lumière.",
+  chiffres: "2 taquets à 34° de part et d'autre du bas · verre nu : environ 4 % de la lumière renvoyée",
+});
+const source = S.part("source", "Source et fente", {
+  parent: gTest, ancre: [0.07, YS + 0.14, 0.09],
+  texte: "Une LED éclaire une fente très fine. C'est l'« étoile artificielle » du test. Placée au centre de courbure, elle est renvoyée par le miroir juste à côté d'elle, à la même distance : la lumière fait l'aller et retour.",
+  chiffres: "Fente de quelques centièmes de mm · 12 mm au-dessus de l'axe · LED blanche ou rouge",
+});
+const couteau = S.part("couteau", "Lame (couteau)", {
+  parent: gTest, ancre: [0, YK - 0.1, 0.24],
+  texte: "Une lame de rasoir, placée à la hauteur de l'image de la fente. En l'avançant dans le faisceau, elle arrête une partie des rayons : les zones du miroir qui les envoient s'assombrissent. Une zone dont le centre de courbure est exactement au niveau de la lame s'éteint d'un bloc, en gris uniforme.",
+  chiffres: "Lame de rasoir · arête 12 mm sous l'axe, 24 mm sous la fente · défauts visibles : quelques centièmes de µm",
+});
+const vis = S.part("vis", "Chariot et vis micrométrique", {
+  parent: gTest, ancre: [0.7, -0.28, 0.1],
+  texte: "La fente et la lame sont montées ensemble sur un chariot, poussé le long de l'axe du miroir par une vis micrométrique qui se lit au centième de millimètre. On note la position où chaque zone s'éteint : ce sont les lectures. Comme la fente avance avec la lame (source mobile), sur une parabole le centre de courbure d'une zone de rayon r est plus loin du miroir que celui du centre, de r² ÷ 2R.",
+  chiffres: "Lecture au 0,01 mm · course de quelques millimètres suffit",
+});
+const oeil = S.part("oeil", "Œil de l'observateur", {
+  parent: gTest, ancre: [0.38, 0.1, 0],
+  texte: "L'œil se place juste derrière la lame. Il ne regarde pas la fente : il voit le miroir entier, illuminé, tant que la lame ne coupe rien. Dès qu'elle coupe le faisceau, des ombres très contrastées apparaissent : elles montrent le relief du miroir, exagéré des dizaines de milliers de fois. La vue « Face au miroir » montre ce qu'il voit.",
+  chiffres: "Œil à quelques centimètres derrière la lame",
+});
+const couder = S.part("couder", "Écran de Couder", {
+  parent: gFouc,
+  texte: "Un carton percé de fenêtres, posé devant le miroir. Chaque paire de fenêtres, l'une en haut, l'autre en bas, isole une zone du miroir. On avance la lame jusqu'à ce que les deux fenêtres d'une zone aient la même teinte : la vis donne alors le centre de courbure de cette zone. On compare ces lectures à celles d'une parabole parfaite.",
+  chiffres: "",
+  extra: () => `<p class="spec">${O.zones.map((z) => `Zone ${z.k + 1} (${v(z.r1)}–${v(z.r2)} mm) : parabole ${v(z.lecPar, 2)} mm`).join(" · ")}</p>`,
+});
+
+// ombre de Foucault vue sur le miroir (seulement depuis l'œil de l'observateur)
+const cvOmbreNue = document.createElement("canvas"), cvOmbreMasque = document.createElement("canvas");
+const NS = 180;
+cvOmbreNue.width = cvOmbreNue.height = cvOmbreMasque.width = cvOmbreMasque.height = NS;
+const texOmbre = new THREE.CanvasTexture(cvOmbreNue); texOmbre.colorSpace = THREE.SRGBColorSpace;
+const voile = new THREE.Mesh(new THREE.CircleGeometry(1, 96).rotateY(Math.PI / 2),
+  new THREE.MeshBasicMaterial({ map: texOmbre, toneMapped: false, transparent: true, depthWrite: false }));
+gFouc.add(voile);
+
+function construire() {
+  const m = MODELES[st.mod], a = m.D / 2 * U, R = 2 * m.F, Xr = R * U, ep = m.ep * U, q = 1 - S.state.corr / 100;
+  // miroir : face avant (flèche réelle), dos et tranche
+  S.viderElement(miroir);
+  {
+    const pts = [];
+    for (let i = 0; i <= 32; i++) { const r = (i / 32) * a; pts.push(new THREE.Vector2(Math.max(r, 0.0005), fleche(r / U, R, q) * U)); }
+    const g = new THREE.LatheGeometry(pts, 96); g.rotateZ(-Math.PI / 2);
+    const face = S.add(miroir, mesh(g, M.miroir())); face.material.side = THREE.DoubleSide;
+    const fb = fleche(m.D / 2, R, q) * U, tr = S.add(miroir, mesh(axeX(new THREE.CylinderGeometry(a, a, ep + fb, 96, 1, true)), M.verre(), (fb - ep) / 2));
+    tr.material.side = THREE.DoubleSide;
+    S.add(miroir, mesh(new THREE.CircleGeometry(a, 96).rotateY(-Math.PI / 2), M.verre(), -ep));
+  }
+  miroir.ancre.set(0, a + 0.18, 0);
+  miroir.chiffres = `D = ${m.D} mm · F = ${mille(m.F)} mm · rayon de courbure ${mille(R)} mm · flèche au bord ${v(m.D * m.D / (16 * m.F), 2)} mm · épaisseur ${m.ep} mm`;
+  couder.chiffres = `4 zones : ${ZF.slice(0, 4).map((f, k) => `${v(f * m.D / 2)}–${v(ZF[k + 1] * m.D / 2)}`).join(" · ")} mm · fenêtres de ${v(2 * ANG * 180 / Math.PI)}°`;
+  // banc et cote « 2 × focale »
+  S.viderElement(banc);
+  S.add(banc, mesh(new THREE.BoxGeometry(Xr + 1.9, 0.1, 1.1), M.bois(), (Xr + 1.9) / 2 - 0.8, YB - 0.05, 0.05));
+  {
+    const z = 0.48, y = YB + 0.005, p = [];
+    p.push(new THREE.Vector3(0, y, z), new THREE.Vector3(Xr, y, z));
+    for (const x of [0, Xr]) p.push(new THREE.Vector3(x, y, z - 0.07), new THREE.Vector3(x, y, z + 0.07));
+    banc.group.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(p), new THREE.LineBasicMaterial({ color: 0xf6f9fd, transparent: true, opacity: 0.6 })));
+  }
+  banc.ancre.set(Xr * 0.3, YB + 0.05, -0.5);
+  banc.chiffres = `Rayon de courbure R = 2 × focale = ${mille(R)} mm`;
+  lblCote.el.textContent = `R = 2 × ${mille(m.F)} = ${mille(R)} mm`;
+  // support : planche, semelle, deux taquets sous le bord du miroir
+  S.viderElement(support);
+  {
+    const haut = a + 0.25, xb = -ep - 0.05;
+    S.add(support, mesh(new THREE.BoxGeometry(0.08, haut - YB, 1.5), M.bois(), xb - 0.04, (haut + YB) / 2, 0));
+    S.add(support, mesh(new THREE.BoxGeometry(0.75, 0.07, 1.5), M.bois(), xb + 0.3, YB + 0.035, 0));
+    for (const sgn of [-1, 1]) {
+      const yT = -a * Math.cos(0.6) - 0.04, zT = sgn * (a * Math.sin(0.6) + 0.02);
+      S.add(support, mesh(axeX(new THREE.CylinderGeometry(0.04, 0.04, ep + 0.18, 16)), M.alu(), -ep / 2 + 0.03, yT, zT));
+      S.add(support, mesh(new THREE.BoxGeometry(0.16, yT - YB - 0.04, 0.12), M.bois(), -ep / 2 + 0.03, (yT + YB) / 2 - 0.02, zT));
+    }
+    support.ancre.set(xb, haut + 0.05, 0.6);
+  }
+  // écran de Couder : carton noir percé de 4 paires de fenêtres, en haut et en bas
+  S.viderElement(couder);
+  {
+    const sh = new THREE.Shape(); sh.absarc(0, 0, a + 0.06, 0, 2 * Math.PI, false);
+    for (const centre of [Math.PI / 2, -Math.PI / 2]) for (let k = 0; k < 4; k++) {
+      const r1 = ZF[k] * a + 0.006, r2 = ZF[k + 1] * a - (k === 3 ? 0 : 0.006), t0 = centre - ANG, t1 = centre + ANG;
+      const hole = new THREE.Path();
+      hole.absarc(0, 0, r2, t0, t1, false);
+      hole.absarc(0, 0, r1, t1, t0, true);
+      hole.closePath();
+      sh.holes.push(hole);
+    }
+    const g = new THREE.ShapeGeometry(sh, 24); g.rotateY(Math.PI / 2);
+    const mat = M.noir(); mat.side = THREE.DoubleSide;
+    S.add(couder, mesh(g, mat, fleche(m.D / 2, R, 1) * U + 0.04, 0, 0));
+    couder.ancre.set(0.05, -a - 0.12, -0.5);
+  }
+  voile.scale.setScalar(a); voile.position.x = fleche(m.D / 2, R, 1) * U + 0.012;
+  // testeur au centre de courbure, loupes au-dessus
+  gTest.position.x = Xr;
+  gLoupeC.position.set(R / 2 * U * 0.5, YLOUPE, 0);
+  gLoupeF.position.set(Xr * 0.5, YLOUPE, 0);
+}
+
+// ---------- Testeur (construit une fois, en coordonnées locales : x = 0 au centre de courbure) ----------
+{
+  // chariot, colonne, socle et vis micrométrique
+  S.add(vis, mesh(new THREE.BoxGeometry(1.0, 0.06, 0.8), M.bois(), 0.4, YB + 0.03, 0.05));
+  S.add(vis, mesh(new THREE.CylinderGeometry(0.045, 0.045, -0.35 - YB - 0.06, 20), M.alu(), 0.3, (-0.35 + YB + 0.06) / 2, 0.15));
+  S.add(vis, mesh(new THREE.BoxGeometry(0.55, 0.04, 0.42), M.alu(), 0.25, -0.33, 0.08));
+  S.add(vis, mesh(axeX(new THREE.CylinderGeometry(0.035, 0.035, 0.38, 20)), M.alu(), 0.71, -0.33, 0.1));
+  S.add(vis, mesh(axeX(new THREE.CylinderGeometry(0.06, 0.06, 0.14, 24)), M.noir(), 0.95, -0.33, 0.1));
+  for (let i = 0; i < 10; i++) { // graduations du tambour
+    const t = i / 10 * 2 * Math.PI, g = mesh(new THREE.BoxGeometry(0.06, 0.006, 0.006), M.alu(), 0.93, -0.33 + 0.061 * Math.cos(t), 0.1 + 0.061 * Math.sin(t));
+    S.add(vis, g);
+  }
+}
+let lame, chariotSource;
+{
+  // platine verticale qui porte la source et la lame
+  chariotSource = new THREE.Group(); source.group.add(chariotSource);
+  const surChariot = (m) => { S.add(source, m); chariotSource.add(m); };
+  surChariot(mesh(new THREE.BoxGeometry(0.16, 0.52, 0.02), M.alu(), 0.08, -0.05, 0.23));
+  surChariot(mesh(new THREE.BoxGeometry(0.12, 0.1, 0.26), M.noir(), 0.07, YS, 0.09));
+  surChariot(mesh(new THREE.BoxGeometry(0.004, 0.05, 0.004), M.lumineux(0xfff4dc), -0.003, YS, 0));
+  const lueur = halo(0xfff4dc, 0.14); lueur.position.set(-0.01, YS, 0); chariotSource.add(lueur);
+  S.add(couteau, mesh(new THREE.BoxGeometry(0.05, 0.13, 0.12), M.noir(), 0.03, -0.245, 0.16));
+  lame = S.add(couteau, mesh(new THREE.BoxGeometry(0.004, 0.06, 0.32), M.alu(), 0, YK - 0.03, 0.06));
+  // œil : globe translucide, iris tourné vers le miroir
+  S.add(oeil, mesh(new THREE.SphereGeometry(0.12, 32, 20), M.oeil(), 0.38, -0.1, 0));
+  S.add(oeil, mesh(new THREE.CircleGeometry(0.045, 32).rotateY(-Math.PI / 2), M.tissu(0x6b5038), 0.263, -0.1, 0));
+  S.add(oeil, mesh(new THREE.CircleGeometry(0.02, 24).rotateY(-Math.PI / 2), M.tissu(0x050505), 0.262, -0.1, 0));
+}
+
+// ---------- Loupes ----------
+const visibleDans = (g) => { for (let o = g; o; o = o.parent) if (!o.visible) return false; return true; };
+function cadreLoupe(part, XL, YL) {
+  const g = part.group;
+  const fond = S.add(part, mesh(new THREE.PlaneGeometry(2 * XL, 2 * YL), new THREE.MeshStandardMaterial({ color: 0x0b1222, roughness: 1, metalness: 0, transparent: true, opacity: 0.72, depthWrite: false })));
+  fond.position.z = -0.02;
+  const pts = [[-XL, -YL], [XL, -YL], [XL, YL], [-XL, YL]].map(([x, y]) => new THREE.Vector3(x, y, 0));
+  g.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.35 })));
+  g.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-XL, 0, 0), new THREE.Vector3(XL, 0, 0)]),
+    new THREE.LineBasicMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.15 })));
+  // échelles : 1 mm en long, 0,1 mm en travers
+  const x0 = -XL + 0.5, y0 = -YL + 0.45, e = [];
+  e.push(new THREE.Vector3(x0, y0, 0), new THREE.Vector3(x0 + KX, y0, 0));
+  for (const x of [x0, x0 + KX]) e.push(new THREE.Vector3(x, y0 - 0.1, 0), new THREE.Vector3(x, y0 + 0.1, 0));
+  e.push(new THREE.Vector3(x0 + KX + 0.5, y0, 0), new THREE.Vector3(x0 + KX + 0.5, y0 + 0.1 * KY, 0));
+  for (const y of [y0, y0 + 0.1 * KY]) e.push(new THREE.Vector3(x0 + KX + 0.4, y, 0), new THREE.Vector3(x0 + KX + 0.6, y, 0));
+  g.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(e), new THREE.LineBasicMaterial({ color: 0xf6f9fd, transparent: true, opacity: 0.7 })));
+  const rayons = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.9, depthWrite: false }));
+  g.add(rayons);
+  const repere = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineDashedMaterial({ color: 0xf6f9fd, transparent: true, opacity: 0.55, dashSize: 0.12, gapSize: 0.1 }));
+  g.add(repere);
+  S.label("1 mm", () => g.localToWorld(new THREE.Vector3(x0 + KX / 2, y0 + 0.3, 0)), { visible: () => visibleDans(g) });
+  S.label("0,1 mm", () => g.localToWorld(new THREE.Vector3(x0 + KX + 1.25, y0 + 0.1 * KY / 2 + 0.25, 0)), { visible: () => visibleDans(g) });
+  return { rayons, repere, XL, YL };
+}
+// loupe sur le foyer : x local = (x − foyer paraxial + 0,5 mm) × KX
+const XLC = 3.75, YLC = 2.5, REF_C = -0.5;
+const foyer = S.part("foyer", "Foyer, à la loupe", {
+  parent: gLoupeC, ancre: [0, YLC + 0.2, 0],
+  texte: "La région du foyer, grossie 250 fois en long et 2 000 fois en hauteur. Chaque couleur est une zone du miroir, du centre (jaune pâle) au bord (corail). Avec une parabole, tous les rayons se croisent au même point. Avec une sphère, ceux du bord se croisent plus près du miroir : la lumière ne se concentre jamais en un point. La meilleure mise au point est entre les deux, là où l'étoile paraît la plus fine.",
+  chiffres: "Loupe ×250 le long de l'axe · ×2 000 en travers",
+  extra: () => {
+    const o = O, la = o.xPar - o.xMarg;
+    return `<p class="spec">Écart entre les foyers du centre et du bord : ${Math.abs(la) < 0.0005 ? "nul" : v(Math.abs(la), 2) + " mm"} · plus petite tache : ${v(o.rBest * 2000, 1)} µm, soit ${v(o.flou, 1)}″ · disque d'Airy : ${v(o.airy, 2)}″</p>`;
+  },
+});
+const LC = cadreLoupe(foyer, XLC, YLC);
+// loupe sur la lame : x local = (x − R − 1,25 mm) × KX
+const XLF = 6.25, YLF = 2.5, REF_F = 1.25;
+const croisement = S.part("croisement", "Centre de courbure, à la loupe", {
+  parent: gLoupeF, ancre: [0, YLF + 0.2, 0],
+  texte: "Les rayons qui reviennent vers la lame, grossis 250 fois en long et 2 000 fois en hauteur. Chaque couleur est une zone du miroir. Sur une sphère, toutes les zones se croisent au même point : la lame les coupe toutes en même temps. Sur une parabole, les zones du bord se croisent plus loin du miroir : la lame ne peut pas toutes les couper à la fois, d'où le relief des ombres.",
+  chiffres: "Loupe ×250 le long de l'axe · ×2 000 en travers",
+  extra: () => `<p class="spec">${O.zones.map((z) => `Zone ${z.k + 1} : ${v(z.lec, 2)} mm`).join(" · ")} (parabole : ${O.zones.map((z) => v(z.lecPar, 2)).join(" · ")})</p>`,
+});
+const LF = cadreLoupe(croisement, XLF, YLF);
+const lameLoupe = S.add(croisement, mesh(new THREE.BoxGeometry(0.14, YLF, 0.02), M.alu()));
+// liaisons entre la loupe et la région grossie
+const liaisons = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.2, depthWrite: false }));
+S.scene.add(liaisons);
+
+/** Morceau d'un rayon droit y = A + B·x, gardé pour x dans [x1, x2] et |y| ≤ ym : [xa, xb] ou null. */
+function couper(A, B, x1, x2, ym) {
+  let a = x1, b = x2;
+  if (Math.abs(B) > 1e-12) { const u = (-ym - A) / B, w = (ym - A) / B; a = Math.max(a, Math.min(u, w)); b = Math.min(b, Math.max(u, w)); }
+  else if (Math.abs(A) > ym) return null;
+  return a < b ? [a, b] : null;
+}
+
+// ---------- Trajets de lumière en 3D ----------
+const lumC = faisceau(0.5, 0.3, 90), lumF = faisceau(0.5, 0.26, 90);
+gCiel.add(lumC.group); gFouc.add(lumF.group);
+
+// ---------- Étiquettes libres ----------
+const ciel = () => st.mode === "ciel", fouc = () => st.mode === "foucault";
+const lumOn = () => S.state.lumiere;
+S.label("Lumière d'une étoile", () => new THREE.Vector3(O.R / 2 * U + 3.2, O.a * U + 0.25, 0), { lumiere: true, visible: () => ciel() && lumOn() });
+S.label("Foyer", () => new THREE.Vector3(O.R / 2 * U, -0.35, 0), { lumiere: true, visible: () => ciel() && lumOn() });
+S.label("Loupe : ×250 en long, ×2 000 en hauteur", () => gLoupeC.localToWorld(new THREE.Vector3(0, -YLC - 0.45, 0)), { visible: ciel });
+S.label("Loupe : ×250 en long, ×2 000 en hauteur", () => gLoupeF.localToWorld(new THREE.Vector3(0, -YLF - 0.45, 0)), { visible: fouc });
+const lblCote = S.label("R", () => new THREE.Vector3(O.R * U * 0.62, YB + 0.02, 0.5), { visible: fouc });
+S.label("Centre de courbure", () => new THREE.Vector3(O.R * U - 0.1, YS + 0.55, 0), { lumiere: true, visible: () => fouc() && lumOn() });
+// dans les loupes
+const lc = { centre: null, bord: null, mieux: null };
+const lblC1 = S.label("Foyer des rayons du centre", () => gLoupeC.localToWorld(new THREE.Vector3(lc.centre, -0.55, 0)), { lumiere: true, visible: () => ciel() && lc.ecart });
+const lblC2 = S.label("Foyer des rayons du bord", () => gLoupeC.localToWorld(new THREE.Vector3(lc.bord, 0.75, 0)), { lumiere: true, visible: () => ciel() && lc.ecart });
+const lblC3 = S.label("Meilleure mise au point", () => gLoupeC.localToWorld(new THREE.Vector3(lc.mieux, YLC - 0.35, 0)), { visible: () => ciel() && lc.ecart });
+const lblC4 = S.label("Tous les rayons au même foyer", () => gLoupeC.localToWorld(new THREE.Vector3(lc.centre, 0.75, 0)), { lumiere: true, visible: () => ciel() && !lc.ecart });
+const lf = { lame: 0 };
+S.label("Lame", () => gLoupeF.localToWorld(new THREE.Vector3(lf.lame + 0.15, -YLF + 0.35, 0)), { visible: fouc });
+S.label("Vers l'œil", () => gLoupeF.localToWorld(new THREE.Vector3(XLF - 1.0, 0.45, 0)), { lumiere: true, visible: fouc });
+S.label("Depuis le miroir", () => gLoupeF.localToWorld(new THREE.Vector3(-XLF + 1.4, 0.45, 0)), { lumiere: true, visible: fouc });
+
+// ---------- Mise à jour ----------
+let sale = true;
+function maj() {
+  const o = calculer();
+  const m = o.m, a = o.a, R = o.R, q = o.q, s = o.s;
+  gCiel.visible = st.mode === "ciel"; gFouc.visible = st.mode === "foucault";
+  couder.group.visible = S.state.couder;
+  lame.position.x = s * U; chariotSource.position.x = s * U;
+  // boutons
+  for (const id of ["ciel", "foucault"]) document.getElementById("r-s-" + id).setAttribute("aria-pressed", String(st.mode === id));
+  for (const id of Object.keys(MODELES)) document.getElementById("r-m-" + id).setAttribute("aria-pressed", String(st.mod === id));
+  document.getElementById("r-f-sphere").setAttribute("aria-pressed", String(S.state.corr === 0));
+  document.getElementById("r-f-parabole").setAttribute("aria-pressed", String(S.state.corr === 100));
+  S.activerCommande("couteau", st.mode === "foucault");
+  S.activerCommande("couder", st.mode === "foucault");
+
+  const hsZ = [];               // rayons tracés : 4 zones, en haut et en bas (et deux de côté), plus le bord
+  for (const z of o.zones) hsZ.push({ h: z.hm, col: z.col }, { h: -z.hm, col: z.col });
+  hsZ.push({ h: a, col: ZCOL[3] }, { h: -a, col: ZCOL[3] });
+
+  // --- sur le ciel ---
+  {
+    const Fu = R / 2 * U, liste = [];
+    for (const { h, col } of hsZ) {
+      const r = croisementCiel(Math.abs(h), R, q), sg = Math.sign(h);
+      const xEnd = R / 2 + 150;
+      const yEnd = sg * Math.abs(h) * (r.xc - xEnd) / (r.xc - r.xs);
+      liste.push({ pts: [[Fu + 4.2, h * U, 0], [r.xs * U, h * U, 0], [r.xc * U, 0, 0], [xEnd * U, yEnd * U, 0]], cols: [col, col, col] });
+    }
+    for (const z of [o.zones[1], o.zones[3]]) for (const sg of [-1, 1]) {
+      const r = croisementCiel(z.hm, R, q), xEnd = R / 2 + 150, zEnd = sg * z.hm * (r.xc - xEnd) / (r.xc - r.xs);
+      liste.push({ pts: [[Fu + 4.2, 0, sg * z.hm * U], [r.xs * U, 0, sg * z.hm * U], [r.xc * U, 0, 0], [xEnd * U, 0, zEnd * U]], cols: [z.col, z.col, z.col] });
+    }
+    lumC.poser(liste);
+    // loupe : x en mm depuis le foyer paraxial
+    const pos = [], col = [], c = new THREE.Color();
+    const x1 = REF_C - XLC / KX, x2 = REF_C + XLC / KX, ym = YLC / KY;
+    for (const { h, col: cz } of hsZ) {
+      const r = croisementCiel(Math.abs(h), R, q), xc = r.xc - R / 2, B = -h / (r.xc - r.xs), A = -B * xc; // y = h (xc − x)/(xc − xs)
+      const seg = couper(A, B, x1, x2, ym);
+      if (!seg) continue;
+      c.setHex(cz);
+      for (const x of seg) { pos.push((x - REF_C) * KX, (A + B * x) * KY, 0); col.push(c.r, c.g, c.b); }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+    LC.rayons.geometry.dispose(); LC.rayons.geometry = g;
+    lc.centre = (0 - REF_C) * KX; lc.bord = (o.xMarg - R / 2 - REF_C) * KX; lc.mieux = (o.xBest - R / 2 - REF_C) * KX;
+    lc.ecart = Math.abs(o.xMarg - o.xPar) > 0.03;
+    lc.bord = Math.max(-XLC + 1.2, Math.min(XLC - 1.2, lc.bord));
+    const gr = new THREE.BufferGeometry().setFromPoints(lc.ecart ? [new THREE.Vector3(lc.mieux, -YLC, 0), new THREE.Vector3(lc.mieux, YLC, 0)] : []);
+    LC.repere.geometry.dispose(); LC.repere.geometry = gr; LC.repere.computeLineDistances();
+  }
+
+  // --- test de Foucault ---
+  {
+    const Xr = R * U, liste = [];
+    for (const { h, col } of hsZ) {
+      const r = rayonFoucault(Math.abs(h), R, q, s), sg = Math.sign(h);
+      const xs = r.xs * U, yQ = h * U;
+      const passe = sg * r.yLame >= 0; // rayon au-dessus de l'arête de la lame : il atteint l'œil
+      const xi = r.xc * U, xFin = passe ? Xr + 0.6 : Xr + s * U;
+      const yFin = YK + (yQ - YK) * (r.xc - xFin / U) / (r.xc - r.xs);
+      liste.push(xi < xFin ? { pts: [[Xr, YS, 0], [xs, yQ, 0], [xi, YK, 0], [xFin, yFin, 0]], cols: [ZCOL[0], col, col] }
+        : { pts: [[Xr, YS, 0], [xs, yQ, 0], [xFin, yFin, 0]], cols: [ZCOL[0], col] });
+    }
+    for (const z of [o.zones[1], o.zones[3]]) for (const sg of [-1, 1]) {
+      const r = rayonFoucault(z.hm, R, q, s), zQ = sg * z.hm * U;
+      const zFin = sg * z.hm * (r.xc - (R + 60)) / (r.xc - r.xs) * U;
+      liste.push({ pts: [[Xr, YS, 0], [r.xs * U, 0, zQ], [r.xc * U, YK, 0], [Xr + 0.6, YK, zFin]], cols: [ZCOL[0], z.col, z.col] });
+    }
+    lumF.poser(liste);
+    // loupe : x en mm depuis le centre de courbure (R)
+    const pos = [], col = [], c = new THREE.Color();
+    const x1 = REF_F - XLF / KX, x2 = REF_F + XLF / KX, ym = YLF / KY;
+    for (const { h, col: cz } of hsZ) {
+      const r = rayonFoucault(Math.abs(h), R, q, s), sg = Math.sign(h);
+      // y(x) = sg·(h + (x + R − xs)·ry/rx), x compté depuis R
+      const B = sg * r.ry / r.rx, A = sg * (Math.abs(h) + (R - r.xs) * r.ry / r.rx);
+      const yL = A + B * s, fin = yL < 0 ? Math.min(x2, s) : x2;
+      const seg = couper(A, B, x1, fin, ym);
+      if (!seg) continue;
+      c.setHex(cz);
+      for (const x of seg) { pos.push((x - REF_F) * KX, (A + B * x) * KY, 0); col.push(c.r, c.g, c.b); }
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3)); g.setAttribute("color", new THREE.Float32BufferAttribute(col, 3));
+    LF.rayons.geometry.dispose(); LF.rayons.geometry = g;
+    lf.lame = (s - REF_F) * KX;
+    lameLoupe.position.set(lf.lame + 0.07, -YLF / 2, 0.01);
+  }
+  // liaisons loupe ↔ région grossie
+  {
+    const p = [];
+    const ajoute = (grp, XL, YL, cible) => { for (const sx of [-1, 1]) p.push(cible.clone(), grp.localToWorld(new THREE.Vector3(sx * XL, -YL, 0))); };
+    gLoupeC.updateMatrixWorld(); gLoupeF.updateMatrixWorld();
+    if (st.mode === "ciel") ajoute(gLoupeC, XLC, YLC, new THREE.Vector3(R / 2 * U, 0, 0));
+    else ajoute(gLoupeF, XLF, YLF, new THREE.Vector3(R * U, YK, 0));
+    liaisons.geometry.dispose(); liaisons.geometry = new THREE.BufferGeometry().setFromPoints(p);
+  }
+  sale = true;
+  S.refreshInfo();
+}
+
+function choisirMode(mode) {
+  if (st.mode === mode) return;
+  st.mode = mode;
+  maj();
+  S.select(null);
+  S.vue("iso");
+}
+function choisirModele(id) {
+  st.mod = id;
+  document.querySelector("#panel header p").textContent = `Exemple : ${MODELES[id].nom} · ${fd(MODELES[id])}`;
+  calculer();
+  construire();
+  maj();
+  S.vue("iso");
+}
+
+// ---------- Encarts ----------
+const ap1 = S.apercus[0], ap2 = S.apercus[1];
+const titre1 = ap1.el.querySelector(".tete .eyebrow");
+let etoiles = null, cleEtoiles = "", cleDessin1 = "", cleDessin2 = "";
+
+/** Écart (mm) entre le croisement du rayon de hauteur relative rho et le plan observé (positif : plan avant le croisement). */
+function tableEcarts(o) {
+  const n = 64, t = [];
+  for (let i = 0; i <= n; i++) t.push(croisementCiel(Math.max(1e-3, o.a * i / n), o.R, o.q).xc);
+  return (rho) => { const u = Math.min(1, rho) * n, i = Math.min(n - 1, Math.floor(u)), f = u - i; return t[i] + (t[i + 1] - t[i]) * f; };
+}
+function calculerEtoiles() {
+  const o = O, cle = st.mod + "|" + S.state.corr;
+  if (cle === cleEtoiles && etoiles) return;
+  cleEtoiles = cle;
+  const xc = tableEcarts(o), m = o.m, N = o.N;
+  const delta = 50 / ARC * m.F * N;               // défocalisation : disque d'environ 50″
+  const base = { D: m.D, F: m.F, obstruction: 0, rayons: 140 };
+  etoiles = {
+    intra: imageEtoile({ ...base, champ: 90, ecart: (r) => xc(r) - (o.xBest - delta) }),
+    mieux: imageEtoile({ ...base, champ: 30, ecart: (r) => xc(r) - o.xBest }),
+    extra: imageEtoile({ ...base, champ: 90, ecart: (r) => xc(r) - (o.xBest + delta) }),
+    delta,
+  };
+}
+function legendeCiel() {
+  const o = O, ok = o.pv <= 0.25, parabole = Math.abs(o.c - 1) < 0.005;
+  const h2 = parabole ? "Parabole : un point net" : ok ? "Assez précis : étoile nette" : "Étoile floue au foyer";
+  let p;
+  if (parabole) p = "Au point, l'étoile est un minuscule disque entouré d'anneaux, dû à la diffraction : on ne peut pas faire mieux. Avant et après le foyer, les deux disques flous sont identiques.";
+  else if (ok) p = `L'écart à la parabole reste plus petit que λ/4 sur l'onde : l'œil ne voit pas la différence avec un miroir parfait. ${o.tol >= 1 ? "Pour un miroir aussi peu ouvert, la sphère suffit : c'est pourquoi beaucoup de 114/900 ont un miroir sphérique." : ""}`;
+  else p = `Même au meilleur foyer, l'étoile reste une tache floue, bien plus grande que le disque d'Airy (environ ${v(o.flou / o.airy, 0)} fois, d'après les rayons). Avant et après le foyer, les deux images diffèrent : ${o.c < 1 ? "bord brillant d'un côté, bord flou de l'autre" : "même chose, côtés inversés (miroir surcorrigé)"}. C'est la signature de l'aberration de sphéricité au test sur étoile.`;
+  ap1.legende.innerHTML = `<h2>${h2}</h2>
+    <p class="spec">Plus petite tache géométrique ${o.flou < 0.05 ? "nulle" : v(o.flou, 1) + "″"}${ok && o.flou >= 0.05 ? " (fondue dans la diffraction)" : ""} · disque d'Airy ${v(o.airy, 2)}″ · erreur ${o.pv < 0.005 ? "nulle" : v(o.pv, 2) + " λ"} sur l'onde</p>
+    <p>${p}</p>
+    <p class="spec">Défocalisation ±${v(etoiles.delta, 1)} mm · rond central grossi 3 fois</p>`;
+}
+
+// ombre de Foucault : brillance de chaque point du miroir vu depuis la lame
+function dessinerOmbre() {
+  const o = O, ctxN = cvOmbreNue.getContext("2d"), ctxM = cvOmbreMasque.getContext("2d");
+  const imN = ctxN.createImageData(NS, NS), imM = ctxM.createImageData(NS, NS);
+  for (let j = 0; j < NS; j++) for (let i = 0; i < NS; i++) {
+    const u = (i + 0.5) / NS * 2 - 1, w = 1 - (j + 0.5) / NS * 2, rho = Math.hypot(u, w), k = (j * NS + i) * 4;
+    if (rho > 1) { imN.data[k + 3] = 0; imM.data[k] = imM.data[k + 1] = imM.data[k + 2] = 0; imM.data[k + 3] = 255; continue; }
+    const t = rho * o.NH, i0 = Math.min(o.NH - 1, Math.floor(t)), f = t - i0;
+    const yk = o.yk[i0] + (o.yk[i0 + 1] - o.yk[i0]) * f;           // position sur la lame du rayon de cette zone (mm)
+    const T = rho > 1e-6 ? yk * (w / rho) : 0;                         // composante verticale (la lame coupe par en bas)
+    const b = 1 / (1 + Math.exp(-T / SIGMA));
+    const l = Math.pow(b, 0.85);
+    const bordDoux = Math.min(1, (1 - rho) * NS / 2);
+    imN.data[k] = 255 * l; imN.data[k + 1] = 244 * l; imN.data[k + 2] = 222 * l; imN.data[k + 3] = 255 * bordDoux;
+    // écran de Couder : seules les fenêtres laissent voir le miroir
+    const ang = Math.atan2(Math.abs(u), Math.abs(w)), r = rho;
+    const fen = ang <= ANG && ZF.slice(0, 4).some((f1, z) => r >= f1 + 0.006 && r <= ZF[z + 1] - (z === 3 ? 0 : 0.006));
+    const lm = fen ? l : 0.05;
+    imM.data[k] = 255 * lm * bordDoux; imM.data[k + 1] = 244 * lm * bordDoux; imM.data[k + 2] = 222 * lm * bordDoux; imM.data[k + 3] = 255;
+  }
+  ctxN.putImageData(imN, 0, 0); ctxM.putImageData(imM, 0, 0);
+  texOmbre.needsUpdate = true;
+}
+function legendeFoucault() {
+  const o = O, s = o.s, sphere = o.c < 0.005;
+  const nulles = o.zones.filter((z) => Math.abs(z.lec - s) < 0.02);
+  let h2, p;
+  if (sphere) {
+    if (Math.abs(s) < 0.02) { h2 = "La sphère s'éteint d'un coup"; p = "Toutes les zones ont le même centre de courbure : la lame les coupe toutes à la fois, et le miroir devient d'un gris uniforme, comme plat. C'est le signe d'une sphère parfaite."; }
+    else { h2 = `Lame trop ${s < 0 ? "près du miroir" : "loin du miroir"}`; p = `L'ombre balaie le miroir comme un rideau droit, ${s < 0 ? "par le bas, du même côté que la lame" : "par le haut, du côté opposé à la lame"}. Ramenez la lame vers 0 : tout le miroir s'éteint d'un coup.`; }
+  } else if (s < o.zones[0].lec - 0.08 || s > o.zones[3].lec + 0.08) {
+    const avant = s < o.zones[0].lec;
+    h2 = `Lame trop ${avant ? "près du miroir" : "loin du miroir"}`;
+    p = `La lame est ${avant ? "avant" : "après"} les centres de courbure de toutes les zones. L'ombre balaie le miroir presque comme un rideau, ${avant ? "par le bas, du même côté que la lame" : "par le haut, du côté opposé à la lame"}. Ramenez la lame entre ${v(o.zones[0].lec, 2)} et ${v(o.zones[3].lec, 2)} mm pour voir le relief.`;
+  } else if (nulles.length) {
+    const z = nulles[0];
+    h2 = `Zone ${z.k + 1} à l'équilibre`;
+    p = `La lame est au centre de courbure de la zone ${z.k + 1} (${v(z.r1)} à ${v(z.r2)} mm du centre) : ses deux fenêtres, en haut et en bas, ont la même teinte grise. Les zones plus proches du centre et plus proches du bord sont éclairées en sens contraires : c'est le relief en « beignet ».`;
+  } else {
+    h2 = o.c > 0.995 && o.c < 1.005 ? "Parabole : relief en « beignet »" : "Relief en « beignet »";
+    p = "Chaque zone a son propre centre de courbure, de plus en plus loin du miroir en allant vers le bord. La lame ne peut pas les couper toutes à la fois : le miroir paraît éclairé en relief, comme un beignet vu sous une lumière rasante. Avancez la lame jusqu'à ce que les deux fenêtres d'une zone aient la même teinte.";
+  }
+  ap1.legende.innerHTML = `<h2>${h2}</h2>
+    <p class="spec">Lame à ${signe(s)} mm du centre de courbure du centre du miroir</p>
+    <p>${p}</p>`;
+}
+// graphique des lectures de Couder
+function dessinerCouder() {
+  const o = O, cv = ap2.canvas, W = cv.clientWidth;
+  if (W) {
+    const H = Math.round(W * 0.56), dpr = Math.min(devicePixelRatio, 2);
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+    const ymin = -1, ymax = 3.5, l = 30, r = 8, t = 8, b = 30;
+    const X = (h) => l + h / o.a * (W - l - r), Y = (y) => H - b - (y - ymin) / (ymax - ymin) * (H - b - t);
+    // zones
+    for (const z of o.zones) {
+      ctx.fillStyle = css(z.col) + "22"; ctx.fillRect(X(z.r1), t, X(z.r2) - X(z.r1), H - b - t);
+    }
+    // grille
+    ctx.font = "10.5px Arial"; ctx.fillStyle = "#c4d0e0"; ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 1;
+    ctx.textAlign = "right";
+    const etroit = W < 260;
+    for (let y = etroit ? 0 : -1; y <= 3.5; y += etroit ? 2 : 1) { ctx.beginPath(); ctx.moveTo(l, Y(y) + 0.5); ctx.lineTo(W - r, Y(y) + 0.5); ctx.stroke(); ctx.fillText(v(y), l - 4, Y(y) + 3.5); }
+    ctx.textAlign = "center";
+    const pasH = etroit ? (o.a > 80 ? 50 : 25) : o.a > 80 ? 25 : 10;
+    for (let h = 0; h <= o.a + 1e-6; h += pasH) ctx.fillText(v(h), X(h), H - b + 12);
+    ctx.fillText(W < 260 ? "Rayon (mm)" : "Rayon de la zone sur le miroir (mm)", l + (W - l - r) / 2, H - 4);
+    ctx.save(); ctx.translate(10, t + (H - b - t) / 2); ctx.rotate(-Math.PI / 2); ctx.fillText(etroit ? "mm" : "Lecture (mm)", 0, 0); ctx.restore();
+    // parabole visée (tirets) et miroir actuel
+    const courbe = (f) => { ctx.beginPath(); for (let i = 0; i <= 60; i++) { const h = o.a * i / 60, y = Math.min(ymax, Math.max(ymin, f(h))); i ? ctx.lineTo(X(h), Y(y)) : ctx.moveTo(X(h), Y(y)); } ctx.stroke(); };
+    ctx.strokeStyle = "rgba(246,249,253,0.55)"; ctx.setLineDash([4, 3]); ctx.lineWidth = 1.3;
+    courbe((h) => h * h / (2 * o.R)); ctx.setLineDash([]);
+    ctx.strokeStyle = css(COULEURS.ambre); ctx.lineWidth = 1.8;
+    courbe((h) => lecture(h, o.R, o.q));
+    // lame
+    ctx.strokeStyle = "rgba(185,192,202,0.9)"; ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(l, Y(o.s) + 0.5); ctx.lineTo(W - r, Y(o.s) + 0.5); ctx.stroke();
+    ctx.textAlign = "left"; ctx.fillStyle = "#b9c0ca"; ctx.fillText("Lame", l + 4, Y(o.s) - 4);
+    // lectures des zones
+    for (const z of o.zones) {
+      ctx.fillStyle = css(z.col);
+      ctx.beginPath(); ctx.arc(X(z.hm), Y(Math.min(ymax, z.lec)), Math.abs(z.lec - o.s) < 0.02 ? 5.5 : 3.5, 0, 2 * Math.PI); ctx.fill();
+    }
+  }
+  const ok = o.pv <= 0.25;
+  const plage = o.tol >= 1 ? "toute correction convient, même la sphère" : `parabole assez précise entre ${pct(Math.max(0, 1 - o.tol))} et ${pct(1 + o.tol)} de correction`;
+  ap2.legende.innerHTML = `<h2>Correction ${pct(o.c)}</h2>
+    <p class="spec">${o.zones.map((z) => `Z${z.k + 1} ${v(z.lec, 2)}`).join(" · ")} mm · parabole : ${o.zones.map((z) => v(z.lecPar, 2)).join(" · ")}</p>
+    <p>Trait plein : centre de courbure de chaque zone du miroir. Tirets : celui d'une parabole parfaite, r² ÷ 2R. Le rapport des deux, zone par zone, est le taux de correction. En pratique, on ne connaît pas le zéro de la vis : on calcule ce taux à partir des écarts entre les lectures des zones. ${ok ? "Ce miroir passe le critère de Rayleigh." : "Ce miroir ne passe pas le critère de Rayleigh."}</p>
+    <p class="spec">${o.m.nom} : ${plage}</p>`;
+}
+
+S.onFrame(({ time }) => {
+  const o = O;
+  // encart 1
+  if (st.mode === "ciel") {
+    titre1.textContent = "Vu à l'oculaire";
+    ap2.el.style.display = "none";
+    if (sale) { calculerEtoiles(); legendeCiel(); }
+    const W = ap1.canvas.clientWidth, cle = W + "|" + cleEtoiles + "|ciel";
+    if (cle !== cleDessin1 && etoiles) {
+      cleDessin1 = cle;
+      const court = W < 300;
+      vuesRondes(ap1.canvas, [
+        { image: etoiles.intra, titre: court ? "Avant" : "Avant le foyer" },
+        { image: etoiles.mieux, titre: court ? "Au mieux" : "Au mieux ×3" },
+        { image: etoiles.extra, titre: court ? "Après" : "Après le foyer" },
+      ]);
+    }
+  } else {
+    titre1.textContent = "Vu derrière la lame";
+    ap2.el.style.display = "";
+    if (sale) { dessinerOmbre(); legendeFoucault(); cleDessin1 = cleDessin2 = ""; }
+    const W = ap1.canvas.clientWidth, cle = W + "|f";
+    if (cle !== cleDessin1) {
+      cleDessin1 = cle;
+      const court = W < 300;
+      vuesRondes(ap1.canvas, [{ image: cvOmbreNue, titre: court ? "Entier" : "Miroir entier" }, { image: cvOmbreMasque, titre: court ? "Couder" : "Avec l'écran de Couder" }]);
+    }
+    const W2 = ap2.canvas.clientWidth;
+    if (W2 + "" !== cleDessin2) { cleDessin2 = W2 + ""; dessinerCouder(); }
+  }
+  sale = false;
+  const cp = S.camera.position;
+  const pres = st.mode === "foucault" && cp.x > O.R * U * 0.5 && Math.hypot(cp.y, cp.z) < 0.06 * cp.x;
+  // trajets de lumière
+  const lum = st.mode === "ciel" ? lumC : lumF;
+  lumC.group.visible = st.mode === "ciel" && S.state.lumiere;
+  lumF.group.visible = st.mode === "foucault" && S.state.lumiere && !pres;
+  lum.photons.visible = S.state.anim || S.reduced;
+  if (lum.group.visible) lum.animer(time, 4);
+  // ombre posée sur le miroir, visible seulement depuis l'œil de l'observateur
+  voile.visible = pres;
+  liaisons.visible = !pres;
+  oeil.group.visible = !pres;
+});
+
+calculer();
+construire();
+maj();
+S.start();
+</script>
+</body>
+</html>
