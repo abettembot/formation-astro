@@ -1,0 +1,843 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Coordonnées célestes</title>
+<meta name="description" content="Schéma 3D interactif des coordonnées célestes : ascension droite et déclinaison, azimut et hauteur, temps sidéral et angle horaire, sur la sphère céleste et une monture équatoriale.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, legende, halo, css } from "../commun/schema.js";
+import { ETOILES, TRACES, CONSTELLATIONS } from "../commun/ciel.js";
+
+// ---------- Échelle et repères ----------
+// 1 unité = 1 m autour de l'observateur. La sphère céleste (rayon 10 m) est symbolique :
+// elle porte les directions dans lesquelles on voit les astres, toutes à des distances immenses.
+// Repère local : sol = plan XZ, zénith = +Y, nord = −Z, sud = +Z, est = +X, ouest = −X.
+// Groupe « sphere » : son axe Y local est l'axe du monde (vers le pôle nord céleste), son axe X pointe
+// vers l'équateur céleste au méridien (angle horaire 0), son axe Z vers l'ouest (angle horaire 6 h).
+// Groupe « voute » : il tourne dans la sphère et porte les étoiles, placées par ascension droite (α) et déclinaison (δ).
+const DEG = Math.PI / 180;
+const R = 10, R_SOL = 11.5;
+const LAT_CLUB = 49 + 38 / 60 + 55 / 3600;   // Rouvroy, commune du club : 49° 38′ 55″ N
+const ANNEE = 2026, J2000 = Date.UTC(2000, 0, 1, 12);
+const JOUR_SIDERAL = 0.99726957;              // 23 h 56 min 4 s, en jours solaires
+const OBLIQUITE = 23.4393;                    // inclinaison de l'écliptique sur l'équateur (J2000)
+const OEIL = new THREE.Vector3(0, 0.2, 0);    // point de vue « par les yeux » : au ras du sol, au centre
+
+// couleurs des deux repères et du lien entre eux
+const C_EQ = COULEURS.ambre;    // équatoriales : ascension droite, déclinaison
+const C_HOR = COULEURS.froid;   // horizontales : azimut, hauteur
+const C_H = COULEURS.orange;    // angle horaire
+const C_TSL = COULEURS.corail;  // temps sidéral local
+
+// ---------- Position du Soleil (formules de l'Almanach astronomique, précision ≈ 0,01°) ----------
+/** Le Soleil le jour j (0 = 1er janvier), à l'heure solaire h (12 h à 36 h : jusqu'à midi le lendemain). */
+function soleilDuJour(j, h = 12) {
+  const n = (Date.UTC(ANNEE, 0, 1 + j, 12) - J2000) / 864e5 + (h - 12) / 24;
+  const g = (357.529 + 0.98560028 * n) * DEG;
+  const lam = (280.459 + 0.98564736 * n + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g)) * DEG;
+  const eps = (23.439 - 0.00000036 * n) * DEG;
+  return {
+    dec: Math.asin(Math.sin(eps) * Math.sin(lam)) / DEG,
+    ad: mod(Math.atan2(Math.cos(eps) * Math.sin(lam), Math.cos(lam)) / DEG, 360),
+  };
+}
+/** Temps sidéral local (degrés) : l'angle horaire du point vernal. Heure solaire vraie h : le Soleil a l'angle horaire h − 12 h. */
+const tsl = (adSoleil, heure) => mod(adSoleil + (heure - 12) * 15, 360);
+/** Hauteur (degrés) d'un astre de déclinaison dec, à l'angle horaire H (degrés), pour la latitude phi. */
+function hauteur(phi, dec, H) {
+  const p = phi * DEG, d = dec * DEG;
+  return Math.asin(Math.sin(p) * Math.sin(d) + Math.cos(p) * Math.cos(d) * Math.cos(H * DEG)) / DEG;
+}
+/** Azimut (degrés, depuis le nord vers l'est). */
+function azimut(phi, dec, H) {
+  const p = phi * DEG, d = dec * DEG, h = H * DEG;
+  return mod(Math.atan2(-Math.cos(d) * Math.sin(h), Math.cos(p) * Math.sin(d) - Math.sin(p) * Math.cos(d) * Math.cos(h)) / DEG, 360);
+}
+/** Le comportement d'un astre à une latitude : circumpolaire, levé et couché, ou jamais visible. */
+function parcours(phi, dec) {
+  const haute = 90 - Math.abs(phi - dec);           // culmination supérieure
+  const basse = Math.abs(phi + dec) - 90;           // culmination inférieure
+  if (basse >= 0) return { type: "circ", haute, basse };
+  if (haute < 0) return { type: "jamais", haute, basse };
+  const c = -Math.tan(phi * DEG) * Math.tan(dec * DEG);
+  const H0 = Math.acos(Math.min(1, Math.max(-1, c))) / DEG;
+  return { type: "leve", haute, basse, duree: 2 * H0 / 15 * JOUR_SIDERAL };
+}
+/** Heure solaire (12 h à 36 h) du passage au méridien d'un astre d'ascension droite ad, la nuit du jour j. */
+function heureCulmination(j, ad) {
+  let h = 12 + mod(ad - soleilDuJour(j).ad, 360) / 15 * JOUR_SIDERAL;
+  for (let k = 0; k < 2; k++) h = 12 + mod(ad - soleilDuJour(j, h).ad, 360) / 15; // le Soleil avance pendant la nuit
+  return h;
+}
+
+// ---------- Mise en forme ----------
+function mod(v, m) { return ((v % m) + m) % m; }
+const dateDe = (j) => new Date(Date.UTC(ANNEE, 0, 1 + Math.round(j)));
+const fmtDate = (j, mois = "long") => dateDe(j).toLocaleDateString("fr-FR", { day: "numeric", month: mois, timeZone: "UTC" });
+const fmt = (v, n = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: n, maximumFractionDigits: n });
+const fmtSigne = (v, n = 1) => (v >= 0 ? "+" : "−") + fmt(Math.abs(v), n);
+const fmtHeure = (h) => { const m = Math.round(mod(h, 24) * 60) % 1440; return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`; };
+const fmtLat = (v) => Math.abs(v) < 0.05 ? "0° (équateur)" : `${fmt(Math.abs(v), 1)}° ${v > 0 ? "N" : "S"}`;
+/** Ascension droite (degrés) en heures, minutes, secondes. */
+function fmtAD(ad) {
+  const s = Math.round(mod(ad, 360) / 15 * 3600) % 86400;
+  return `${Math.floor(s / 3600)} h ${String(Math.floor(s / 60) % 60).padStart(2, "0")} min ${String(s % 60).padStart(2, "0")} s`;
+}
+/** Angle (degrés) en heures et minutes, de 0 h à 23 h 59 (temps sidéral). */
+function fmtHM(a) {
+  const m = Math.round(mod(a, 360) / 15 * 60) % 1440;
+  return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`;
+}
+/** Angle horaire (degrés, −180 à +180) en heures et minutes signées. */
+function fmtH(H) {
+  const m = Math.round(Math.abs(H) / 15 * 60);
+  return `${H < 0 && m > 0 ? "−" : "+"}${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")} min`;
+}
+/** Déclinaison (degrés) en degrés et minutes d'arc. */
+function fmtDec(d) {
+  const m = Math.round(Math.abs(d) * 60);
+  return `${d < 0 && m > 0 ? "−" : "+"}${Math.floor(m / 60)}° ${String(m % 60).padStart(2, "0")}′`;
+}
+const POINTS = ["nord", "nord-est", "est", "sud-est", "sud", "sud-ouest", "ouest", "nord-ouest"];
+const direction = (az) => POINTS[Math.round(mod(az, 360) / 45) % 8];
+
+// ---------- Les astres proposés (coordonnées J2000) ----------
+const ASTRES = [
+  { id: "vega", nom: "Véga", hip: 91262,
+    texte: "L'étoile principale de la Lyre, au sommet du Triangle d'été. Sa déclinaison est juste sous la limite des circumpolaires de Rouvroy (+40,4°) : elle culmine presque au zénith les soirs d'été, puis passe quelques heures à peine sous l'horizon nord, de très peu.",
+    chiffres: "Magnitude 0,0 · à 25 années-lumière" },
+  { id: "polaire", nom: "Polaire", hip: 11767,
+    texte: "L'étoile brillante la plus proche du pôle nord céleste, à moins de 1° de lui : elle a donc, elle aussi, une ascension droite. Son azimut reste à environ 1° du nord, et sa hauteur est presque égale à la latitude du lieu.",
+    chiffres: "Magnitude 2,0 · à ≈ 430 années-lumière" },
+  { id: "betelgeuse", nom: "Bételgeuse", hip: 27989,
+    texte: "La supergéante rouge de l'épaule d'Orion. Presque sur l'équateur céleste, elle se lève presque plein est, se couche presque plein ouest et reste environ 13 heures au-dessus de l'horizon. C'est une étoile des soirées d'hiver.",
+    chiffres: "Magnitude 0,5 (variable) · à ≈ 550 années-lumière" },
+  { id: "sirius", nom: "Sirius", hip: 32349,
+    texte: "L'étoile la plus brillante du ciel nocturne, dans le Grand Chien. Bien au sud de l'équateur céleste, elle ne monte jamais à plus de 24° à Rouvroy et ne reste qu'environ 9 heures au-dessus de l'horizon : c'est une étoile basse des soirs d'hiver.",
+    chiffres: "Magnitude −1,5 · à 8,6 années-lumière" },
+  { id: "m13", nom: "M13", ad: 250.4218, dec: 36.4599, flou: true,   // 16 h 41 min 41 s, +36° 27′ 35″
+    texte: "Le grand amas globulaire d'Hercule : plusieurs centaines de milliers d'étoiles serrées en boule. Presque invisible à l'œil nu, on le trouve aux jumelles ou au chercheur grâce à ses coordonnées. Un 200 mm commence à le résoudre en étoiles sur les bords.",
+    chiffres: "Magnitude 5,8 · diamètre ≈ 20′ · à ≈ 22 000 années-lumière" },
+  { id: "m31", nom: "M31", ad: 10.6846, dec: 41.2692, flou: true,     // 0 h 42 min 44 s, +41° 16′ 09″
+    texte: "La galaxie d'Andromède, l'un des objets les plus lointains visibles à l'œil nu. Sa déclinaison la place tout juste au-dessus de la limite des circumpolaires de Rouvroy : au plus bas, elle rase l'horizon nord à moins de 1°.",
+    chiffres: "Magnitude 3,4 · ≈ 3° de long · à 2,5 millions d'années-lumière" },
+];
+for (const a of ASTRES) if (a.hip) [a.ad, a.dec] = ETOILES.find((e) => e[4] === a.hip);
+
+// ---------- État ----------
+// 15 juillet 2026 à 23 h solaires : Véga passe au méridien, à 79° de hauteur
+const sim = { j: 195, heure: 23, lat: LAT_CLUB, astre: ASTRES[0] };
+let pilote = false, latSale = true, dateSale = true, astreSale = true;
+const v = { T: 0, H: 0, az: 0, h: 0 };   // valeurs du moment, recalculées à chaque image
+
+const limite = () => 90 - Math.abs(sim.lat); // déclinaison limite des circumpolaires (en valeur absolue)
+
+/** Valeurs affichées en direct (fiches et relevé) : <span data-live="clé">. */
+const LIVE = {
+  ad: () => fmtAD(sim.astre.ad),
+  dec: () => fmtDec(sim.astre.dec),
+  tsl: () => fmtHM(v.T),
+  H: () => fmtH(v.H),
+  az: () => `${fmt(v.az, 1)}° (${direction(v.az)})`,
+  h: () => v.h >= 0 ? `${fmt(v.h, 1)}°` : `${fmtSigne(v.h)}° (sous l'horizon)`,
+  nom: () => sim.astre.nom,
+};
+const live = (k) => `<span data-live="${k}">${LIVE[k]()}</span>`;
+const ligneReleve = (couleur, nom, k) => `<dt><span class="sw" style="background:${css(couleur)}"></span>${nom}</dt><dd>${live(k)}</dd>`;
+
+function horairesTexte(a) {
+  const c = parcours(sim.lat, a.dec);
+  const nuit = `Nuit du ${fmtDate(sim.j).replace(/ .*/, "")} au ${fmtDate(sim.j + 1)}`;
+  if (c.type === "jamais") return `${nuit} : ne se lève pas ici · culmination à ${fmt(-c.haute, 1)}° sous l'horizon.`;
+  const hC = heureCulmination(sim.j, a.ad);
+  const culm = `culmination à ${fmtHeure(hC)}, à ${fmt(Math.min(90, c.haute), 1)}° de hauteur`;
+  if (c.type === "circ") return `${nuit} : circumpolaire · ${culm} · au plus bas ${fmtHeure(hC + 12 * JOUR_SIDERAL)}, à ${fmt(c.basse, 1)}° · heures solaires.`;
+  return `${nuit} : lever à ${fmtHeure(hC - c.duree / 2)} · ${culm} · coucher à ${fmtHeure(hC + c.duree / 2)} · heures solaires.`;
+}
+function reglesTexte() {
+  const L = limite(), n = sim.lat >= 0;
+  const circ = L >= 89.9 ? "à l'équateur, aucun astre n'est circumpolaire" : `ici, circumpolaires au-delà de δ = ${fmtSigne(n ? L : -L)}°`;
+  return `Hauteur du pôle céleste = latitude · hauteur de culmination = 90° − latitude + déclinaison · ${circ}.`;
+}
+
+const S = createSchema({
+  surtitre: "Support de formation · Ciel",
+  titre: "Coordonnées célestes",
+  sousTitre: "Exemple : Véga depuis Rouvroy, 49° 39′ N",
+  distanceMax: 100,
+  commandes: [
+    { type: "curseur", id: "date", label: "Date", min: 0, max: 364, pas: 1, valeur: sim.j,
+      format: (x) => fmtDate(x, "short"), onInput: (x) => { if (!pilote) { sim.j = x; dateSale = true; } } },
+    // une nuit entière d'observation : de midi le jour choisi à midi le lendemain
+    { type: "curseur", id: "heure", label: "Heure solaire", min: 12, max: 36, pas: 0.25, valeur: sim.heure,
+      format: (x) => x < 24 ? fmtHeure(x) : `${fmtHeure(x)} · le ${fmtDate(sim.j + 1, "short").replace(/ .*/, "")}`,
+      onInput: (x) => { if (!pilote) sim.heure = x; } },
+    { type: "curseur", id: "lat", label: "Latitude", min: -90, max: 90, pas: "any", valeur: LAT_CLUB, retour: "Revenir à Rouvroy",
+      format: fmtLat, onInput: (x) => { if (!pilote) { sim.lat = x; latSale = true; } } },
+    { type: "raccourcis", id: "astres", label: "Astre", boutons: ASTRES.map((a) => ({ id: a.id, label: a.nom, onClick: () => choisir(a) })) },
+    { type: "bascule", id: "equatoriales", label: "Équatoriales", actif: true },
+    { type: "bascule", id: "horizontales", label: "Horizontales", actif: true },
+    { type: "bascule", id: "horaire", label: "Angle horaire", actif: false },
+    { type: "bascule", id: "constellations", label: "Constellations", actif: false },
+    { type: "bascule", id: "monture", label: "Monture", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => innerWidth < 760 ? [27, 30, 54] : [14, 15, 28], cible: [0, 1.5, 0] },
+    // par les yeux de l'observateur, tourné vers l'astre : on tourne la tête sans quitter sa place
+    { id: "yeux", label: "Par les yeux", fov: 95, immersif: true, pos: OEIL, cible: () => viseeVers(v.az, Math.min(45, Math.max(10, v.h))) },
+    // le long de l'axe du monde, depuis le pôle nord céleste : l'équateur est un cadran de 24 h, le méridien en haut
+    { id: "pole", label: "Depuis le pôle", pos: () => versMonde(sphere, new THREE.Vector3(0, 40, 0)), cible: [0, 0, 0],
+      haut: () => versMonde(sphere, new THREE.Vector3(1, 0, 0)).sub(versMonde(sphere, new THREE.Vector3())) },
+    // de l'ouest, face au plan du méridien : nord à gauche, sud à droite
+    { id: "meridien", label: "Méridien de profil", pos: [-34, 2.5, 0], cible: [0, 2.5, 0] },
+  ],
+  aide: "3/4, Depuis le pôle, Méridien : glisser pour tourner autour, molette ou pincer pour zoomer · Par les yeux : vous êtes l'observateur, glisser pour regarder autour, molette ou pincer pour élargir le champ · Cliquer un élément ou une étiquette : l'expliquer",
+  intro: () => `
+    <div class="eyebrow">Deux repères pour situer un astre</div>
+    <p>Pour dire où se trouve un astre, il faut deux angles, comme la longitude et la latitude sur la Terre. On utilise deux repères :</p>
+    ${legende([
+      { couleur: C_EQ, texte: "<strong>Équatoriales</strong> : ascension droite (AD) et déclinaison (δ). Attachées aux étoiles, elles tournent avec elles et ne changent pas. Ce sont celles des cartes, des catalogues, des logiciels et des montures équatoriales." },
+      { couleur: C_HOR, texte: "<strong>Horizontales</strong> : azimut et hauteur. Attachées à l'observateur, elles disent où regarder, mais changent sans cesse au fil de la nuit et d'un lieu à l'autre." },
+      { couleur: C_H, texte: "<strong>Le lien</strong> : l'angle horaire H = temps sidéral local − AD. Il dit où en est l'astre dans sa course du jour : négatif, il monte à l'est ; nul, il culmine ; positif, il redescend à l'ouest." },
+    ])}
+    <div class="eyebrow">${sim.astre.nom} en ce moment</div>
+    <dl class="releve" aria-live="off">
+      ${ligneReleve(C_EQ, "Ascension droite", "ad")}
+      ${ligneReleve(C_EQ, "Déclinaison", "dec")}
+      ${ligneReleve(C_TSL, "Temps sidéral local", "tsl")}
+      ${ligneReleve(C_H, "Angle horaire", "H")}
+      ${ligneReleve(C_HOR, "Azimut", "az")}
+      ${ligneReleve(C_HOR, "Hauteur", "h")}
+    </dl>
+    <p class="spec">${horairesTexte(sim.astre)}</p>
+    <p class="spec">${reglesTexte()}</p>`,
+});
+
+// ---------- Réglages pilotés par le script (raccourcis, animation) ----------
+const affiche = {};
+function recaler(id, x) {
+  const r = Math.round(x * 100);
+  if (affiche[id] === r) return;
+  affiche[id] = r; pilote = true; S.regler(id, x); pilote = false;
+}
+function choisir(a) { sim.astre = a; astreSale = true; }
+function viseeVers(az, h) {
+  const a = az * DEG, e = h * DEG;
+  return new THREE.Vector3(Math.sin(a) * Math.cos(e), Math.sin(e), -Math.cos(a) * Math.cos(e)).multiplyScalar(R).add(OEIL);
+}
+const parSesYeux = () => S.camera.position.length() < 1.5;
+
+// ---------- Fond et éclairage ----------
+S.ciel.visible = false;                       // le ciel de fond aléatoire cède la place à la vraie carte
+S.scene.environmentIntensity = 0.25;
+S.lumieres.contre.intensity = 0;
+
+// uniforms partagés par les étoiles et les lignes du ciel
+const U = {
+  sous: { value: 0.15 },   // visibilité de ce qui est sous l'horizon (vue de l'extérieur : estompé ; par les yeux : caché)
+  nuit: { value: 1 },      // 0 en plein jour, 1 en nuit noire (vue par les yeux seulement)
+  echelle: { value: 1 },   // taille des points en pixels
+};
+const FONDU = "mix(sous, 1.0, smoothstep(-0.08, 0.08, w.y))";
+function matLigne(couleur, opacite) {
+  return new THREE.ShaderMaterial({
+    uniforms: { couleur: { value: new THREE.Color(couleur) }, opacite: { value: opacite }, sous: U.sous },
+    vertexShader: `uniform float sous; varying float vA;
+      void main() { vec4 w = modelMatrix * vec4(position, 1.0); vA = ${FONDU}; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: `uniform vec3 couleur; uniform float opacite; varying float vA;
+      void main() { float a = opacite * vA; if (a < 0.003) discard; gl_FragColor = vec4(couleur, a);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false,
+  });
+}
+const ligne = (pts, couleur, op) => new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), matLigne(couleur, op));
+/** Points d'un arc de grand cercle : le vecteur unitaire s tourné autour de l'axe de 0 à angle (radians), au rayon r. */
+const arcPts = (s, axe, angle, r, n = 96) => Array.from({ length: n + 1 }, (_, i) => s.clone().applyAxisAngle(axe, angle * i / n).multiplyScalar(r));
+/** Cercle de déclinaison dec, dans le repère de la sphère ou de la voûte. */
+const cercleDec = (dec, n = 160) => Array.from({ length: n + 1 }, (_, i) => {
+  const a = i / n * 2 * Math.PI, c = Math.cos(dec * DEG);
+  return new THREE.Vector3(Math.cos(a) * c, Math.sin(dec * DEG), Math.sin(a) * c).multiplyScalar(R);
+});
+/** Position d'un astre dans le repère de la voûte (qui tourne). */
+const surVoute = (ad, dec, r = R) => new THREE.Vector3(Math.cos(dec * DEG) * Math.cos(ad * DEG), Math.sin(dec * DEG), -Math.cos(dec * DEG) * Math.sin(ad * DEG)).multiplyScalar(r);
+/** Position dans le repère de la sphère (fixe) : déclinaison et angle horaire. */
+const surSphere = (dec, H, r = R) => new THREE.Vector3(Math.cos(dec * DEG) * Math.cos(H * DEG), Math.sin(dec * DEG), Math.cos(dec * DEG) * Math.sin(H * DEG)).multiplyScalar(r);
+const Y = new THREE.Vector3(0, 1, 0), BAS = new THREE.Vector3(0, -1, 0);
+
+// ---------- Arcs mesurés : tube coloré et flèche, reconstruits quand l'angle change ----------
+class Arc extends THREE.Curve {
+  constructor(s, axe, angle, r) { super(); Object.assign(this, { s, axe, angle, r }); }
+  getPoint(t, cible = new THREE.Vector3()) { return cible.copy(this.s).applyAxisAngle(this.axe, this.angle * t).multiplyScalar(this.r); }
+}
+function arcMesure(parent, couleur, epais = 0.05) {
+  const mat = matLigne(couleur, 0.95);
+  const tube = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+  const fleche = new THREE.Mesh(new THREE.ConeGeometry(epais * 3, epais * 9, 14), mat);
+  parent.add(tube, fleche);
+  const A = { tube, fleche, milieu: new THREE.Vector3(), cle: "" };
+  A.regler = (s, axe, angle, r) => {
+    A.milieu.copy(s).applyAxisAngle(axe, angle / 2).multiplyScalar(r);
+    const vide = Math.abs(angle) < 0.004;
+    tube.visible = fleche.visible = !vide;
+    if (vide) return;
+    const cle = [s.x, s.y, s.z, axe.x, axe.y, axe.z, angle, r].map((x) => x.toFixed(4)).join();
+    if (cle === A.cle) return;
+    A.cle = cle;
+    tube.geometry.dispose();
+    tube.geometry = new THREE.TubeGeometry(new Arc(s.clone(), axe.clone(), angle, r), Math.max(6, Math.ceil(Math.abs(angle) / DEG / 2.5)), epais, 6, false);
+    // la flèche se pose au bout de l'arc, dans le sens de la mesure
+    const bout = s.clone().applyAxisAngle(axe, angle).multiplyScalar(r);
+    const tangente = new THREE.Vector3().crossVectors(axe, bout).normalize().multiplyScalar(Math.sign(angle));
+    fleche.position.copy(bout).addScaledVector(tangente, -epais * 3);
+    fleche.quaternion.setFromUnitVectors(Y, tangente);
+  };
+  return A;
+}
+
+// ---------- Sphère céleste ----------
+const sphere = new THREE.Group(), voute = new THREE.Group();
+sphere.add(voute); S.scene.add(sphere);
+function baseLocale() {
+  const p = sim.lat * DEG;
+  const A = new THREE.Vector3(0, Math.cos(p), Math.sin(p));   // équateur céleste au méridien sud
+  const C = new THREE.Vector3(0, Math.sin(p), -Math.cos(p));  // pôle nord céleste
+  const B = new THREE.Vector3(-1, 0, 0);                      // équateur céleste à l'ouest
+  return new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(A, C, B));
+}
+const versMonde = (g, x) => g.localToWorld(x.clone());
+
+// ---------- Sol, horizon et points cardinaux ----------
+const sol = S.part("horizon", "Horizon", {
+  etiquette: false,
+  texte: "Le plan de l'horizon sert de base au repère horizontal, celui de l'observateur. La hauteur d'un astre est son angle au-dessus de l'horizon ; son azimut est sa direction, comptée depuis le nord en tournant vers l'est. Ces deux valeurs ne valent que pour un lieu et un instant donnés.",
+  chiffres: "Hauteur : 0° sur l'horizon, 90° au zénith · azimut : 0° nord, 90° est, 180° sud, 270° ouest",
+});
+const matSol = M.sol(); matSol.transparent = true;
+const disqueSol = S.add(sol, mesh(new THREE.CircleGeometry(R_SOL, 96).rotateX(-Math.PI / 2), matSol));
+disqueSol.renderOrder = -2;
+S.scene.add(ligne(arcPts(new THREE.Vector3(1, 0, 0), Y, 2 * Math.PI, R, 128).map((p) => p.setY(0.02)), 0xc4d0e0, 0.55));
+for (const [nom, x, z] of [["Nord", 0, -1], ["Est", 1, 0], ["Sud", 0, 1], ["Ouest", -1, 0]]) {
+  S.label(nom, () => new THREE.Vector3(x * (R + 0.4), 0.1, z * (R + 0.4)), { partId: "horizon" });
+}
+
+// texte posé dans le ciel (heures d'AD, graduations), toujours tourné vers la caméra
+function texteSprite(txt, couleur = "#c4d0e0", taille = 0.42) {
+  const cv = document.createElement("canvas"), ctx = cv.getContext("2d"), H = 64;
+  ctx.font = `${H * 0.6}px Arial`;
+  cv.width = Math.ceil(ctx.measureText(txt).width) + 16; cv.height = H;
+  ctx.font = `${H * 0.6}px Arial`; ctx.fillStyle = couleur; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(txt, cv.width / 2, H / 2);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, opacity: 0.85, depthWrite: false }));
+  s.scale.set(taille * cv.width / H, taille, 1);
+  return s;
+}
+const sprites = [];   // textes du ciel, estompés sous l'horizon
+const poser = (s, parent, pos) => { s.position.copy(pos); parent.add(s); sprites.push(s); return s; };
+
+// ---------- Grille horizontale (fixe, attachée à l'observateur) ----------
+const grilleHor = new THREE.Group(); S.scene.add(grilleHor);
+{
+  for (const h of [30, 60]) grilleHor.add(ligne(arcPts(new THREE.Vector3(Math.cos(h * DEG), Math.sin(h * DEG), 0), Y, 2 * Math.PI, R, 128), C_HOR, 0.22));
+  for (let az = 0; az < 360; az += 30) {
+    if (az % 180 === 0) continue;   // le méridien est tracé à part
+    const s = new THREE.Vector3(Math.sin(az * DEG), 0, -Math.cos(az * DEG));
+    grilleHor.add(ligne(arcPts(s, new THREE.Vector3().crossVectors(s, Y).normalize(), Math.PI / 2, R, 48), C_HOR, 0.18));
+    if (az % 90) poser(texteSprite(`${az}°`, css(C_HOR), 0.4), grilleHor, s.clone().multiplyScalar(R * 0.99).setY(0.35));
+  }
+  const cHex = css(C_HOR);
+  for (const h of [30, 60]) poser(texteSprite(`${h}°`, cHex, 0.4), grilleHor, new THREE.Vector3(R * Math.cos(h * DEG) * 0.985, R * Math.sin(h * DEG), 0).applyAxisAngle(BAS, 135 * DEG));
+}
+
+// ---------- Méridien et zénith ----------
+const pMeridien = S.part("meridien", "Méridien", {
+  etiquette: false,
+  texte: "Le demi-cercle qui part du nord, passe par le zénith, juste au-dessus de la tête, et redescend au sud. Chaque astre le franchit une fois par jour, au sud dans l'hémisphère Nord : il culmine, c'est-à-dire qu'il atteint sa plus grande hauteur. C'est le meilleur moment pour l'observer, car sa lumière traverse le moins d'air.",
+  chiffres: "Au méridien, l'angle horaire vaut 0 h · hauteur de culmination = 90° − latitude + déclinaison",
+  extra: () => {
+    const c = parcours(sim.lat, sim.astre.dec);
+    return `<p class="spec">${sim.astre.nom} (δ = ${fmtDec(sim.astre.dec)}) : ${c.type === "jamais" ? `ne se lève pas ici (${fmtLat(sim.lat)})` : `culmine à ${fmt(Math.min(90, c.haute), 1)}° ici (${fmtLat(sim.lat)})`}.</p>`;
+  },
+});
+const meridien = ligne(arcPts(new THREE.Vector3(0, 0, -1), new THREE.Vector3(1, 0, 0), Math.PI, R, 96), 0xc4d0e0, 0.4);
+S.scene.add(meridien);
+S.label("Méridien", () => new THREE.Vector3(0, R * Math.sin(18 * DEG), -R * Math.cos(18 * DEG)), { partId: "meridien", visible: () => !parSesYeux() || S.state.horizontales });
+S.label("Zénith", () => new THREE.Vector3(0, R + 0.3, 0), { partId: "meridien", visible: () => !parSesYeux() });
+
+// ---------- Axe du monde et équateur céleste ----------
+S.part("axe", "Axe du monde", {
+  etiquette: false,
+  texte: "Le prolongement de l'axe de rotation de la Terre. Il perce le ciel au pôle nord céleste, à moins de 1° de l'étoile Polaire. Tout le ciel tourne autour de cet axe, de l'est vers l'ouest. La déclinaison se compte à partir de l'équateur, jusqu'à +90° au pôle nord céleste et −90° au pôle sud.",
+  extra: () => `<p class="spec">Ici (${fmtLat(sim.lat)}) : pôle ${sim.lat >= 0 ? "nord" : "sud"} céleste à ${fmt(Math.abs(sim.lat), 1)}° au-dessus de l'horizon ${sim.lat >= 0 ? "nord" : "sud"}. La hauteur du pôle est égale à la latitude.</p>`,
+});
+{
+  const axe = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, -R, 0), new THREE.Vector3(0, R * 1.08, 0)]),
+    new THREE.LineDashedMaterial({ color: COULEURS.etoile, dashSize: 0.3, gapSize: 0.2, transparent: true, opacity: 0.6, depthWrite: false }));
+  axe.computeLineDistances();
+  sphere.add(axe);
+}
+const poleN = new THREE.Vector3(0, R * 1.1, 0), poleS = new THREE.Vector3(0, -R * 1.05, 0);
+// vu dans l'axe du monde (vue « Depuis le pôle »), les deux pôles tomberaient au centre de l'image
+const dansLAxe = () => Math.abs(S.camera.position.clone().normalize().dot(versMonde(sphere, Y).sub(sphere.position))) > 0.97;
+S.label("Pôle nord céleste", () => versMonde(sphere, poleN), { partId: "axe", visible: () => !dansLAxe() && (!parSesYeux() || versMonde(sphere, poleN).y > 0) });
+S.label("Pôle sud céleste", () => versMonde(sphere, poleS), { partId: "axe", visible: () => !dansLAxe() && Math.abs(sim.lat) > 1 && (versMonde(sphere, poleS).y > 0 || !parSesYeux()) });
+
+S.part("equateur", "Équateur céleste", {
+  etiquette: false,
+  texte: "Le prolongement de l'équateur terrestre sur le ciel. Il sert de base au repère équatorial, comme l'horizon pour le repère horizontal : la déclinaison se mesure à partir de lui, l'ascension droite et l'angle horaire le long de lui. Il coupe l'horizon exactement à l'est et à l'ouest.",
+  chiffres: "Déclinaison 0° · culmine à 90° − latitude",
+  extra: () => `<p class="spec">Ici (${fmtLat(sim.lat)}) : il culmine à ${fmt(90 - Math.abs(sim.lat), 1)}° au-dessus de l'horizon ${sim.lat >= 0 ? "sud" : "nord"}.</p>`,
+});
+sphere.add(ligne(cercleDec(0), C_EQ, 0.75));
+const posEquateur = surSphere(0, -50);
+S.label("Équateur céleste", () => versMonde(sphere, posEquateur), { partId: "equateur", visible: () => versMonde(sphere, posEquateur).y > 0 || !parSesYeux() });
+
+// ---------- Grille équatoriale (attachée aux étoiles : elle tourne avec la voûte) ----------
+const grilleEq = new THREE.Group(); voute.add(grilleEq);
+{
+  for (const d of [-60, -30, 30, 60]) grilleEq.add(ligne(cercleDec(d), C_EQ, 0.2));
+  for (let h = 0; h < 12; h += 2) grilleEq.add(ligne(arcPts(new THREE.Vector3(0, 1, 0), surVoute(h * 15 + 90, 0, 1), 2 * Math.PI, R, 160), C_EQ, 0.18));
+  for (let h = 0; h < 24; h += 2) poser(texteSprite(`${h} h`, css(C_EQ), 0.55), grilleEq, surVoute(h * 15 + 3, -3.5, R * 0.985));
+  for (const d of [-60, -30, 30, 60]) poser(texteSprite(`${d > 0 ? "+" : "−"}${Math.abs(d)}°`, css(C_EQ), 0.4), grilleEq, surVoute(15 * 15, d + 2, R * 0.985));
+}
+
+// ---------- Point vernal et écliptique ----------
+S.part("vernal", "Point vernal γ", {
+  etiquette: false,
+  texte: "L'origine des ascensions droites : l'équivalent, sur le ciel, du méridien de Greenwich. C'est l'un des deux points où l'écliptique, la route annuelle du Soleil parmi les étoiles, croise l'équateur céleste ; le Soleil y passe à l'équinoxe de mars. Aucune étoile brillante ne le marque : il se trouve aujourd'hui dans les Poissons.",
+  chiffres: "AD 0 h · δ 0° · écliptique inclinée de 23,44° · il recule de 50″ par an (précession) : depuis 2000, les coordonnées ont glissé d'environ 0,36°",
+});
+const ecliptique = (() => {
+  const e = OBLIQUITE * DEG;
+  return Array.from({ length: 181 }, (_, i) => {
+    const l = i / 180 * 2 * Math.PI;
+    return surVoute(Math.atan2(Math.sin(l) * Math.cos(e), Math.cos(l)) / DEG, Math.asin(Math.sin(e) * Math.sin(l)) / DEG, R * 0.995);
+  });
+})();
+const traitEcliptique = ligne(ecliptique, C_TSL, 0.35);
+voute.add(traitEcliptique);
+const gamma = surVoute(0, 0, R);
+{ const g = halo(C_TSL, 0.9); g.position.copy(gamma); voute.add(g); }
+S.label("Point vernal γ", () => versMonde(voute, gamma), { partId: "vernal", visible: () => versMonde(voute, gamma).y > 0 || !parSesYeux() });
+const posEcl = surVoute(Math.atan2(Math.sin(250 * DEG) * Math.cos(OBLIQUITE * DEG), Math.cos(250 * DEG)) / DEG, Math.asin(Math.sin(OBLIQUITE * DEG) * Math.sin(250 * DEG)) / DEG, R);
+S.label("Écliptique", () => versMonde(voute, posEcl), { partId: "vernal", visible: () => S.state.equatoriales && (versMonde(voute, posEcl).y > 0 || !parSesYeux()) });
+
+// ---------- Les étoiles : la vraie carte du ciel ----------
+function teinteBV(bv) {
+  const P = [[-0.3, 0.62, 0.72, 1], [0, 0.8, 0.86, 1], [0.6, 1, 0.96, 0.88], [1.0, 1, 0.85, 0.65], [1.6, 1, 0.7, 0.45]];
+  let k = 0; while (k < P.length - 2 && bv > P[k + 1][0]) k++;
+  const [a, b] = [P[k], P[k + 1]], t = Math.min(1, Math.max(0, (bv - a[0]) / (b[0] - a[0])));
+  return new THREE.Color().setRGB(a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t, THREE.SRGBColorSpace);
+}
+{
+  const n = ETOILES.length, pos = new Float32Array(n * 3), col = new Float32Array(n * 3), mag = new Float32Array(n);
+  ETOILES.forEach(([ad, dec, m, bv], i) => {
+    pos.set(surVoute(ad, dec, R * 0.99).toArray(), i * 3);
+    const c = teinteBV(bv); col.set([c.r, c.g, c.b], i * 3);
+    mag[i] = m;
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("teinte", new THREE.BufferAttribute(col, 3));
+  g.setAttribute("mag", new THREE.BufferAttribute(mag, 1));
+  const etoiles = new THREE.Points(g, new THREE.ShaderMaterial({
+    uniforms: U,
+    vertexShader: `attribute float mag; attribute vec3 teinte; uniform float sous, nuit, echelle; varying vec3 vC; varying float vA;
+      void main() {
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        float a = clamp(1.3 - 0.16 * mag, 0.4, 1.0) * ${FONDU};
+        a *= clamp(nuit * 7.0 - (mag + 1.5), 0.0, 1.0);   // au crépuscule, seules les plus brillantes restent
+        vA = a; vC = teinte;
+        gl_PointSize = max(2.6, 11.0 - 1.7 * mag) * echelle;
+        gl_Position = projectionMatrix * viewMatrix * w;
+      }`,
+    fragmentShader: `varying vec3 vC; varying float vA;
+      void main() {
+        float d = length(gl_PointCoord - 0.5) * 2.0; if (d > 1.0) discard;
+        float c = pow(1.0 - d, 1.6) + 0.6 * (1.0 - smoothstep(0.0, 0.35, d));   // halo doux et cœur net
+        gl_FragColor = vec4(vC, min(1.0, c) * vA * 1.4);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  }));
+  etoiles.frustumCulled = false;
+  voute.add(etoiles);
+}
+// amas et galaxie : petites taches floues
+for (const a of ASTRES.filter((x) => x.flou)) { const t = halo(0xdfe6f0, 0.55); t.position.copy(surVoute(a.ad, a.dec, R * 0.99)); voute.add(t); }
+
+// tracés et noms des constellations
+const constellations = new THREE.Group(); voute.add(constellations);
+{
+  const pts = [];
+  for (const t of TRACES) for (let i = 0; i + 3 < t.length; i += 2) pts.push(surVoute(t[i], t[i + 1], R * 0.992), surVoute(t[i + 2], t[i + 3], R * 0.992));
+  constellations.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), matLigne(0x8b9ab0, 0.5)));
+}
+const noms = CONSTELLATIONS.filter((c) => c[3] <= 2).map(([nom, ad, dec]) => {
+  const s = texteSprite(nom); s.material.opacity = 0.75; s.position.copy(surVoute(ad, dec, R * 0.97)); constellations.add(s); return s;
+});
+
+// ---------- L'astre visé ----------
+const pAstre = S.part("astre", "Astre visé", {
+  etiquette: false, parent: voute,
+  extra: () => {
+    const a = sim.astre, c = parcours(sim.lat, a.dec);
+    const statut = c.type === "circ" ? "circumpolaire, ne se couche jamais" : c.type === "jamais" ? "jamais visible, ne se lève pas" : "se lève et se couche";
+    return `<p class="spec">AD ${fmtAD(a.ad)} · δ ${fmtDec(a.dec)} (J2000)</p>
+      <p class="spec" aria-live="off">En ce moment : azimut ${live("az")} · hauteur ${live("h")}</p>
+      <p class="spec">Ici (${fmtLat(sim.lat)}) : ${statut}.</p>
+      <p class="spec">${horairesTexte(a)}</p>`;
+  },
+});
+const cibleAstre = S.add(pAstre, mesh(new THREE.SphereGeometry(0.35, 12, 8), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false })));
+const anneau = halo(COULEURS.etoile, 1.3); voute.add(anneau);
+const posAstre = new THREE.Vector3();
+const lblAstre = S.label("", () => versMonde(voute, posAstre), { partId: "astre", visible: () => versMonde(voute, posAstre).y > 0.1 || !parSesYeux() });
+
+// ---------- Construction équatoriale : AD le long de l'équateur, δ le long du cercle horaire ----------
+const constrEq = new THREE.Group(); voute.add(constrEq);
+const cercleHoraire = ligne(arcPts(Y, Y, 0, R), C_EQ, 0.6); constrEq.add(cercleHoraire);
+const arcAD = arcMesure(constrEq, C_EQ), arcDec = arcMesure(constrEq, C_EQ);
+S.part("ad", "Ascension droite (AD)", {
+  etiquette: false,
+  texte: "L'équivalent de la longitude sur le ciel. Elle se mesure le long de l'équateur céleste, depuis le point vernal, vers l'est. On la compte en heures plutôt qu'en degrés, car le ciel tourne de 15° par heure : 24 h font le tour complet. Elle ne change pas au fil de la nuit : elle est attachée aux étoiles.",
+  chiffres: "De 0 h à 24 h · 1 h = 15° · 1 min = 15′ · 1 s = 15″",
+  extra: () => `<p class="spec">${sim.astre.nom} : AD = ${fmtAD(sim.astre.ad)}, soit ${fmt(sim.astre.ad, 2)}°.</p>`,
+});
+S.part("dec", "Déclinaison (δ)", {
+  etiquette: false,
+  texte: "L'équivalent de la latitude sur le ciel : l'angle entre l'astre et l'équateur céleste, positif au nord, négatif au sud. Comme l'ascension droite, elle ne change pas au cours de la nuit. C'est elle qui dit, pour un lieu donné, si une étoile est circumpolaire ou si elle ne se lève jamais.",
+  chiffres: "De −90° (pôle sud céleste) à +90° (pôle nord céleste) · 1° = 60′ · 1′ = 60″",
+  extra: () => `<p class="spec">${sim.astre.nom} : δ = ${fmtDec(sim.astre.dec)}.</p><p class="spec">${reglesTexte()}</p>`,
+});
+const lblAD = S.label("", () => versMonde(voute, arcAD.milieu), { partId: "ad", visible: () => S.state.equatoriales && Math.abs(sim.astre.ad) > 1 && (versMonde(voute, arcAD.milieu).y > 0 || !parSesYeux()) });
+const lblDec = S.label("", () => versMonde(voute, arcDec.milieu), { partId: "dec", visible: () => S.state.equatoriales && (versMonde(voute, arcDec.milieu).y > 0 || !parSesYeux()) });
+function construireEq() {
+  const a = sim.astre;
+  posAstre.copy(surVoute(a.ad, a.dec, R * 0.99));
+  cibleAstre.position.copy(posAstre); anneau.position.copy(posAstre);
+  const pied = surVoute(a.ad, 0, 1);
+  const pts = arcPts(new THREE.Vector3(0, 1, 0), new THREE.Vector3().crossVectors(Y, pied).normalize(), Math.PI, R * 0.998, 96);
+  cercleHoraire.geometry.dispose(); cercleHoraire.geometry = new THREE.BufferGeometry().setFromPoints(pts);
+  arcAD.regler(new THREE.Vector3(1, 0, 0), Y, a.ad * DEG, R * 0.985);
+  arcDec.regler(pied, new THREE.Vector3().crossVectors(pied, Y).normalize(), a.dec * DEG, R * 0.985);
+  lblAstre.el.textContent = a.nom;
+  lblAD.el.textContent = `AD ${fmtAD(a.ad).replace(/ \d+ s$/, "")}`;
+  lblDec.el.textContent = `δ ${fmtDec(a.dec)}`;
+  pAstre.nom = a.nom; pAstre.texte = a.texte; pAstre.chiffres = a.chiffres;
+}
+
+// ---------- Construction horizontale : azimut le long de l'horizon, hauteur le long du cercle vertical ----------
+const constrHor = new THREE.Group(); S.scene.add(constrHor);
+const NV = 64;
+const cercleVertical = new THREE.Line(new THREE.BufferGeometry().setAttribute("position", new THREE.BufferAttribute(new Float32Array((NV + 1) * 3), 3)), matLigne(C_HOR, 0.6));
+cercleVertical.frustumCulled = false;
+constrHor.add(cercleVertical);
+const SOL_ARC = 0.08;   // l'arc d'azimut flotte juste au-dessus du sol
+const groupeAz = new THREE.Group(); groupeAz.position.y = SOL_ARC; constrHor.add(groupeAz);
+const arcAz = arcMesure(groupeAz, C_HOR), arcHaut = arcMesure(constrHor, C_HOR);
+S.part("azimut", "Azimut", {
+  etiquette: false,
+  texte: "La direction de l'astre, mesurée sur l'horizon depuis le nord, en tournant vers l'est. Elle dit vers où se tourner. Au cours de la nuit, l'azimut d'une étoile change sans cesse : il dépend du lieu, de la date et de l'heure.",
+  chiffres: "Nord 0° · est 90° · sud 180° · ouest 270° · certains ouvrages anciens le comptent depuis le sud",
+  extra: () => `<p class="spec" aria-live="off">${sim.astre.nom} en ce moment : azimut ${live("az")}.</p>`,
+});
+S.part("hauteur", "Hauteur", {
+  etiquette: false,
+  texte: "L'angle entre l'astre et l'horizon, mesuré le long du cercle vertical qui monte vers le zénith. Elle dit à quelle hauteur lever les yeux. Un astre bas traverse beaucoup d'air : sous 30°, son image est souvent agitée et rougie.",
+  chiffres: "0° sur l'horizon · 90° au zénith · négative sous l'horizon · un poing fermé à bout de bras ≈ 10°",
+  extra: () => `<p class="spec" aria-live="off">${sim.astre.nom} en ce moment : hauteur ${live("h")}.</p>`,
+});
+const lblAz = S.label("", () => arcAz.milieu.clone().setY(SOL_ARC + 0.05), { partId: "azimut", visible: () => S.state.horizontales });
+const lblHaut = S.label("", () => arcHaut.milieu, { partId: "hauteur", visible: () => S.state.horizontales && Math.abs(v.h) > 1 });
+function majHor() {
+  const s = new THREE.Vector3(Math.sin(v.az * DEG), 0, -Math.cos(v.az * DEG));
+  const axe = new THREE.Vector3().crossVectors(s, Y).normalize();
+  const p = cercleVertical.geometry.attributes.position;
+  for (let i = 0; i <= NV; i++) { const q = s.clone().applyAxisAngle(axe, Math.PI / 2 * i / NV).multiplyScalar(R * 0.998); p.setXYZ(i, q.x, q.y, q.z); }
+  p.needsUpdate = true;
+  arcAz.regler(new THREE.Vector3(0, 0, -1), BAS, v.az * DEG, R * 0.985);
+  arcHaut.regler(s, axe, v.h * DEG, R * 0.985);
+}
+
+// ---------- Angle horaire et temps sidéral : le long de l'équateur, depuis le méridien vers l'ouest ----------
+const constrH = new THREE.Group(); sphere.add(constrH);
+const arcH = arcMesure(constrH, C_H), arcTSL = arcMesure(constrH, C_TSL, 0.04);
+S.part("angleHoraire", "Angle horaire (H)", {
+  etiquette: false,
+  texte: "Le temps écoulé depuis le passage de l'astre au méridien, mesuré le long de l'équateur vers l'ouest. Il augmente d'une heure par heure sidérale : c'est la rotation du ciel. Négatif, l'astre est encore à l'est et monte ; nul, il culmine ; positif, il est passé à l'ouest et descend.",
+  chiffres: "H = temps sidéral local − AD · 0 h au méridien · un tour en 23 h 56 min 4 s",
+  extra: () => `<p class="spec" aria-live="off">${sim.astre.nom} en ce moment : H = ${live("tsl")} − ${fmtHM(sim.astre.ad)} = ${live("H")}.</p>`,
+});
+S.part("tsl", "Temps sidéral local (TSL)", {
+  etiquette: false,
+  texte: "L'angle horaire du point vernal. C'est aussi l'ascension droite des étoiles qui passent au méridien à cet instant : à 18 h 37 de temps sidéral, Véga culmine. Il avance de 24 h en 23 h 56 min 4 s, environ 4 minutes par jour de plus que nos montres. Logiciels et raquettes GoTo le calculent à partir de la date, de l'heure et de la longitude.",
+  chiffres: "TSL = AD du Soleil + heure solaire − 12 h · il prend 3 min 56 s d'avance par jour, soit 2 h par mois",
+  extra: () => `<p class="spec" aria-live="off">En ce moment : TSL = ${live("tsl")}. Les astres d'ascension droite ${live("tsl")} sont au méridien.</p>`,
+});
+const lblH = S.label("", () => versMonde(constrH, arcH.milieu), { partId: "angleHoraire", visible: () => S.state.horaire && Math.abs(v.H) > 1.5 && (versMonde(constrH, arcH.milieu).y > 0 || !parSesYeux()) });
+const lblTSL = S.label("", () => versMonde(constrH, arcTSL.milieu), { partId: "tsl", visible: () => S.state.horaire && (versMonde(constrH, arcTSL.milieu).y > 0 || !parSesYeux()) });
+function majH() {
+  arcH.regler(new THREE.Vector3(1, 0, 0), BAS, v.H * DEG, R * 0.955);
+  arcTSL.regler(new THREE.Vector3(1, 0, 0), BAS, v.T * DEG, R * 0.925);
+}
+
+// ---------- Soleil ----------
+const pSoleil = S.part("soleil", "Soleil", {
+  etiquette: false, parent: voute,
+  texte: "Il sert d'horloge : à midi solaire, il passe au méridien, et le temps sidéral local vaut alors son ascension droite. Comme il avance d'environ 1° par jour vers l'est parmi les étoiles, le temps sidéral prend chaque jour 3 min 56 s d'avance sur l'heure solaire.",
+  chiffres: "TSL = AD du Soleil + heure solaire − 12 h",
+  extra: () => { const sj = soleilDuJour(sim.j); return `<p class="spec">Le ${fmtDate(sim.j)} à midi : AD du Soleil ${fmtHM(sj.ad)}, δ ${fmtDec(sj.dec)}.</p>`; },
+});
+const soleil = new THREE.Group();
+S.add(pSoleil, soleil);
+const disqueSoleil = mesh(new THREE.SphereGeometry(0.45, 32, 16), M.lumineux(0xffd98a, 0.999)); // transparent : estompé sous l'horizon
+soleil.add(disqueSoleil);
+const haloSoleil = halo(COULEURS.ambre, 3);
+soleil.add(haloSoleil);
+S.label("Soleil", () => soleil.getWorldPosition(new THREE.Vector3()).add(new THREE.Vector3(0, 0.6, 0)), { partId: "soleil", visible: () => soleil.getWorldPosition(new THREE.Vector3()).y > 0 || !parSesYeux() });
+
+// ciel de jour, vu par les yeux de l'observateur
+const cielJour = new THREE.Mesh(new THREE.SphereGeometry(R + 0.4, 48, 24), M.lumineux(0x5d8fc4, 0.5));
+cielJour.material.side = THREE.BackSide; cielJour.renderOrder = -1;
+S.scene.add(cielJour);
+
+// ---------- Observateur ----------
+const obs = S.part("observateur", "Observateur", {
+  etiquette: false,
+  texte: "Il est au centre de la sphère céleste. Les étoiles sont à des distances immenses et très différentes, mais tout se passe comme si elles étaient fixées sur une grande sphère qui tourne autour de lui. Ses coordonnées horizontales lui sont propres : un autre observateur, ailleurs sur Terre, voit la même étoile à un autre azimut et à une autre hauteur.",
+  chiffres: "Il faut connaître sa latitude et l'heure pour passer d'un repère à l'autre",
+});
+const POS_OBS = new THREE.Vector3(-1.05, 0, 0.75);
+{
+  const mat = () => M.peinture();
+  for (const s of [-1, 1]) {
+    S.add(obs, mesh(new THREE.CylinderGeometry(0.07, 0.06, 0.85, 12), mat(), POS_OBS.x + s * 0.1, 0.43, POS_OBS.z));
+    const bras = S.add(obs, mesh(new THREE.CylinderGeometry(0.05, 0.045, 0.62, 12), mat(), POS_OBS.x + s * 0.27, 1.12, POS_OBS.z));
+    bras.rotation.z = s * 0.18;
+  }
+  S.add(obs, mesh(new THREE.CylinderGeometry(0.2, 0.17, 0.65, 16), mat(), POS_OBS.x, 1.17, POS_OBS.z));
+  S.add(obs, mesh(new THREE.SphereGeometry(0.14, 20, 14), mat(), POS_OBS.x, 1.65, POS_OBS.z));
+}
+S.label("Observateur", () => POS_OBS.clone().setY(2.05), { partId: "observateur", visible: () => !parSesYeux() });
+
+// ---------- Monture équatoriale (schématique, à l'échelle d'une EQ5 sur trépied) ----------
+// tete : repère de la sphère céleste (axe Y = axe polaire). ra tourne autour de l'axe polaire,
+// son axe Z est l'axe de déclinaison ; dec tourne autour de lui et porte le tube, pointé selon son axe X.
+const Y_TETE = 1.1;
+const pMonture = S.part("monture", "Monture équatoriale", {
+  etiquette: false,
+  texte: "Elle reproduit la sphère céleste en petit. Son axe polaire est parallèle à l'axe du monde : en tournant autour de lui, le tube suit une étoile sur un seul axe. Ses deux axes donnent directement les coordonnées équatoriales : l'axe polaire l'angle horaire, l'axe de déclinaison la déclinaison. Au passage du méridien, elle doit se retourner pour que le tube ne heurte pas le trépied.",
+  chiffres: "Axe polaire incliné de la latitude (49,6° à Rouvroy) · un tour en 23 h 56 min 4 s pour suivre",
+  extra: () => `<p class="spec" aria-live="off">Lectures en ce moment : cercle horaire H = ${live("H")} · cercle de déclinaison δ = ${live("dec")}.</p>`,
+});
+const tete = new THREE.Group(), ra = new THREE.Group(), dec = new THREE.Group(), indexAD = new THREE.Group();
+tete.position.set(0, Y_TETE, 0);
+ra.position.set(0, 0.26, 0);
+tete.add(ra, indexAD); ra.add(dec);
+function cylindreEntre(a, b, r, mat) {
+  const d = b.clone().sub(a), m = mesh(new THREE.CylinderGeometry(r, r, d.length(), 12), mat);
+  m.position.copy(a).add(b).multiplyScalar(0.5);
+  m.quaternion.setFromUnitVectors(Y, d.normalize());
+  return m;
+}
+{
+  // trépied et embase (fixes)
+  for (let k = 0; k < 3; k++) {
+    const a = k * 2 * Math.PI / 3 + Math.PI / 6;
+    S.add(pMonture, cylindreEntre(new THREE.Vector3(Math.cos(a) * 0.1, 0.86, Math.sin(a) * 0.1), new THREE.Vector3(Math.cos(a) * 0.62, 0, Math.sin(a) * 0.62), 0.025, M.alu()));
+  }
+  S.add(pMonture, mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.08, 24), M.noir(), 0, 0.88, 0));
+  S.add(pMonture, mesh(new THREE.CylinderGeometry(0.07, 0.09, Y_TETE - 0.9, 20), M.peinture(), 0, (Y_TETE + 0.9) / 2, 0));
+  // corps de l'axe polaire (suit la latitude), avec son cercle horaire et l'index
+  tete.add(mesh(new THREE.CylinderGeometry(0.075, 0.075, 0.46, 24), M.peinture(), 0, 0.02, 0));
+  tete.add(mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.1, 16), M.noir(), 0, -0.25, 0));
+  indexAD.add(mesh(new THREE.BoxGeometry(0.05, 0.012, 0.016), M.noir(), 0.172, -0.05, 0));
+  // corps de déclinaison, contrepoids
+  ra.add(cylindreEntre(new THREE.Vector3(0, 0, -0.14), new THREE.Vector3(0, 0, 0.17), 0.065, M.peinture()));
+  ra.add(cylindreEntre(new THREE.Vector3(0, 0, -0.14), new THREE.Vector3(0, 0, -0.62), 0.012, M.alu()));
+  ra.add(cylindreEntre(new THREE.Vector3(0, 0, -0.45), new THREE.Vector3(0, 0, -0.55), 0.085, M.noir()));
+  ra.add(mesh(new THREE.BoxGeometry(0.012, 0.05, 0.016), M.noir(), 0, -0.155, -0.155));
+  // tube (lunette de 1 m, comme une 80/900) et sa queue d'aronde
+  dec.add(mesh(new THREE.BoxGeometry(0.4, 0.03, 0.06), M.alu(), 0.05, 0, 0.2));
+  dec.add(cylindreEntre(new THREE.Vector3(-0.42, 0, 0.29), new THREE.Vector3(0.56, 0, 0.29), 0.06, M.peinture()));
+  dec.add(cylindreEntre(new THREE.Vector3(0.48, 0, 0.29), new THREE.Vector3(0.62, 0, 0.29), 0.068, M.noir()));
+  dec.add(cylindreEntre(new THREE.Vector3(-0.42, 0, 0.29), new THREE.Vector3(-0.55, 0, 0.29), 0.018, M.noir()));
+  S.add(pMonture, tete);
+}
+// visée : le tube pointe l'astre
+const visee = new THREE.Line(new THREE.BufferGeometry().setAttribute("position", new THREE.BufferAttribute(new Float32Array(6), 3)),
+  new THREE.LineDashedMaterial({ color: COULEURS.etoile, dashSize: 0.25, gapSize: 0.18, transparent: true, opacity: 0.5, depthWrite: false }));
+visee.frustumCulled = false;
+S.scene.add(visee);
+
+/** Disque gradué dessiné sur un canvas. pos(angle°) renvoie la position [x, y] dans le canvas (0 à 1) ;
+ *  graduations : [{ angle, longueur, texte }]. */
+function texturePlateau(pos, graduations) {
+  const N = 512, cv = document.createElement("canvas"); cv.width = cv.height = N;
+  const ctx = cv.getContext("2d");
+  ctx.fillStyle = "#1b1d22"; ctx.beginPath(); ctx.arc(N / 2, N / 2, N / 2, 0, 2 * Math.PI); ctx.fill();
+  ctx.strokeStyle = "#e6edf5"; ctx.fillStyle = "#e6edf5"; ctx.font = "bold 34px Arial"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  for (const g of graduations) {
+    const [x0, y0] = pos(g.angle, 0.98), [x1, y1] = pos(g.angle, 0.98 - g.longueur);
+    ctx.lineWidth = g.texte ? 4 : 2;
+    ctx.beginPath(); ctx.moveTo(x0 * N, y0 * N); ctx.lineTo(x1 * N, y1 * N); ctx.stroke();
+    if (g.texte) { const [xt, yt] = pos(g.angle, 0.7); ctx.fillText(g.texte, xt * N, yt * N); }
+  }
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 4;
+  return t;
+}
+const pCercleAD = S.part("cercleAD", "Cercle horaire gradué", {
+  etiquette: false, parent: tete,
+  texte: "Disque gradué de 0 à 24 h autour de l'axe polaire. Son index indique l'angle horaire du tube. Calé une fois sur une étoile connue, il permet aussi de lire l'ascension droite : on pointe alors un objet invisible à l'œil nu en tournant jusqu'à la bonne valeur. Les raquettes GoTo font ce calcul à notre place, grâce au temps sidéral.",
+  chiffres: "24 h pour un tour · 1 h = 15° de rotation · graduation de 10 min en 10 min",
+  extra: () => `<p class="spec" aria-live="off">Lecture en ce moment : H = ${live("H")}.</p>`,
+});
+{
+  // anneau à plat, face au pôle : le repère (x, z) du plateau correspond au repère (x, y) du canvas
+  const grad = [];
+  for (let k = 0; k < 144; k++) { const h = k / 6; grad.push({ angle: h * 15, longueur: k % 6 ? 0.1 : 0.2, texte: k % 12 === 0 ? `${h}` : "" }); }
+  const tex = texturePlateau((a, r) => [0.5 + 0.5 * r * Math.cos(a * DEG), 0.5 + 0.5 * r * Math.sin(a * DEG)], grad);
+  const g = new THREE.RingGeometry(0.077, 0.16, 96, 1).rotateX(-Math.PI / 2);
+  S.add(pCercleAD, mesh(g, new THREE.MeshStandardMaterial({ map: tex, roughness: 0.5, metalness: 0.2, side: THREE.DoubleSide }), 0, -0.05, 0));
+}
+const pCercleDec = S.part("cercleDec", "Cercle de déclinaison", {
+  etiquette: false, parent: dec,
+  texte: "Disque gradué en degrés autour de l'axe de déclinaison. Il indique directement la déclinaison du point visé : 0° sur l'équateur céleste, 90° quand le tube est parallèle à l'axe polaire. Si la mise en station est bonne, cette lecture est juste à tout moment de la nuit, sans calcul.",
+  chiffres: "Graduations de 0 à 90°, de part et d'autre de l'équateur · un trait par degré",
+  extra: () => `<p class="spec" aria-live="off">Lecture en ce moment : δ = ${live("dec")}.</p>`,
+});
+{
+  // anneau face au contrepoids (−Z) ; l'index est fixe, pointé vers −Y du bloc de déclinaison.
+  // La graduation sous l'index vaut la déclinaison, quel que soit le côté du méridien : 0 → 90 → 0 → −90.
+  const decDe = (a) => { a = mod(a + 180, 360) - 180; return Math.abs(a) <= 90 ? a : Math.sign(a) * (180 - Math.abs(a)); };
+  const grad = [];
+  for (let k = 0; k < 360; k += 2) { const val = decDe(-90 - k); grad.push({ angle: k, longueur: Math.round(val) % 10 ? 0.1 : 0.2, texte: Math.round(val) % 30 === 0 ? `${Math.abs(Math.round(val))}` : "" }); }
+  const tex = texturePlateau((a, r) => [0.5 - 0.5 * r * Math.cos(a * DEG), 0.5 - 0.5 * r * Math.sin(a * DEG)], grad);
+  const g = new THREE.RingGeometry(0.067, 0.14, 96, 1).rotateY(Math.PI);
+  S.add(pCercleDec, mesh(g, new THREE.MeshStandardMaterial({ map: tex, roughness: 0.5, metalness: 0.2, side: THREE.DoubleSide }), 0, 0, -0.145));
+}
+const lblCercleAD = S.label("", () => tete.localToWorld(new THREE.Vector3(0, -0.06, 0)), { partId: "cercleAD", visible: () => S.state.monture && !parSesYeux() && S.camera.position.length() < 16 });
+const lblCercleDec = S.label("", () => ra.localToWorld(new THREE.Vector3(0, 0, -0.16)), { partId: "cercleDec", visible: () => S.state.monture && !parSesYeux() && S.camera.position.length() < 16 });
+S.label("Monture", () => new THREE.Vector3(0.45, 0.55, 0.3), { partId: "monture", visible: () => S.state.monture && !parSesYeux() });
+function majMonture() {
+  // côté du méridien : le tube reste au-dessus du contrepoids (retournement au passage du méridien)
+  const ouest = Math.sin(v.H * DEG) >= 0;
+  ra.rotation.y = (ouest ? 180 - v.H : -v.H) * DEG;
+  dec.rotation.z = (ouest ? 180 - sim.astre.dec : sim.astre.dec) * DEG;
+  indexAD.rotation.y = -v.H * DEG;
+  tete.updateMatrixWorld(true);
+  const a = dec.localToWorld(new THREE.Vector3(0.62, 0, 0.29)), dir = versMonde(voute, posAstre).sub(a);
+  const b = a.clone().addScaledVector(dir, 0.97);
+  const p = visee.geometry.attributes.position;
+  p.setXYZ(0, a.x, a.y, a.z); p.setXYZ(1, b.x, b.y, b.z); p.needsUpdate = true;
+  visee.computeLineDistances();
+}
+
+// ---------- Animation ----------
+const _v = new THREE.Vector3();
+let tPrec = 0, ficheCle = "";
+S.onFrame(({ time }) => {
+  const dtt = time - tPrec; tPrec = time;
+  if (latSale) {
+    const q = baseLocale();
+    sphere.quaternion.copy(q); tete.quaternion.copy(q);
+  }
+  // le temps passe : le ciel tourne (une heure en 4 s) ; à midi le lendemain, on enchaîne sur la nuit suivante
+  if (dtt > 0) {
+    sim.heure += dtt * 0.25;
+    if (sim.heure >= 36) { sim.heure -= 24; sim.j = (sim.j + 1) % 365; dateSale = true; recaler("date", sim.j); affiche.heure = null; }
+  }
+  const sj = soleilDuJour(sim.j, sim.heure);
+  if (dateSale) affiche.heure = null; // l'heure affiche la date du lendemain après minuit
+  recaler("heure", sim.heure);
+  if (astreSale) construireEq();
+
+  // valeurs du moment
+  v.T = tsl(sj.ad, sim.heure);
+  v.H = mod(v.T - sim.astre.ad + 180, 360) - 180;
+  v.h = hauteur(sim.lat, sim.astre.dec, v.H);
+  v.az = azimut(sim.lat, sim.astre.dec, v.H);
+  voute.rotation.y = -v.T * DEG;
+  soleil.position.copy(surVoute(sj.ad, sj.dec, R * 0.97));
+  sphere.updateMatrixWorld(true);
+
+  // jour ou nuit (vu par les yeux seulement)
+  const hSol = hauteur(sim.lat, sj.dec, (sim.heure - 12) * 15);
+  const yeux = parSesYeux();
+  U.nuit.value = yeux ? Math.min(1, Math.max(0, -hSol / 12)) : 1;
+  U.sous.value = yeux ? 0 : 0.15;
+  const dist = S.camera.position.length();
+  U.echelle.value = S.renderer.getPixelRatio() * Math.min(1, Math.max(0.55, 18 / dist));
+  // vu de haut (vue « Depuis le pôle »), le sol s'efface pour laisser voir tout l'équateur
+  const elev = Math.asin(Math.min(1, S.camera.position.y / Math.max(dist, 1e-6))) / DEG;
+  matSol.opacity = yeux ? 1 : 0.88 - 0.58 * Math.min(1, Math.max(0, (elev - 30) / 18));
+  matSol.depthWrite = yeux;
+  const jour = Math.min(1, Math.max(0, (hSol + 6) / 10));
+  cielJour.visible = yeux && jour > 0;
+  cielJour.material.opacity = 0.55 * jour;
+  S.lumieres.ambiance.intensity = 0.35 + 0.4 * jour;
+  S.lumieres.principale.intensity = 1.0 + 1.2 * jour;
+  const soleilCache = soleil.getWorldPosition(_v).y < 0;
+  disqueSoleil.material.opacity = soleilCache ? 0.35 : 1;
+  haloSoleil.material.opacity = soleilCache ? 0.2 : 1;
+  S.notice(v.h < 0 ? `${sim.astre.nom} est sous l'horizon : sa hauteur est négative, on ne peut pas l'observer maintenant.`
+    : yeux && hSol > -6 ? (hSol > 0 ? "Il fait jour : les étoiles sont toujours là, mais la lumière du Soleil les cache." : "Crépuscule : seules les étoiles les plus brillantes apparaissent.") : null);
+
+  // constructions
+  grilleEq.visible = S.state.equatoriales;
+  constrEq.visible = S.state.equatoriales;
+  grilleHor.visible = S.state.horizontales;
+  constrHor.visible = S.state.horizontales;
+  constrH.visible = S.state.horaire;
+  if (S.state.horizontales) majHor();
+  if (S.state.horaire) majH();
+  pMonture.group.visible = S.state.monture && !yeux;
+  visee.visible = pMonture.group.visible;
+  if (pMonture.group.visible) majMonture();
+  obs.group.visible = !yeux;
+  constellations.visible = S.state.constellations;
+  if (constellations.visible) for (const s of noms) s.visible = s.getWorldPosition(_v).y > 0.3;
+  for (const s of sprites) s.material.opacity = s.getWorldPosition(_v).y > 0.1 ? 0.85 : (yeux ? 0 : 0.18);
+
+  // étiquettes chiffrées
+  const t = (L, txt) => { if (L.el.textContent !== txt) L.el.textContent = txt; };
+  t(lblAz, `Azimut ${fmt(v.az, 1)}°`);
+  t(lblHaut, `Hauteur ${fmtSigne(v.h)}°`);
+  t(lblH, `H ${fmtH(v.H)}`);
+  t(lblTSL, `TSL ${fmtHM(v.T)}`);
+  t(lblCercleAD, `H ${fmtH(v.H)}`);
+  t(lblCercleDec, `δ ${fmtDec(sim.astre.dec)}`);
+  for (const el of document.querySelectorAll("#info [data-live]")) {
+    const txt = LIVE[el.dataset.live]();
+    if (el.textContent !== txt) el.textContent = txt;
+  }
+
+  // raccourcis actifs
+  for (const a of ASTRES) document.getElementById("r-" + a.id).setAttribute("aria-pressed", String(a === sim.astre));
+
+  // fiches : se mettent à jour si l'astre, la date ou la latitude change
+  if (latSale || dateSale || astreSale) {
+    const cle = sim.astre.id + "|" + sim.j + "|" + sim.lat.toFixed(2);
+    if (cle !== ficheCle) { ficheCle = cle; S.refreshInfo(); }
+  }
+  latSale = dateSale = astreSale = false;
+});
+
+S.start();
+</script>
+</body>
+</html>
