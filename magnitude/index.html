@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Magnitude et distance</title>
+<meta name="description" content="Schéma 3D interactif : la lumière d'une étoile s'étale avec la distance (loi en 1/d²), magnitudes apparente et absolue, Véga et Rigel qui brillent autant à 25 et 860 années-lumière.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, css, materiaux as M, mesh, halo, faisceau, nuagePoints, legende, alea } from "../commun/schema.js";
+
+// ---------- Échelles ----------
+// Pas d'échelle commune de distances : de 1 à 3 000 années-lumière, rien ne tiendrait à l'écran.
+// · Règle des distances : logarithmique, depuis l'œil (x = 0) vers −X. Une distance d (al) est à R0 + K·log10(d) unités,
+//   donc chaque facteur 10 en distance prend 3,5 unités. Les étoiles sont posées à leur distance sur cette règle.
+// · Sphères et pyramide de lumière, autour de l'étoile : schéma de principe à l'échelle linéaire
+//   (1 unité = la distance « d » du premier carreau).
+// · Échelle des magnitudes : 1 magnitude = 0,22 unité, brillant en haut.
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+const AL_PC = 3.2616;               // années-lumière par parsec
+const DIX_PC = 10 * AL_PC;          // 32,6 al : distance de la magnitude absolue
+const M_SOLEIL = 4.83;              // magnitude absolue visuelle du Soleil
+const D_MAX = 3000;                 // al
+const R0 = 4, K = 3.5;
+const rayonRegle = (d) => R0 + K * Math.log10(d);
+const Y_REGLE = -1.4;
+const A = 1.0;                      // pas des sphères de lumière : rayons A, 2A, 3A
+const CELL = 0.62;                  // côté d'un carreau
+const T = CELL / 2 / A;             // demi-ouverture de la pyramide (tangente)
+const OEIL = V(0.3, 0, 0);          // centre de l'œil ; la pupille est en x = 0
+const CAM_OEIL = V(0.25, 0, 0);     // caméra de la vue « par les yeux »
+const ANGLE_TEMOIN = 22 * Math.PI / 180;
+const DIR_TEMOIN = V(-Math.cos(ANGLE_TEMOIN), 0, -Math.sin(ANGLE_TEMOIN));   // vue de l'œil, à droite de l'étoile
+// limites de magnitude (étoiles) : œil adapté sous un bon ciel, jumelles 10×50, Newton 200 mm (≈ 2,1 + 5 log D)
+const LIM = { oeil: 6, jumelles: 10, telescope: 13.6 };
+
+// ---------- Photométrie ----------
+const magAbs = (L) => M_SOLEIL - 2.5 * Math.log10(L);                       // L en Soleils (lumière visible)
+const magApp = (L, d) => magAbs(L) + 5 * Math.log10(d / AL_PC) - 5;          // d en années-lumière
+const lumDe = (m, d) => 10 ** (0.4 * (M_SOLEIL - (m - 5 * Math.log10(d / AL_PC) + 5)));
+
+// étoiles d'exemple : magnitude apparente et distance mesurées ; la luminosité s'en déduit
+const ETOILES = [
+  { id: "soleil", nom: "Soleil", place: "placé", L: 1, d: DIX_PC },     // le vrai Soleil est à 8 min-lumière : on le pose à 10 pc
+  { id: "sirius", nom: "Sirius", place: "placée", m: -1.46, d: 8.6 },
+  { id: "vega", nom: "Véga", place: "placée", m: 0.03, d: 25 },
+  { id: "rigel", nom: "Rigel", place: "placée", m: 0.13, d: 860 },
+];
+for (const e of ETOILES) e.L ??= lumDe(e.m, e.d);
+const VEGA = ETOILES[2], RIGEL = ETOILES[3];
+const M_VEGA = magApp(VEGA.L, VEGA.d);
+const st = { d: RIGEL.d, L: RIGEL.L };
+
+// ---------- Écriture des nombres ----------
+const fr = (x, max = 0, min = 0) => x.toLocaleString("fr-FR", { minimumFractionDigits: min, maximumFractionDigits: max });
+function sig(x, n = 2) {
+  if (x === 0) return "0";
+  const p = Math.floor(Math.log10(Math.abs(x))) - n + 1;
+  return fr(Math.round(x / 10 ** p) * 10 ** p, Math.max(0, -p));
+}
+function mag(m, dec = 1, plus = false) {
+  const r = Number(m.toFixed(dec)) || 0;
+  return (r < 0 ? "−" : plus && r > 0 ? "+" : "") + fr(Math.abs(r), dec, dec);
+}
+const magM = (m) => mag(m, Math.abs(m) < 2 ? 2 : 1);   // magnitude apparente : 0,13 · −1,46 · 4,8
+const fmtDist = (d) => (d < 100 ? fr(d, 1) : fr(Math.round(d / 10) * 10)) + " al";
+const fmtLum = (L) => sig(L) + (L < 2 ? " Soleil" : " Soleils");
+function fois(r) {
+  if (r >= 2e9) return `${sig(r / 1e9)} milliards de fois`;
+  if (r >= 2e6) return `${sig(r / 1e6)} millions de fois`;
+  return (r < 10 ? fr(r, 1) : sig(r)) + " fois";
+}
+const aDix = (d) => Math.abs(d / DIX_PC - 1) < 1e-3;
+const fmtLieu = (d) => (aDix(d) ? "10 parsecs (32,6 al)" : fmtDist(d));
+
+// ---------- État dérivé ----------
+const presetL = () => ETOILES.find((e) => Math.abs(Math.log10(st.L / e.L)) < 1e-3);
+const presetD = () => ETOILES.find((e) => Math.abs(Math.log10(st.L / e.L)) < 1e-3 && Math.abs(Math.log10(st.d / e.d)) < 1e-3);
+const mApp = () => magApp(st.L, st.d);
+const mAbs = () => magAbs(st.L);
+const nomCourt = () => presetL()?.nom ?? "Étoile";
+function nomLong() {
+  const e = presetL();
+  if (!e) return `Une étoile de ${fmtLum(st.L)}`;
+  if (e.id !== "soleil" && presetD()) return e.nom;
+  return `${e.nom} ${e.place} à ${fmtLieu(st.d)}`;
+}
+function visibilite(m) {
+  if (m < -4.6) return "Plus brillante que Vénus : visible dès le crépuscule, même en ville.";
+  if (m <= 2) return "Visible à l'œil nu, même en ville.";
+  if (m <= 4) return "Visible à l'œil nu, loin des lumières de la ville.";
+  if (m <= LIM.oeil) return "Visible à l'œil nu seulement sous un ciel bien noir.";
+  if (m <= LIM.jumelles) return "Invisible à l'œil nu : il faut des jumelles (10×50 : jusqu'à ≈ 10).";
+  if (m <= LIM.telescope) return "Invisible aux jumelles : il faut un télescope (Newton 200 mm : jusqu'à ≈ 13,6).";
+  return "Trop faible même pour un Newton 200 mm : il faut un plus grand instrument, ou la photo.";
+}
+function compareVega(m) {
+  const r = 10 ** (0.4 * (M_VEGA - m)), on = presetL()?.id === "soleil" ? "Il" : "Elle";
+  if (r > 0.93 && r < 1.07) return `${on} brille autant que Véga.`;
+  return r > 1 ? `${on} paraît ${fois(r)} plus brillant${on === "Il" ? "" : "e"} que Véga.` : `${on} paraît ${fois(1 / r)} moins brillant${on === "Il" ? "" : "e"} que Véga.`;
+}
+
+// aimantation des curseurs : les valeurs des exemples et les 10 parsecs sont retrouvées exactement
+const AIMANTS_D = [DIX_PC, ...ETOILES.map((e) => e.d)];
+const AIMANTS_L = ETOILES.map((e) => e.L);
+const aimanter = (v, liste) => liste.find((x) => Math.abs(Math.log10(x) - v) < 0.0011) ?? 10 ** v;
+function choisir(e) {
+  st.L = e.L; st.d = e.d;
+  S.regler("lum", Math.log10(e.L));
+  S.regler("distance", Math.log10(e.d));
+}
+
+const S = createSchema({
+  surtitre: "Support de formation · Ciel",
+  titre: "Magnitude et distance",
+  sousTitre: "Exemple : Véga et Rigel · même éclat, à 25 et 860 al",
+  commandes: [
+    { type: "curseur", id: "distance", label: "Distance", min: 0, max: 3.477, pas: 0.001, valeur: Math.log10(DIX_PC),
+      format: (v) => fmtDist(10 ** v), onInput: (v) => { st.d = aimanter(v, AIMANTS_D); maj(); }, retour: "Placer à 10 parsecs" },
+    { type: "curseur", id: "lum", label: "Luminosité", min: -2, max: 5.3, pas: 0.001, valeur: Math.log10(RIGEL.L),
+      format: (v) => fmtLum(10 ** v), onInput: (v) => { st.L = aimanter(v, AIMANTS_L); maj(); } },
+    { type: "raccourcis", id: "etoiles", label: "Étoile", boutons: ETOILES.map((e) => ({ id: e.id, label: e.nom, onClick: () => choisir(e) })) },
+    { type: "bascule", id: "spheres", label: "Sphères de lumière", actif: true },
+    { type: "bascule", id: "temoin", label: "Étoile témoin", actif: true, onChange: () => maj() },
+  ],
+  vues: [
+    // sur téléphone (écran en hauteur), la scène est vue en enfilade depuis l'arrière de l'œil
+    { id: "iso", label: "3/4", pos: () => (innerWidth < 760 ? [6, 8.5, 3.5] : [-3.5, 7, 18]), cible: () => (innerWidth < 760 ? [-8, 0, 0] : [-6.5, 0.3, 0]) },
+    { id: "pyramide", label: "Pyramide", pos: () => posEtoile().add(V(7.5, 4.2, 8.2)), cible: () => posEtoile().add(V(2.6, -0.4, 0)) },
+    { id: "yeux", label: "Par les yeux", immersif: true, fov: 50, fovMin: 15, fovMax: 90, pos: CAM_OEIL, cible: [-10, 0, -10 * Math.tan(ANGLE_TEMOIN / 2)] },
+    { id: "echelle", label: "Échelle des magnitudes", pos: () => V(X_E + 1.7, Y_CENTRE_E, Z_E + 20.5), cible: () => V(X_E + 2.2, Y_CENTRE_E, Z_E) },
+  ],
+  apercu: { titre: "Vue à l'œil nu" },
+  intro: () => `
+    <div class="eyebrow">Pourquoi une étoile paraît brillante</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "L'étoile émet sa lumière dans toutes les directions. Sa puissance réelle est sa luminosité, comptée ici en Soleils." },
+      { couleur: COULEURS.ambre, texte: "Cette lumière s'étale sur des sphères de plus en plus grandes : 2 fois plus loin, elle couvre une surface 4 fois plus grande ; 3 fois plus loin, 9 fois." },
+      { couleur: COULEURS.orange, texte: "L'œil ne recueille que ce qui entre dans sa pupille : 2 fois plus loin, il reçoit 4 fois moins de lumière. C'est la loi en 1/d²." },
+      { couleur: COULEURS.corail, texte: "On note l'éclat par la magnitude apparente m : plus elle est petite, plus l'astre est brillant. La magnitude absolue M est celle qu'aurait l'étoile à 10 parsecs (32,6 al)." },
+    ])}
+    <p class="spec">Ici : ${nomLong()} · ${fmtLum(st.L)} · m = ${magM(mApp())} · M = ${mag(mAbs(), 1, true)}</p>
+    <p class="spec">Véga et Rigel brillent presque autant dans notre ciel. Rigel est 34 fois plus loin : elle émet donc environ 1 100 fois plus de lumière.</p>`,
+});
+
+// ---------- L'étoile ----------
+const posEtoile = () => V(-rayonRegle(st.d), 0, 0);
+const etoile = S.part("etoile", "L'étoile", {
+  texte: "Une étoile émet une quantité de lumière fixée : sa luminosité, comptée ici en Soleils. Rigel en émet des dizaines de milliers de fois plus que le Soleil, une naine rouge 100 fois moins. Le curseur Luminosité la change ; le curseur Distance l'éloigne sans changer ce qu'elle émet.",
+  chiffres: "En lumière visible : Soleil 1 · Sirius 23 · Véga 49 · Rigel ≈ 53 000 Soleils",
+  extra: () => `<p class="spec">Ici : ${fmtLum(st.L)} · M = ${mag(mAbs(), 1, true)} · à ${fmtDist(st.d)}, m = ${magM(mApp())}</p>`,
+});
+const gEtoile = new THREE.Group();
+gEtoile.add(mesh(new THREE.SphereGeometry(0.16, 32, 16), M.lumineux(COULEURS.etoile)));
+S.add(etoile, gEtoile);
+const haloEtoile = halo(COULEURS.etoile, 1); gEtoile.add(haloEtoile);
+const tailleHalo = (L) => 0.4 + 0.13 * (Math.log10(L) + 2);   // la taille suit la luminosité, pas l'éclat vu d'ici
+
+// ---------- Sphères de lumière (schéma de principe, autour de l'étoile) ----------
+const spheres = S.part("spheres", "Sphères de lumière", {
+  ancre: [0, 3 * A + 0.15, 0],
+  texte: "Toute la lumière émise traverse chaque sphère centrée sur l'étoile. La surface d'une sphère grandit comme le carré de son rayon : elle est 4 fois plus grande quand le rayon double. La même lumière s'y étale donc sur 4 fois plus de surface.",
+  chiffres: "Surface d'une sphère = 4π × d² · rayons 1, 2, 3 : surfaces dans le rapport 1, 4, 9",
+});
+const gSpheres = new THREE.Group();
+for (let k = 1; k <= 3; k++) {
+  const s = mesh(new THREE.SphereGeometry(k * A, 64, 32), M.lumineux(COULEURS.ambre, 0.018));
+  s.raycast = () => {};       // les sphères ne doivent pas cacher l'étoile au clic
+  gSpheres.add(s);
+  for (const plan of [0, 1]) {
+    const pts = [];
+    for (let i = 0; i <= 96; i++) { const a = i / 96 * 2 * Math.PI; pts.push(plan ? V(Math.cos(a), Math.sin(a), 0).multiplyScalar(k * A) : V(Math.cos(a), 0, Math.sin(a)).multiplyScalar(k * A)); }
+    gSpheres.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: COULEURS.ambre, transparent: true, opacity: 0.22, depthWrite: false })));
+  }
+}
+S.add(spheres, gSpheres);
+
+// ---------- Pyramide de lumière : 1, 4 puis 9 carreaux, posés sur les sphères ----------
+const pyramide = S.part("pyramide", "Pyramide de lumière", {
+  ancre: [3 * A, -3 * T * A - 0.25, 0],
+  texte: "La lumière qui traverse un carreau à la distance d couvre 4 carreaux identiques à 2d, puis 9 à 3d. Chaque carreau n'en reçoit plus que le quart, puis le neuvième. C'est la loi en 1/d² : l'éclat diminue comme le carré de la distance.",
+  chiffres: "Distance × 2 → éclat ÷ 4 · × 3 → ÷ 9 · × 10 → ÷ 100, soit 5 magnitudes",
+});
+const gPyramide = new THREE.Group();
+const surSphere = (r, u, v) => V(1, u, v).normalize().multiplyScalar(r);   // point de la sphère de rayon r dans la direction (1, u, v)
+for (let k = 1; k <= 3; k++) {
+  const r = k * A, n = 16, pos = [], idx = [];
+  for (let j = 0; j <= n; j++) for (let i = 0; i <= n; i++) pos.push(...surSphere(r, -T + 2 * T * i / n, -T + 2 * T * j / n).toArray());
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) { const a = j * (n + 1) + i; idx.push(a, a + 1, a + n + 2, a, a + n + 2, a + n + 1); }
+  const g = new THREE.BufferGeometry(); g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx);
+  gPyramide.add(mesh(g, M.lumineux(k === 1 ? COULEURS.ambre : COULEURS.etoile, k === 1 ? 0.3 : 0.1)));
+  // quadrillage en k × k carreaux de même taille
+  const lignes = [];
+  for (let q = 0; q <= k; q++) {
+    const w = -T + 2 * T * q / k;
+    for (let i = 0; i < 12; i++) {
+      const a = -T + 2 * T * i / 12, b = -T + 2 * T * (i + 1) / 12;
+      lignes.push(surSphere(r, w, a), surSphere(r, w, b), surSphere(r, a, w), surSphere(r, b, w));
+    }
+  }
+  gPyramide.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(lignes), new THREE.LineBasicMaterial({ color: COULEURS.ambre, transparent: true, opacity: 0.75, depthWrite: false })));
+}
+{ // arêtes de la pyramide, de l'étoile au dernier cadre
+  const p = [];
+  for (const [u, v] of [[-T, -T], [T, -T], [T, T], [-T, T]]) p.push(V(0, 0, 0), surSphere(3 * A, u, v));
+  gPyramide.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(p), new THREE.LineBasicMaterial({ color: COULEURS.ambre, transparent: true, opacity: 0.45, depthWrite: false })));
+}
+S.add(pyramide, gPyramide);
+
+// grains de lumière : quelques-uns dans toutes les directions, plus nombreux dans la pyramide
+const R_GRAINS = 3 * A * 1.12;
+const grains = (() => {
+  const r = alea(7), dirs = [], phases = [], dansPyr = [];
+  for (let i = 0; i < 420; i++) { dirs.push(V(r() * 2 - 1, r() * 2 - 1, r() * 2 - 1).normalize()); phases.push(r()); dansPyr.push(false); }
+  for (let i = 0; i < 160; i++) { dirs.push(V(1, -T + 2 * T * r(), -T + 2 * T * r()).normalize()); phases.push(r()); dansPyr.push(true); }
+  const n = dirs.length, c = new THREE.Color();
+  const pts = nuagePoints(new Array(n * 3).fill(0), new Array(n * 3).fill(0), dansPyr.map((p) => (p ? 5 : 3.5)));
+  const P = pts.geometry.attributes.position, C = pts.geometry.attributes.teinte;
+  return {
+    pts,
+    animer(time) {
+      for (let i = 0; i < n; i++) {
+        const s = ((time * 0.45 + phases[i]) % 1) * R_GRAINS;
+        P.setXYZ(i, dirs[i].x * s, dirs[i].y * s, dirs[i].z * s);
+        const f = Math.min(1, s / 0.25, (R_GRAINS - s) / 0.35) * (dansPyr[i] ? 1 : 0.45);
+        c.setHex(dansPyr[i] ? COULEURS.ambre : COULEURS.etoile).multiplyScalar(Math.max(0, f));
+        C.setXYZ(i, c.r, c.g, c.b);
+      }
+      P.needsUpdate = C.needsUpdate = true;
+    },
+  };
+})();
+gPyramide.add(grains.pts);
+
+// ---------- L'œil de l'observateur ----------
+const oeil = S.part("oeil", "L'œil de l'observateur", {
+  ancre: [OEIL.x, 0.42, 0],
+  texte: "La pupille, ouverte à environ 7 mm dans le noir, ne recueille qu'une infime partie de la lumière de l'étoile : ce qu'elle reçoit fait l'éclat apparent. Un télescope agit comme une pupille géante : un Newton de 200 mm capte 800 fois plus de lumière et montre des étoiles 7 magnitudes plus faibles.",
+  chiffres: "Pupille 7 mm · limite ≈ 6 sous un bon ciel · Newton 200 mm : (200 ÷ 7)² ≈ 800 fois plus de lumière, limite ≈ 13,6",
+  extra: () => `<p class="spec">Ici : m = ${magM(mApp())}. ${visibilite(mApp())}</p>`,
+});
+{
+  const g = new THREE.Group();
+  g.add(mesh(new THREE.SphereGeometry(0.3, 40, 24), M.oeil(), OEIL.x));
+  const iris = mesh(new THREE.RingGeometry(0.075, 0.15, 40), M.tissu(0x4f6f96), OEIL.x - 0.292); iris.rotation.y = -Math.PI / 2; g.add(iris);
+  const pup = mesh(new THREE.CircleGeometry(0.075, 32), M.noir(), OEIL.x - 0.29); pup.rotation.y = -Math.PI / 2; g.add(pup);
+  S.add(oeil, g);
+}
+const lueurPupille = halo(COULEURS.ambre, 0.3); lueurPupille.position.set(-0.02, 0, 0); oeil.group.add(lueurPupille);
+
+// ---------- Règle des distances (logarithmique) ----------
+const regle = S.part("regle", "Règle des distances", {
+  ancre: [-rayonRegle(3), Y_REGLE + 0.1, 0.3],
+  texte: "Graduée en années-lumière en partant de l'œil, en échelle logarithmique : chaque grande graduation est 10 fois plus loin que la précédente. Sinon, Sirius et Rigel ne tiendraient pas sur le même écran. Les sphères et la pyramide de lumière, autour de l'étoile, sont un schéma de principe, sans cette échelle.",
+  chiffres: "1 année-lumière ≈ 9 460 milliards de km · 1 parsec = 3,26 al · Sirius 8,6 al · Véga 25 al · Rigel ≈ 860 al",
+});
+{
+  const g = new THREE.Group(), x0 = rayonRegle(1), x1 = rayonRegle(D_MAX);
+  g.add(mesh(new THREE.BoxGeometry(x1 - x0 + 0.1, 0.04, 0.18), M.noir(), -(x0 + x1) / 2, Y_REGLE, 0));
+  for (let e = 0; e <= 3; e++) for (let k = 1; k <= 9; k++) {
+    const d = k * 10 ** e;
+    if (d > D_MAX) break;
+    const L = k === 1 ? 0.5 : 0.26;
+    g.add(mesh(new THREE.BoxGeometry(0.025, 0.03, L), M.peinture(), -rayonRegle(d), Y_REGLE + 0.035, L / 2 - 0.09));
+  }
+  // pointillés de l'œil au début de la règle (la règle ne commence qu'à 1 al)
+  const p = [];
+  for (let x = 0.2; x < x0 - 0.15; x += 0.3) p.push(V(-x, Y_REGLE, 0), V(-x - 0.15, Y_REGLE, 0));
+  g.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(p), new THREE.LineBasicMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.35 })));
+  S.add(regle, g);
+}
+const yeux = () => S.camera.position.distanceTo(CAM_OEIL) < 0.5;
+const visibleHorsYeux = () => !yeux();
+for (const [d, t] of [[1, "1 al"], [10, "10 al"], [100, "100 al"], [1000, "1 000 al"]])
+  S.label(t, () => V(-rayonRegle(d), Y_REGLE - 0.05, 0.75), { visible: visibleHorsYeux });
+
+// ---------- Sphère des 10 parsecs (autour de l'œil) ----------
+const R_DIX = rayonRegle(DIX_PC);
+const dixpc = S.part("dixpc", "Les 10 parsecs", {
+  ancre: [-R_DIX * Math.cos(0.62), Y_REGLE + 0.1, R_DIX * Math.sin(0.62)],
+  texte: "Pour comparer les étoiles à égalité, on les place toutes par la pensée à la même distance : 10 parsecs, soit 32,6 années-lumière. La magnitude qu'elles auraient là est leur magnitude absolue M. Le Soleil n'y serait qu'une étoile modeste, de magnitude 4,8.",
+  chiffres: "M = m − 5 × log(d ÷ 10 pc) · Soleil +4,8 · Sirius +1,4 · Véga +0,6 · Rigel −7,0",
+  extra: () => `<p class="spec">Ici : ${fmtLum(st.L)}, donc M = ${mag(mAbs(), 1, true)}. Le bouton « Placer à 10 parsecs » amène l'étoile sur cet arc : on y voit m = M.</p>`,
+});
+{
+  const pts = [];
+  for (let i = 0; i <= 60; i++) { const a = -0.62 + 1.24 * i / 60; pts.push(V(-R_DIX * Math.cos(a), Y_REGLE, -R_DIX * Math.sin(a))); }
+  const tube = new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 80, 0.018, 8);
+  S.add(dixpc, mesh(tube, M.lumineux(COULEURS.orange, 0.55)));
+}
+
+// ---------- Véga, étoile témoin ----------
+const posVega = DIR_TEMOIN.clone().multiplyScalar(rayonRegle(VEGA.d));
+const temoin = S.part("temoin", "Véga, étoile témoin", {
+  ancre: [posVega.x, 0.45, posVega.z],
+  texte: "Véga sert de référence : sa magnitude vaut presque exactement 0. Elle émet 49 fois plus de lumière que le Soleil, à 25 années-lumière. Rigel, 34 fois plus loin, paraît pourtant presque aussi brillante : elle émet donc environ 1 100 fois plus de lumière que Véga.",
+  chiffres: "m = 0,03 · M = +0,6 · 25 al · 49 Soleils · dans la Lyre, près du zénith les soirs d'été",
+});
+{
+  const g = new THREE.Group();
+  g.add(mesh(new THREE.SphereGeometry(0.13, 32, 16), M.lumineux(COULEURS.etoile), posVega.x, 0, posVega.z));
+  S.add(temoin, g);
+  const h = halo(COULEURS.etoile, tailleHalo(VEGA.L)); h.position.copy(posVega); g.add(h);
+  // sa place sur la règle : trait vertical jusqu'au plan de la règle
+  g.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints([V(posVega.x, -0.2, posVega.z), V(posVega.x, Y_REGLE, posVega.z)]),
+    new THREE.LineBasicMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.35 })));
+}
+
+// ---------- Lumière qui arrive à l'œil ----------
+const rayon = faisceau(0.5, 0.3);
+const rayonVega = faisceau(0.3, 0.26);
+S.scene.add(rayon.group, rayonVega.group);
+rayonVega.poser([{ pts: [posVega, V(0, 0, 0)], cols: [COULEURS.etoile] }]);
+
+// ---------- Échelle des magnitudes ----------
+// placée en hauteur, au-dessus de la scène : sa vue ne montre qu'elle
+// astres de référence, à gauche de la colonne
+const REPERES = [[-26.74, "Soleil"], [-12.74, "Pleine Lune"], [-4.6, "Vénus au plus brillant"], [-1.46, "Sirius"], [0.03, "Véga"], [1.98, "Polaire"]];
+const X_E = 3.6, Z_E = -3.2, E = 0.25, M_HAUT = -27, M_BAS = 20;
+const yMag = (m) => 18 - E * m;
+const Y_CENTRE_E = (yMag(M_HAUT) + yMag(M_BAS)) / 2;
+const BAS = -0.3;   // décalage d'une étiquette pour la centrer sur un trait
+const echelle = S.part("echelle", "Échelle des magnitudes", {
+  ancre: [X_E, yMag(M_HAUT) + 0.25, Z_E],
+  texte: "Elle vient de l'Antiquité grecque : les étoiles les plus brillantes étaient « de 1re grandeur », les plus faibles visibles « de 6e grandeur ». Elle est donc à l'envers : plus le nombre est petit, plus l'astre est brillant, et les plus brillants ont une magnitude négative. Elle est logarithmique : 5 magnitudes d'écart font 100 fois plus de lumière, 1 magnitude environ 2,5 fois.",
+  chiffres: "Soleil −26,7 · pleine Lune −12,7 · Vénus −4,6 · Sirius −1,5 · Véga 0 · Polaire 2,0 · œil nu ≈ 6 · jumelles ≈ 10 · Newton 200 mm ≈ 13,6",
+  extra: () => `<p class="spec">Ici : m = ${magM(mApp())} vue d'ici (flèche ambre) · M = ${mag(mAbs(), 1, true)} à 10 pc (flèche corail)</p>`,
+});
+const procheEchelle = () => !yeux() && S.camera.position.distanceTo(V(X_E, Y_CENTRE_E, Z_E)) < 26;
+const traits = (pts, couleur, op) => new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: op }));
+{
+  const g = new THREE.Group(), h = (M_BAS - M_HAUT) * E;
+  // colonne dégradée : lumineuse en haut, sombre en bas
+  const cv = document.createElement("canvas"); cv.width = 4; cv.height = 256;
+  const ctx = cv.getContext("2d"), gr = ctx.createLinearGradient(0, 0, 0, 256);
+  gr.addColorStop(0, css(COULEURS.etoile)); gr.addColorStop(0.45, css(COULEURS.ambre)); gr.addColorStop(0.75, "#5a3a22"); gr.addColorStop(1, "#141018");
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, 4, 256);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  g.add(mesh(new THREE.BoxGeometry(0.14, h, 0.14), new THREE.MeshBasicMaterial({ map: tex, toneMapped: false }), X_E, Y_CENTRE_E, Z_E));
+  // graduations à droite : une par magnitude, plus longues tous les 5
+  const t = [];
+  for (let m = M_HAUT; m <= M_BAS; m++) { const L = m % 5 ? 0.12 : 0.26; t.push(V(X_E + 0.07, yMag(m), Z_E), V(X_E + 0.07 + L, yMag(m), Z_E)); }
+  g.add(traits(t, 0xc4d0e0, 0.7));
+  // ce que l'on voit : œil nu, jumelles, Newton 200 mm (bandes jusqu'à la magnitude limite)
+  [[LIM.oeil, 1.0, 0.5], [LIM.jumelles, 1.15, 0.32], [LIM.telescope, 1.3, 0.2]].forEach(([lim, dx, op]) => {
+    const hb = (lim - M_HAUT) * E;
+    g.add(mesh(new THREE.BoxGeometry(0.1, hb, 0.02), M.lumineux(COULEURS.ambre, op), X_E + dx, yMag(M_HAUT) - hb / 2, Z_E));
+  });
+  // à gauche : traits des astres de référence et accolades (5 magnitudes = × 100 ; 1 magnitude ≈ × 2,5)
+  const r = [];
+  for (const [m] of REPERES) r.push(V(X_E - 0.07, yMag(m), Z_E), V(X_E - 0.4, yMag(m), Z_E));
+  g.add(traits(r, COULEURS.etoile, 0.7));
+  const acc = [];
+  for (const [m0, m1] of [[0, 5], [5, 6]]) {
+    const a = yMag(m0) - 0.03, b = yMag(m1) + 0.03, xx = X_E - 3.4;
+    acc.push(V(xx, a, Z_E), V(xx, b, Z_E), V(xx, a, Z_E), V(xx + 0.1, a, Z_E), V(xx, b, Z_E), V(xx + 0.1, b, Z_E));
+  }
+  g.add(traits(acc, 0xf6f9fd, 0.6));
+  S.add(echelle, g);
+}
+for (let m = -25; m <= 20; m += 5) S.label(mag(m, 0, true), () => V(X_E + 0.6, yMag(m) + BAS, Z_E), { visible: procheEchelle });
+for (const [m, t] of [[2.5, "5 magnitudes = × 100"], [5.5, "1 magnitude ≈ × 2,5"]])
+  S.label(t, () => V(X_E - 4.75, yMag(m) + BAS, Z_E), { visible: procheEchelle });
+for (const [lim, dx, t] of [[LIM.oeil, 1.0, "œil nu"], [LIM.jumelles, 1.15, "jumelles"], [LIM.telescope, 1.3, "200 mm"]])
+  S.label(t, () => V(X_E + dx, yMag(lim) - 0.5, Z_E), { visible: procheEchelle });
+for (const [m, t] of REPERES) S.label(`${t} ${mag(m, 1)}`, () => V(X_E - 1.65, yMag(m) + BAS, Z_E), { visible: procheEchelle });
+// flèches mobiles, à droite : magnitude apparente (vue d'ici) et absolue (à 10 pc) de l'étoile
+const fleche = (couleur) => {
+  const c = mesh(new THREE.ConeGeometry(0.1, 0.28, 3), M.lumineux(couleur));
+  c.rotation.z = Math.PI / 2;   // pointe vers la colonne
+  echelle.group.add(c);
+  return c;
+};
+const flecheM = fleche(COULEURS.ambre), flecheAbs = fleche(COULEURS.corail);
+const yBorne = (m) => yMag(Math.min(M_BAS, Math.max(M_HAUT, m)));
+const confondues = () => Math.abs(mApp() - mAbs()) < 0.6;
+const lblApp = S.label("", () => V(X_E + 3.1, yBorne(mApp()) + BAS, Z_E), { lumiere: true, visible: procheEchelle });
+const lblAbs = S.label("", () => V(X_E + 3.1, yBorne(mAbs()) + BAS, Z_E), { lumiere: true, visible: () => procheEchelle() && !confondues() });
+
+// ---------- Étiquettes de la scène ----------
+const lblCarreaux = [1, 2, 3].map((k) => S.label(`${k === 1 ? "d" : k + "d"} : ${k * k} carreau${k > 1 ? "x" : ""}`,
+  () => posEtoile().add(V(k * A, T * k * A + 0.12, 0)), { lumiere: true, visible: () => S.state.spheres && !yeux() && S.camera.position.distanceTo(posEtoile()) < 15 }));
+const lblRayon = S.label("", () => posEtoile().multiplyScalar(0.5).add(V(0, 0.22, 0)), { lumiere: true, visible: () => !yeux() && st.d > 3 });
+
+// ---------- Ciel vu par les yeux : éclat apparent seulement ----------
+// diamètre du point (pixels) d'après la magnitude : on ne voit plus rien au-delà de la limite de l'œil nu
+const diametre = (m) => Math.min(70, Math.max(0, 4 + 3.2 * (6.5 - m)));
+const eclat = (m) => Math.max(0, Math.min(1, (LIM.oeil + 0.8 - m) / 1.2));
+const DIR_ETOILE = V(-1, 0, 0);
+const ciel = nuagePoints([...DIR_ETOILE.clone().multiplyScalar(80).toArray(), ...DIR_TEMOIN.clone().multiplyScalar(80).toArray()], [1, 1, 1, 1, 1, 1], [10, 10]);
+S.scene.add(ciel);
+const lblCielEtoile = S.label("", () => DIR_ETOILE.clone().multiplyScalar(80).add(V(0, -5.5, 0)), { lumiere: true, visible: () => yeux() });
+const lblCielVega = S.label("", () => DIR_TEMOIN.clone().multiplyScalar(80).add(V(0, -5.5, 0)), { lumiere: true, visible: () => yeux() && S.state.temoin });
+
+// ---------- Encart : vue à l'œil nu ----------
+const fond = (() => { const r = alea(11), p = []; for (let i = 0; i < 70; i++) p.push([r(), r(), r()]); return p; })();
+function dessinerEtoile(ctx, x, y, m, k) {
+  const a = eclat(m);
+  if (a <= 0) return;
+  const R = diametre(m) / 2 * k;
+  const g = ctx.createRadialGradient(x, y, 0, x, y, Math.max(R, 0.6));
+  g.addColorStop(0, `rgba(255,252,240,${a})`); g.addColorStop(0.25, `rgba(246,231,176,${0.8 * a})`); g.addColorStop(1, "rgba(246,231,176,0)");
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, Math.max(R, 0.6), 0, 2 * Math.PI); ctx.fill();
+}
+function dessinerApercu() {
+  const ap = S.apercu, cv = ap.canvas, W = cv.clientWidth;
+  if (!W) return;
+  const H = Math.round(W * 0.55), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const gr = ctx.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, "#04060c"); gr.addColorStop(1, "#0b1326");
+  ctx.fillStyle = gr; ctx.fillRect(0, 0, W, H);
+  for (const [x, y, b] of fond) { ctx.fillStyle = `rgba(200,212,232,${0.15 + 0.35 * b})`; ctx.fillRect(x * W, y * H, b > 0.8 ? 1.4 : 1, b > 0.8 ? 1.4 : 1); }
+  const k = W / 390, m = mApp(), avec = S.state.temoin;
+  const xs = avec ? [W * 0.3, W * 0.7] : [W * 0.5];
+  dessinerEtoile(ctx, xs[0], H * 0.4, m, k);
+  if (avec) dessinerEtoile(ctx, xs[1], H * 0.4, M_VEGA, k);
+  const fs = Math.max(10, 12 * k);
+  ctx.font = `${fs}px Arial`; ctx.textAlign = "center"; ctx.fillStyle = "#c4d0e0";
+  const legende2 = (x, nom, mm) => { ctx.fillText(nom, x, H - fs * 1.55); ctx.fillText(`m = ${magM(mm)}`, x, H - fs * 0.45); };
+  legende2(xs[0], nomCourt(), m);
+  if (avec) legende2(xs[1], "Véga", M_VEGA);
+  if (eclat(m) <= 0) { ctx.fillStyle = "rgba(196,208,224,0.55)"; ctx.fillText("invisible à l'œil nu", xs[0], H * 0.43); }
+  ap.legende.innerHTML = `<h2>${nomLong()}</h2>
+    <p class="spec">m = ${magM(m)} vue d'ici · M = ${mag(mAbs(), 1, true)} à 10 pc · ${fmtLum(st.L)}</p>
+    <p>${visibilite(m)}${avec ? " " + compareVega(m) : ""}</p>`;
+}
+
+// ---------- Mise à jour ----------
+function maj() {
+  const P = posEtoile(), m = mApp();
+  gEtoile.position.copy(P); gSpheres.position.copy(P); gPyramide.position.copy(P);
+  haloEtoile.scale.setScalar(tailleHalo(st.L));
+  etoile.ancre.copy(P).add(V(0, tailleHalo(st.L) * 0.32 + 0.25, 0));
+  etoile.nom = nomLong();
+  etoile.etiquette.el.textContent = nomCourt();
+  spheres.ancre.copy(P).add(V(0, 3 * A + 0.15, 0));
+  pyramide.ancre.copy(P).add(V(3 * A, -3 * T * A - 0.25, 0));
+  rayon.poser([{ pts: [P.clone().add(V(0.2, 0, 0)), V(0, 0, 0)], cols: [COULEURS.etoile] }]);
+  lblRayon.el.textContent = `${fmtDist(st.d)} · m = ${magM(m)}`;
+  // la pupille reçoit d'autant plus de lumière que l'étoile paraît brillante
+  const lu = Math.max(0, Math.min(1, (LIM.oeil + 1 - m) / 10));
+  lueurPupille.scale.setScalar(0.08 + 0.5 * lu); lueurPupille.material.opacity = 0.25 + 0.75 * lu;
+  // échelle des magnitudes
+  flecheM.position.set(X_E + 1.6, yBorne(m), Z_E + 0.02);
+  flecheAbs.position.set(X_E + 1.6, yBorne(mAbs()), Z_E + 0.02);
+  const hors = m > M_BAS ? ` (sous l'échelle)` : "";
+  lblApp.el.textContent = confondues() ? `${nomCourt()} : m = ${magM(m)} et M = ${mag(mAbs(), 1, true)}` : `${nomCourt()} vue d'ici : m = ${magM(m)}${hors}`;
+  lblAbs.el.textContent = `à 10 pc : M = ${mag(mAbs(), 1, true)}`;
+  // ciel vu par les yeux
+  const T2 = ciel.geometry.attributes.taille, C2 = ciel.geometry.attributes.teinte;
+  T2.setX(0, diametre(m)); T2.setX(1, S.state.temoin ? diametre(M_VEGA) : 0);
+  const c = new THREE.Color(COULEURS.etoile);
+  C2.setXYZ(0, c.r * eclat(m), c.g * eclat(m), c.b * eclat(m)); C2.setXYZ(1, c.r, c.g, c.b);
+  T2.needsUpdate = C2.needsUpdate = true;
+  lblCielEtoile.el.textContent = eclat(m) > 0 ? `${nomCourt()} · m = ${magM(m)}` : `${nomCourt()} · m = ${magM(m)} : invisible à l'œil nu`;
+  lblCielVega.el.textContent = `Véga · m = ${magM(M_VEGA)}`;
+  // boutons d'étoiles
+  const e = presetD();
+  for (const x of ETOILES) document.getElementById("r-" + x.id).setAttribute("aria-pressed", String(e === x));
+  temoin.group.visible = rayonVega.group.visible = !!S.state.temoin;
+  dessinerApercu();
+  if (!S.state.selected || ["etoile", "oeil", "dixpc"].includes(S.state.selected)) S.refreshInfo();
+}
+
+let largeur = 0, dansYeux = null;
+S.onFrame(({ time }) => {
+  const y = yeux();
+  if (y !== dansYeux) {
+    dansYeux = y;
+    // par les yeux : on ne garde que le ciel, avec l'éclat apparent des étoiles
+    ciel.visible = y;
+    for (const p of [etoile, oeil, regle, dixpc, echelle]) p.group.visible = !y;
+    rayon.group.visible = !y;
+    temoin.group.visible = rayonVega.group.visible = !y && !!S.state.temoin;
+  }
+  const sph = S.state.spheres && !y;
+  spheres.group.visible = pyramide.group.visible = sph;
+  if (sph) grains.animer(time);
+  if (!y) { rayon.animer(time, 6); if (S.state.temoin) rayonVega.animer(time, 4); }
+  const l = S.apercu.canvas.clientWidth;
+  if (l !== largeur) { largeur = l; dessinerApercu(); }
+});
+
+S.regler("lum", Math.log10(RIGEL.L));
+S.regler("distance", Math.log10(RIGEL.d));
+S.start();
+</script>
+</body>
+</html>
