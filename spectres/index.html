@@ -1,0 +1,774 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Spectres</title>
+<meta name="description" content="Schéma 3D interactif d'un spectroscope à prisme : spectre continu, raies d'émission et d'absorption, et effet Doppler.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeX, mesh, legende, faisceau, halo, lentille, vider } from "../commun/schema.js";
+
+// ---------- Échelle : 1 unité = 10 mm ----------
+// Banc du spectroscope, lunette 80/400 et lampes à l'échelle. L'astre et ses ondes (vue Doppler) sont hors échelle.
+// Lumière vers +X. La fente est à l'origine, au foyer de la lunette (ou juste derrière la lampe).
+const DEG = Math.PI / 180;
+const C_KMS = 299792.458;
+const F1 = 10;        // lentille collimatrice : focale 100 mm, en x = 10
+const R1 = 1.25;      // diamètre 25 mm
+const F2 = 15;        // objectif de la chambre : focale 150 mm
+const R2 = 1.5;       // diamètre 30 mm
+const DEMI = 0.9;     // demi-largeur du faisceau parallèle (f/5 → 20 mm de large)
+const COTE = 5;       // prisme équilatéral, faces de 50 mm
+const H_PR = 4;       // hauteur du prisme : 40 mm
+const XP = 14.5;      // milieu de la face d'entrée du prisme
+const XL = -40;       // objectif de la lunette 80/400 (son foyer est sur la fente)
+const RL = 4;         // rayon de l'objectif (80 mm)
+const XE = -66;       // position moyenne de l'astre (hors échelle)
+const Y0 = -5;        // dessus du plateau du banc
+const CAPTEUR = [2.35, 1.56]; // capteur APS-C 23,5 × 15,6 mm
+const FENTE_H = 0.5;  // hauteur de la fente : 5 mm
+
+// ---------- Verre du prisme : flint Schott F2 (formule de Sellmeier) ----------
+const SB = [1.34533359, 0.209073176, 0.937357162], SC = [0.00997743871, 0.0470450767, 111.886764];
+function indice(l) { const x = (l / 1000) ** 2; return Math.sqrt(1 + SB.reduce((s, b, i) => s + b * x / (x - SC[i]), 0)); }
+const A_PR = 60 * DEG, L0 = 550;
+const deviationMin = (l) => 2 * Math.asin(indice(l) * Math.sin(A_PR / 2)) - A_PR;
+const D0 = deviationMin(L0); // le prisme est réglé au minimum de déviation pour 550 nm
+
+// ---------- Géométrie du banc (plan horizontal XZ ; la lumière tourne vers -Z) ----------
+const V = (x, z) => new THREE.Vector3(x, 0, z);
+const dir = (a) => V(Math.cos(a), -Math.sin(a));
+const dIn = dir(D0 / 2);                                       // trajet dans le prisme, parallèle à la base
+const nBase = V(-Math.sin(D0 / 2), -Math.cos(D0 / 2));         // normale sortante de la base
+const HT = COTE * Math.sqrt(3) / 2;
+const centre = V(XP, 0).addScaledVector(nBase, HT / 6).addScaledVector(dIn, COTE / 4);
+const B1 = centre.clone().addScaledVector(nBase, HT / 3).addScaledVector(dIn, -COTE / 2);
+const B2 = centre.clone().addScaledVector(nBase, HT / 3).addScaledVector(dIn, COTE / 2);
+const SOMMET = centre.clone().addScaledVector(nBase, -2 * HT / 3);
+function normaleFace(a, b) {
+  const e = b.clone().sub(a), n = V(e.z, -e.x).normalize();
+  const m = a.clone().add(b).multiplyScalar(0.5);
+  return n.dot(m.clone().sub(centre)) < 0 ? n.negate() : n;
+}
+const nEntree = normaleFace(B1, SOMMET), nSortie = normaleFace(SOMMET, B2);
+const M1 = B1.clone().add(SOMMET).multiplyScalar(0.5), M2 = SOMMET.clone().add(B2).multiplyScalar(0.5);
+const dCam = dir(D0);
+const LC = M2.clone().addScaledVector(dCam, 4.5);             // objectif de la chambre
+const SCAP = LC.clone().addScaledVector(dCam, F2);            // centre du capteur
+function plan(P, d, Q, n) { return (Q.clone().sub(P).dot(n)) / d.dot(n); }
+function refracter(d, n, eta) { // n : normale tournée vers le milieu d'où vient la lumière
+  const c1 = -d.dot(n), k = 1 - eta * eta * (1 - c1 * c1);
+  return d.clone().multiplyScalar(eta).addScaledVector(n, eta * c1 - Math.sqrt(k)).normalize();
+}
+/** Trajet d'un rayon de longueur d'onde l (nm), parti de la fente vers le bord z0 de la collimatrice. */
+function tracer(l, z0) {
+  const n = indice(l);
+  const P0 = V(0, 0), P1 = V(F1, z0);
+  let d = V(1, 0);
+  const P2 = P1.clone().addScaledVector(d, plan(P1, d, M1, nEntree));
+  d = refracter(d, nEntree, 1 / n);
+  const P3 = P2.clone().addScaledVector(d, plan(P2, d, M2, nSortie));
+  d = refracter(d, nSortie.clone().negate(), n);
+  const P4 = P3.clone().addScaledVector(d, plan(P3, d, LC, dCam));
+  const P5 = LC.clone().addScaledVector(d, F2 / d.dot(dCam));
+  return { pts: [P0, P1, P2, P3, P4, P5], sortie: d };
+}
+
+// ---------- Couleur d'une longueur d'onde ----------
+const C_UV = [0.36, 0.26, 0.62], C_IR = [0.5, 0.12, 0.24];
+function rvbLambda(l) {
+  let r = 0, g = 0, b = 0;
+  const v = Math.min(Math.max(l, 380), 700);
+  if (v < 440) { r = (440 - v) / 60; b = 1; }
+  else if (v < 490) { g = (v - 440) / 50; b = 1; }
+  else if (v < 510) { g = 1; b = (510 - v) / 20; }
+  else if (v < 580) { r = (v - 510) / 70; g = 1; }
+  else if (v < 645) { r = 1; g = (645 - v) / 65; }
+  else r = 1;
+  let c = [r, g, b];
+  const mix = (a, k) => c.map((x, i) => x * (1 - k) + a[i] * k);
+  if (l < 410) c = mix(C_UV, Math.min(1, (410 - l) / 30));
+  if (l > 690) c = mix(C_IR, Math.min(1, (l - 690) / 50));
+  return c;
+}
+const hexLambda = (l, k = 1) => { const [r, g, b] = rvbLambda(l); return new THREE.Color().setRGB(r * k, g * k, b * k, THREE.SRGBColorSpace).getHex(); };
+
+// ---------- Les sources et leurs spectres ----------
+// abs : raies sombres [λ, profondeur, σ en nm] · em : raies brillantes [λ, intensité, σ] · bandes : bandes moléculaires [tête, profondeur, longueur]
+// Longueurs d'onde dans l'air, en nm.
+const HA = 656.28, HB = 486.13, HG = 434.05, HD = 410.17, HE = 397.01, NA2 = 588.995, NA1 = 589.592;
+const G = (l, c, s) => Math.exp(-0.5 * ((l - c) / s) ** 2);
+function planck(l, T) { return 1 / (l ** 5 * (Math.exp(1.4388e7 / (l * T)) - 1)); }
+const wien = (T) => 2.8978e6 / T;
+const SOURCES = {
+  filament: { groupe: "labo", bouton: "Filament", nom: "Lampe à filament", T: 2700, abs: [], em: [], etiq: [],
+    texte: "Un filament de tungstène chauffé à blanc. Un corps chaud et dense émet toutes les longueurs d'onde à la fois : son spectre est continu, sans aucune raie. Il est plus fort dans le rouge que dans le bleu, car le maximum de son émission est dans l'infrarouge.",
+    chiffres: "Filament ≈ 2 700 K · maximum (loi de Wien : 2 898 ÷ T) vers 1 070 nm, dans l'infrarouge",
+    resume: "Spectre <strong>continu</strong> : toutes les couleurs, sans raie. Corps chaud et dense." },
+  hydrogene: { groupe: "labo", bouton: "Hydrogène", nom: "Tube à hydrogène", fond: 0, abs: [],
+    em: [[HA, 1, 0.12], [HB, 0.45, 0.12], [HG, 0.2, 0.12], [HD, 0.1, 0.12], [HE, 0.05, 0.12]],
+    etiq: [[HA, "Hα"], [HB, "Hβ"], [HG, "Hγ"], [HD, "Hδ"]],
+    texte: "Tube rempli d'hydrogène sous faible pression, traversé par un courant. Les atomes excités se désexcitent en émettant chacun une lumière de longueur d'onde bien précise. Un gaz chaud et peu dense donne donc des raies brillantes sur fond noir : dans le visible, c'est la série de Balmer.",
+    chiffres: "Hα 656,3 · Hβ 486,1 · Hγ 434,0 · Hδ 410,2 nm",
+    resume: "Raies <strong>d'émission</strong> : quelques raies brillantes sur fond noir. Gaz chaud et peu dense." },
+  sodium: { groupe: "labo", bouton: "Sodium", nom: "Lampe à sodium", fond: 0, abs: [],
+    em: [[NA2, 1, 0.1], [NA1, 0.5, 0.1], [568.82, 0.025, 0.1], [568.27, 0.012, 0.1], [616.07, 0.02, 0.1], [615.42, 0.01, 0.1]],
+    etiq: [[589.3, "Na D"]],
+    texte: "Lampe à vapeur de sodium à basse pression, celle des anciens éclairages publics orangés. Presque toute sa lumière sort dans deux raies jaunes très proches : le doublet D. C'est la signature du sodium.",
+    chiffres: "D2 589,0 nm et D1 589,6 nm · écart 0,6 nm · raies faibles à 568 et 616 nm",
+    resume: "Raies <strong>d'émission</strong> du sodium : le doublet jaune D, à 589 nm." },
+  soleil: { groupe: "ciel", bouton: "Soleil", nom: "Le Soleil", T: 5772, v: 0, couleur: 0xfff1d8,
+    abs: [[HA, 0.75, 0.3], [HB, 0.7, 0.3], [HG, 0.65, 0.3], [HD, 0.55, 0.3], [NA2, 0.85, 0.12], [NA1, 0.8, 0.12],
+      [518.36, 0.75, 0.12], [517.27, 0.7, 0.12], [516.73, 0.6, 0.12], [527.04, 0.55, 0.1], [438.35, 0.5, 0.1], [495.76, 0.4, 0.08],
+      [422.67, 0.6, 0.12], [430.8, 0.55, 0.5], [396.85, 0.9, 0.7], [393.37, 0.9, 0.7], [686.7, 0.55, 0.35]],
+    etiq: [[395.1, "H K"], [430.8, "G"], [HB, "Hβ"], [517.5, "Mg b"], [589.3, "Na D"], [HA, "Hα"], [686.7, "O₂ (air)"]],
+    texte: "Sa surface, la photosphère, émet un spectre continu. Les couches de gaz plus froides juste au-dessus absorbent certaines longueurs d'onde : le spectre est barré de raies sombres, les raies de Fraunhofer. On y lit l'hydrogène, le sodium, le magnésium, le fer, le calcium. La raie B vient de l'oxygène de l'air que traverse la lumière.",
+    chiffres: "Photosphère 5 772 K · maximum vers 500 nm · Ca II K 393,4 et H 396,8 · Mg b 517–518 · Na D 589,0/589,6 · Hα 656,3 nm · vitesse radiale ≈ 0 (± 0,5 km/s au fil de l'année)",
+    resume: "Spectre <strong>continu barré de raies sombres</strong> (absorption) : les raies de Fraunhofer." },
+  vega: { groupe: "ciel", bouton: "Véga", nom: "Véga", T: 9600, v: -13.9, couleur: 0xd2deff,
+    abs: [[HA, 0.55, 1.0], [HB, 0.65, 1.6], [HG, 0.65, 1.6], [HD, 0.65, 1.6], [HE, 0.6, 1.5], [388.9, 0.55, 1.2], [383.54, 0.5, 1.0],
+      [393.37, 0.2, 0.12], [448.1, 0.2, 0.12]],
+    etiq: [[HE, "Hε"], [HD, "Hδ"], [HG, "Hγ"], [HB, "Hβ"], [HA, "Hα"]],
+    texte: "Étoile blanche, bien plus chaude que le Soleil. Son spectre est dominé par de larges raies sombres de l'hydrogène, la série de Balmer, qui se resserrent vers l'ultraviolet. Presque pas d'autres raies : à cette température, les métaux sont ionisés et absorbent peu dans le visible.",
+    chiffres: "Type A0 · ≈ 9 600 K · maximum vers 300 nm, dans l'ultraviolet · vitesse radiale −13,9 km/s (elle s'approche) · 25 années-lumière",
+    resume: "Spectre <strong>continu</strong> barré de <strong>larges raies de l'hydrogène</strong> : étoile chaude, bleutée." },
+  betelgeuse: { groupe: "ciel", bouton: "Bételgeuse", nom: "Bételgeuse", T: 3600, v: 21.9, couleur: 0xffb36b,
+    abs: [[422.67, 0.85, 0.35], [NA2, 0.8, 0.25], [NA1, 0.75, 0.25], [HA, 0.3, 0.15], [HB, 0.2, 0.15]],
+    bandes: [[476.1, 0.45, 9], [495.4, 0.5, 9], [516.7, 0.5, 10], [544.8, 0.5, 11], [559.8, 0.45, 11], [615.9, 0.5, 13], [705.4, 0.6, 14]],
+    etiq: [[422.7, "Ca I"], [476.1, "TiO"], [495.4, "TiO"], [516.7, "TiO"], [544.8, "TiO"], [589.3, "Na D"], [615.9, "TiO"], [705.4, "TiO"]],
+    texte: "Supergéante rouge, froide en surface. Dans son atmosphère, des molécules d'oxyde de titane (TiO) résistent à la chaleur et creusent de larges bandes sombres en dents de scie. Son maximum d'émission est dans l'infrarouge proche : elle paraît orangée.",
+    chiffres: "Type M1-2 · ≈ 3 600 K · maximum vers 800 nm · bandes TiO à 476, 495, 517, 545, 560, 616 et 705 nm · vitesse radiale +21,9 km/s (elle s'éloigne) · ≈ 550 années-lumière",
+    resume: "Spectre <strong>continu</strong> creusé de <strong>bandes moléculaires</strong> (oxyde de titane) : étoile froide." },
+  m42: { groupe: "ciel", bouton: "M42", nom: "Nébuleuse d'Orion (M42)", fond: 0.015, v: 18, abs: [],
+    em: [[HA, 1, 0.05], [658.35, 0.17, 0.05], [654.8, 0.06, 0.05], [500.68, 0.86, 0.04], [495.89, 0.29, 0.04], [HB, 0.29, 0.05],
+      [HG, 0.13, 0.05], [HD, 0.07, 0.05], [587.56, 0.04, 0.05], [671.6, 0.02, 0.05], [673.1, 0.02, 0.05]],
+    etiq: [[HG, "Hγ"], [HB, "Hβ"], [498.3, "[O III]"], [HA, "Hα"]],
+    texte: "Un grand nuage de gaz, éclairé par les étoiles très chaudes du Trapèze. Leur rayonnement ultraviolet ionise le gaz, qui réémet sa lumière dans quelques raies : hydrogène, oxygène deux fois ionisé (le vert de [O III]), azote. Gaz chaud et peu dense : des raies d'émission, comme le tube à hydrogène.",
+    chiffres: "Hα 656,3 · [N II] 654,8 et 658,4 · [O III] 495,9 et 500,7 · Hβ 486,1 nm · le gaz s'éloigne à environ +18 km/s · ≈ 1 300 années-lumière",
+    resume: "Raies <strong>d'émission</strong> : hydrogène, oxygène, azote. Gaz chaud et peu dense, comme le tube." },
+};
+for (const s of Object.values(SOURCES)) {
+  s.bandes ??= []; s.em ??= []; s.abs ??= [];
+  if (s.T) { let m = 0; for (let l = 380; l <= 720; l += 2) m = Math.max(m, planck(l, s.T)); s.pmax = m; }
+  // raie mesurée dans la loupe : Hα, ou le doublet D du sodium
+  s.ref = ["filament", "sodium", "betelgeuse"].includes(s.id = Object.keys(SOURCES).find((k) => SOURCES[k] === s)) ? NA2 : HA;
+}
+
+const st = { source: "soleil", v: 0 };
+const src = () => SOURCES[st.source];
+const auLabo = () => src().groupe === "labo";
+const flammeActive = () => auLabo() && S.state.flamme;
+
+/** Intensité reçue à la longueur d'onde l (nm). smin : largeur minimale des raies (résolution). */
+function intensite(l, smin = 0) {
+  const s = src(), lr = l / (1 + st.v / C_KMS); // longueur d'onde au repos qui arrive ici
+  let I = s.T ? planck(lr, s.T) / s.pmax : (s.fond || 0);
+  let t = 1;
+  for (const [c, a, w] of s.abs) t *= 1 - a * G(lr, c, Math.max(w, smin));
+  for (const [h, a, L] of s.bandes) t *= 1 - a * (lr >= h ? Math.exp(-(lr - h) / L) : Math.exp(-(((h - lr) / 0.6) ** 2)));
+  I *= t;
+  for (const [c, a, w] of s.em) I += a * G(lr, c, Math.max(w, smin));
+  if (flammeActive()) {
+    // la flamme (≈ 1 500 à 1 800 °C) absorbe devant le filament, plus chaud ; devant un tube faible, elle émet
+    if (s.T) for (const c of [NA2, NA1]) I *= 1 - 0.85 * G(l, c, Math.max(0.12, smin));
+    else if (s.id !== "sodium") { I += 0.45 * G(l, NA2, Math.max(0.12, smin)); I += 0.22 * G(l, NA1, Math.max(0.12, smin)); }
+  }
+  return I;
+}
+/** Couleur perçue de la source (somme des couleurs de son spectre), pour la lumière avant le prisme. */
+function couleurSource() {
+  let r = 0, g = 0, b = 0;
+  for (let l = 400; l <= 700; l += 1) { const I = intensite(l, 1.5), c = rvbLambda(l); r += I * c[0]; g += I * c[1]; b += I * c[2]; }
+  const m = Math.max(r, g, b) || 1;
+  const k = (x) => 0.35 + 0.65 * x / m; // lumière « blanche » : toujours un peu claire
+  return new THREE.Color().setRGB(k(r), k(g), k(b), THREE.SRGBColorSpace).getHex();
+}
+
+// ---------- Vitesse radiale : curseur non linéaire (fin près de 0, jusqu'à ±1 500 km/s) ----------
+const VMAX = 1500;
+const vDe = (p) => Math.sign(p) * VMAX * (Math.abs(p) / 100) ** 2;
+const pDe = (v) => Math.sign(v) * 100 * Math.sqrt(Math.abs(v) / VMAX);
+const nombre = (x, dec = 0) => {
+  const s = Math.abs(x).toFixed(dec).replace(".", ",");
+  const [e, d] = s.split(",");
+  return e.replace(/\B(?=(\d{3})+(?!\d))/g, " ") + (d ? "," + d : "");
+};
+const signe = (x, dec = 0) => (Math.abs(x) < 0.5 * 10 ** -dec ? "" : x > 0 ? "+" : "−") + nombre(x, dec);
+const fmtV = (p) => `${signe(vDe(p))} km/s`;
+const cmdVitesse = { type: "curseur", id: "vitesse", label: "Vitesse radiale", min: -100, max: 100, pas: 0.1, valeur: 0, format: fmtV,
+  retour: "Vitesse réelle", onInput: (p) => { st.v = vDe(p); maj(); } };
+
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+const boutons = (groupe) => Object.entries(SOURCES).filter(([, s]) => s.groupe === groupe)
+  .map(([id, s]) => ({ id: "s-" + id, label: s.bouton, onClick: () => choisirSource(id) }));
+
+// points de vue (calculés depuis la géométrie)
+const mil = centre.clone().add(SCAP).multiplyScalar(0.5);
+const S = createSchema({
+  surtitre: "Support de formation · Lumière des étoiles",
+  titre: "Spectres",
+  sousTitre: "Exemple : prisme de flint à 60° · raie Hα 656,3 nm",
+  distanceMin: 1.5, distanceMax: 150,
+  commandes: [
+    { type: "raccourcis", id: "labo", label: "Au laboratoire", boutons: boutons("labo") },
+    { type: "raccourcis", id: "ciel", label: "Dans le ciel", boutons: boutons("ciel") },
+    cmdVitesse,
+    { type: "bascule", id: "flamme", label: "Flamme au sodium", actif: false, onChange: () => maj() },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [mil.x - 24, 40, mil.z + 50], cible: [mil.x + 1.5, -3, mil.z - 1] },
+    { id: "dessus", label: "Dessus", pos: [mil.x + 4, 60, mil.z - 0.99], cible: [mil.x + 4, Y0, mil.z - 1] },
+    { id: "capteur", label: "Capteur", exacte: true,
+      pos: () => SCAP.clone().addScaledVector(dCam, -4.2).add(new THREE.Vector3(0, 0.9, 0)), cible: () => SCAP.clone() },
+    { id: "doppler", label: "Doppler", pos: [XE + 5, 34, 28], cible: [XE + 5, -2, -1] },
+  ],
+  apercu: [{ titre: "Le spectre" }, { titre: "Loupe sur Hα" }],
+  intro: () => `
+    <div class="eyebrow">Décomposer la lumière</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La fente ne laisse passer qu'une fine tranche de la lumière de la source." },
+      { couleur: SEG[1], texte: "La lentille collimatrice rend les rayons parallèles." },
+      { couleur: SEG[2], texte: "Le prisme dévie chaque couleur d'un angle différent : le violet plus que le rouge." },
+      { couleur: SEG[3], texte: "L'objectif forme sur le capteur une image de la fente pour chaque longueur d'onde : c'est le spectre." },
+    ])}
+    <p>Trois sortes de spectres (lois de Kirchhoff) : un corps chaud et dense donne un spectre <strong>continu</strong> ; un gaz chaud et peu dense, des raies <strong>d'émission</strong> ; un gaz plus froid devant une source continue, des raies <strong>d'absorption</strong>, aux mêmes longueurs d'onde.</p>
+    <p class="spec">Chaque élément chimique a ses raies, toujours aux mêmes longueurs d'onde : c'est sa signature. Si elles sont décalées, la source bouge : c'est l'effet Doppler.</p>`,
+});
+
+// ---------- Plateau du banc ----------
+{
+  const forme = new THREE.Shape();
+  forme.moveTo(-7.5, 3.5); forme.lineTo(SCAP.x + 3.5, 3.5);
+  forme.lineTo(SCAP.x + 3.5, SCAP.z - 3); forme.lineTo(9, SCAP.z - 3); forme.lineTo(-7.5, 3.5);
+  const g = new THREE.ExtrudeGeometry(forme, { depth: 0.4, bevelEnabled: false });
+  g.rotateX(Math.PI / 2);
+  const plateau = mesh(g, M.noir(), 0, Y0, 0);
+  plateau.material.color.setHex(0x23262d);
+  S.scene.add(plateau);
+}
+const pied = (x, z, haut) => mesh(new THREE.CylinderGeometry(0.12, 0.12, haut - Y0, 16), M.alu(), x, (haut + Y0) / 2, z);
+const embase = (x, z) => mesh(new THREE.CylinderGeometry(0.45, 0.5, 0.25, 24), M.noir(), x, Y0 + 0.12, z);
+
+// ---------- Fente ----------
+const fente = S.part("fente", "Fente", {
+  ancre: [0, 1.1, 0],
+  texte: "Une fente très fine, au foyer de la lunette ou juste derrière la lampe. Le spectre est une suite d'images de cette fente, une par longueur d'onde. Plus elle est fine, plus les raies sont fines et séparées, mais moins il passe de lumière.",
+  chiffres: "Largeur ≈ 50 µm (élargie sur le schéma) · hauteur 5 mm",
+});
+{
+  const e = 0.06, L = 0.8, f = 0.025;
+  S.add(fente, mesh(new THREE.BoxGeometry(e, 2 * L, L - f), M.noir(), 0, 0, -(L + f) / 2));
+  S.add(fente, mesh(new THREE.BoxGeometry(e, 2 * L, L - f), M.noir(), 0, 0, (L + f) / 2));
+  S.add(fente, mesh(new THREE.BoxGeometry(e, L - FENTE_H / 2, 2 * f), M.noir(), 0, (L + FENTE_H / 2) / 2, 0));
+  S.add(fente, mesh(new THREE.BoxGeometry(e, L - FENTE_H / 2, 2 * f), M.noir(), 0, -(L + FENTE_H / 2) / 2, 0));
+  S.add(fente, pied(0, -0.6, -0.8)); S.add(fente, embase(0, -0.6));
+}
+
+// ---------- Lentille collimatrice ----------
+const porteLentille = (R) => mesh(axeX(new THREE.TorusGeometry(R + 0.08, 0.08, 10, 48).rotateX(Math.PI / 2)), M.noir());
+const collim = S.part("collim", "Lentille collimatrice", {
+  ancre: [F1, R1 + 0.35, 0],
+  texte: "Placée à sa distance focale de la fente, elle rend parallèles les rayons qui en sortent. Le prisme reçoit ainsi un faisceau bien droit, que chaque couleur traverse sous le même angle.",
+  chiffres: "Focale 100 mm · diamètre 25 mm · faisceau parallèle de 20 mm (f/5, comme la lunette)",
+});
+{
+  S.add(collim, lentille(R1, F1 + 0.12, 0.24, 0.06, 0.06));
+  S.add(collim, porteLentille(R1)).position.x = F1;
+  S.add(collim, pied(F1, 0, -R1 - 0.1)); S.add(collim, embase(F1, 0));
+}
+
+// ---------- Prisme ----------
+const r = (x) => x.toFixed(3).replace(".", ",");
+const prisme = S.part("prisme", "Prisme", {
+  ancre: [centre.x, H_PR / 2 + 0.4, centre.z],
+  texte: "Un bloc de verre flint taillé en triangle. Chaque face dévie la lumière, et l'indice du verre dépend de la longueur d'onde : le violet est plus dévié que le rouge. C'est la dispersion, la même qui colore les bords des images dans une lunette simple. Au club, on utilise plutôt un réseau (Star Analyser 100, 100 traits par mm) vissé comme un filtre devant la caméra : il disperse davantage et ne pèse que quelques grammes.",
+  chiffres: `Flint F2 · angle 60° · indice ${r(indice(656.28))} (656 nm) à ${r(indice(400))} (400 nm) · déviation ${(deviationMin(656.28) / DEG).toFixed(1).replace(".", ",")}° (rouge) à ${(deviationMin(400) / DEG).toFixed(1).replace(".", ",")}° (violet)`,
+});
+{
+  const forme = new THREE.Shape();
+  forme.moveTo(B1.x, -B1.z); forme.lineTo(SOMMET.x, -SOMMET.z); forme.lineTo(B2.x, -B2.z); forme.closePath();
+  const g = new THREE.ExtrudeGeometry(forme, { depth: H_PR, bevelEnabled: false });
+  g.rotateX(-Math.PI / 2); g.translate(0, -H_PR / 2, 0);
+  const verre = M.verre(); verre.opacity = 0.35; verre.depthWrite = false; verre.color.setHex(0xbfd6e6);
+  S.add(prisme, mesh(g, verre));
+  const ar = new THREE.LineSegments(new THREE.EdgesGeometry(g), new THREE.LineBasicMaterial({ color: 0xcfe2f2, transparent: true, opacity: 0.6 }));
+  S.add(prisme, ar);
+  S.add(prisme, mesh(new THREE.CylinderGeometry(2.2, 2.2, 0.15, 40), M.noir(), centre.x, -H_PR / 2 - 0.08, centre.z));
+  S.add(prisme, pied(centre.x, centre.z, -H_PR / 2 - 0.15)); S.add(prisme, embase(centre.x, centre.z));
+}
+
+// ---------- Objectif de la chambre ----------
+const objectif = S.part("objectif", "Objectif", {
+  ancre: [LC.x, R2 + 0.4, LC.z],
+  texte: "Il fait converger chaque faisceau coloré en un point de son plan focal, où se trouve le capteur. Chaque longueur d'onde y forme sa propre image de la fente, côte à côte : le spectre.",
+  chiffres: "", // complété plus bas (longueur du spectre)
+});
+{
+  const g = new THREE.Group(); g.position.copy(LC); g.rotation.y = D0;
+  g.add(lentille(R2, 0.14, 0.28, 0.07, 0.07));
+  const bague = porteLentille(R2); g.add(bague);
+  S.add(objectif, g);
+  S.add(objectif, pied(LC.x, LC.z, -R2 - 0.1)); S.add(objectif, embase(LC.x, LC.z));
+}
+
+// ---------- Caméra et capteur ----------
+const camera = S.part("camera", "Capteur", {
+  ancre: [SCAP.x, 1.9, SCAP.z],
+  texte: "Le capteur enregistre le spectre. On l'étalonne avec des raies connues (lampe au néon, raies de l'hydrogène) : chaque colonne de pixels correspond alors à une longueur d'onde. Avec un prisme, l'échelle n'est pas régulière : le bleu est plus étalé que le rouge.",
+  chiffres: "",
+});
+const capteurCv = document.createElement("canvas"); capteurCv.width = 1024; capteurCv.height = 680;
+const capteurTex = new THREE.CanvasTexture(capteurCv); capteurTex.colorSpace = THREE.SRGBColorSpace;
+const camGrp = new THREE.Group(); camGrp.position.copy(SCAP); camGrp.lookAt(LC);
+const xLoc = new THREE.Vector3(1, 0, 0).applyQuaternion(camGrp.quaternion);
+{
+  const corps = mesh(new THREE.BoxGeometry(3.6, 2.8, 2.2), M.noir(), 0, 0, -1.15);
+  camGrp.add(corps);
+  const face = mesh(new THREE.BoxGeometry(3.6, 2.8, 0.1), M.alu(), 0, 0, -0.06);
+  face.material.color.setHex(0x3a3f48); camGrp.add(face);
+  const ecran = mesh(new THREE.PlaneGeometry(...CAPTEUR), new THREE.MeshBasicMaterial({ map: capteurTex, toneMapped: false }), 0, 0, 0.01);
+  camGrp.add(ecran);
+  const cadre = new THREE.LineSegments(new THREE.EdgesGeometry(new THREE.PlaneGeometry(CAPTEUR[0] + 0.04, CAPTEUR[1] + 0.04)), new THREE.LineBasicMaterial({ color: 0x8a94a6 }));
+  cadre.position.z = 0.012; camGrp.add(cadre);
+  S.add(camera, camGrp);
+  S.add(camera, pied(SCAP.x - dCam.x * 1.2, SCAP.z - dCam.z * 1.2, -1.4)); S.add(camera, embase(SCAP.x - dCam.x * 1.2, SCAP.z - dCam.z * 1.2));
+}
+// position de chaque longueur d'onde sur le capteur (rayon central), table 360–740 nm
+const TABLE = [];
+for (let l = 360; l <= 740; l += 1) TABLE.push([l, tracer(l, 0).pts[5].clone().sub(SCAP).dot(xLoc)]);
+const posCapteur = (l) => { const i = Math.min(TABLE.length - 2, Math.max(0, Math.floor(l - 360))), [a, sa] = TABLE[i], [, sb] = TABLE[i + 1]; return sa + (sb - sa) * (l - a); };
+function lambdaCapteur(s) { // inverse (s est monotone en λ)
+  let lo = 360, hi = 740;
+  const sens = Math.sign(posCapteur(740) - posCapteur(360));
+  for (let k = 0; k < 30; k++) { const m = (lo + hi) / 2; if ((posCapteur(m) - s) * sens < 0) lo = m; else hi = m; }
+  return (lo + hi) / 2;
+}
+const longueurSpectre = Math.abs(posCapteur(700) - posCapteur(400)) * 10; // mm
+const mmParNm = (l) => Math.abs(posCapteur(l + 0.5) - posCapteur(l - 0.5)) * 10;
+objectif.chiffres = `Focale 150 mm · le spectre de 400 à 700 nm mesure ${longueurSpectre.toFixed(1).replace(".", ",")} mm sur le capteur`;
+camera.chiffres = `Capteur APS-C 23,5 × 15,6 mm · ${(mmParNm(420) * 1000).toFixed(0)} µm par nm dans le violet, ${(mmParNm(650) * 1000).toFixed(0)} µm par nm dans le rouge`;
+
+// ---------- Lampes du laboratoire (reconstruites à chaque changement de source) ----------
+const XLAMPE = -4;
+const lampe = S.part("lampe", "Lampe", { ancre: [XLAMPE, 2.3, 0] });
+const lampeHalo = halo(0xffffff, 3.2);
+function construireLampe() {
+  S.viderElement(lampe);
+  const s = src(), c = couleurSource();
+  lampe.nom = s.nom; lampe.etiquette.el.textContent = s.nom;
+  lampe.texte = s.texte; lampe.chiffres = s.chiffres;
+  if (st.source === "filament") {
+    const bulbe = mesh(new THREE.SphereGeometry(1.1, 40, 24), M.verre(), XLAMPE, 0.2, 0);
+    bulbe.material.opacity = 0.25; bulbe.material.depthWrite = false; S.add(lampe, bulbe);
+    S.add(lampe, mesh(new THREE.CylinderGeometry(0.45, 0.4, 0.9, 24), M.alu(), XLAMPE, -1.1, 0));
+    const fil = mesh(new THREE.TorusGeometry(0.25, 0.035, 8, 24, Math.PI), new THREE.MeshBasicMaterial({ color: 0xfff0c0 }), XLAMPE, 0, 0);
+    fil.rotation.y = Math.PI / 2; S.add(lampe, fil);
+  } else {
+    // tube à décharge vertical (hydrogène) ou lampe au sodium basse pression dans sa gaine
+    const coeur = mesh(new THREE.CylinderGeometry(0.12, 0.12, 2.6, 16), new THREE.MeshBasicMaterial({ color: c }), XLAMPE, 0, 0);
+    S.add(lampe, coeur);
+    const gaine = mesh(new THREE.CylinderGeometry(0.45, 0.45, 3.2, 32), M.verre(), XLAMPE, 0, 0);
+    gaine.material.opacity = 0.22; gaine.material.depthWrite = false; S.add(lampe, gaine);
+    for (const y of [1.75, -1.75]) S.add(lampe, mesh(new THREE.CylinderGeometry(0.5, 0.5, 0.35, 24), M.noir(), XLAMPE, y, 0));
+  }
+  S.add(lampe, mesh(new THREE.BoxGeometry(1.6, Math.abs(Y0) - 2, 1.6), M.noir(), XLAMPE, (Y0 - 2) / 2, 0));
+  lampeHalo.material.color.setHex(c); lampeHalo.position.set(XLAMPE, 0, 0); lampe.group.add(lampeHalo);
+}
+
+// ---------- Flamme au sodium (bec Bunsen et pincée de sel) ----------
+const XF = -1.9;
+const flamme = S.part("flamme", "Flamme au sodium", {
+  ancre: [XF, 1.6, -0.2],
+  texte: "Un bec Bunsen dans lequel on a jeté un peu de sel (chlorure de sodium) : la flamme se remplit de vapeur de sodium. Devant la lampe à filament, plus chaude qu'elle, elle absorbe les deux raies jaunes du sodium : deux raies sombres apparaissent exactement à la place des raies brillantes de la lampe au sodium. Devant un tube faible, la même flamme ajoute au contraire deux raies brillantes. C'est l'expérience de Kirchhoff et Bunsen (1859).",
+  chiffres: "Flamme ≈ 1 500 à 1 800 °C, moins chaude que le filament (≈ 2 400 °C) · raies D à 589,0 et 589,6 nm",
+});
+{
+  S.add(flamme, mesh(new THREE.CylinderGeometry(0.18, 0.18, Math.abs(Y0) - 1.5, 16), M.alu(), XF, (Y0 - 1.5) / 2 - 0.3, 0));
+  S.add(flamme, mesh(new THREE.CylinderGeometry(0.6, 0.7, 0.3, 24), M.noir(), XF, Y0 + 0.15, 0));
+  const cone = mesh(new THREE.ConeGeometry(0.32, 2.6, 24, 1, true), M.lumineux(0xffb23e, 0.45), XF, -0.6, 0);
+  cone.material.side = THREE.DoubleSide; S.add(flamme, cone);
+  const coeur = mesh(new THREE.ConeGeometry(0.16, 0.9, 16, 1, true), M.lumineux(0x7fa7ff, 0.5), XF, -1.45, 0);
+  S.add(flamme, coeur);
+  const h = halo(0xffc04a, 2.2); h.position.set(XF, -0.2, 0); flamme.group.add(h);
+}
+
+// ---------- Lunette 80/400 (sources du ciel) ----------
+const lunette = S.part("lunette", "Lunette 80/400", {
+  ancre: [XL + 8, RL + 1.0, 0],
+  texte: "Elle rassemble la lumière de l'astre et en forme l'image à son foyer, juste sur la fente. Le spectroscope reçoit un cône de lumière à f/5, que sa lentille collimatrice rend parallèle. Plus la lunette est grande, plus on peut étudier des astres faibles.",
+  chiffres: "Diamètre 80 mm · focale 400 mm · f/5",
+  extra: () => (st.source === "soleil" ? `<p class="spec">Avec le Soleil, un filtre solaire pleine ouverture (film certifié ISO 12312-2) couvre l'objectif. Sans lui, la lumière concentrée brûle l'œil et l'instrument.</p>` : ""),
+});
+let filtreSolaire;
+{
+  const coupe = (rr, x0, x1, mat) => {
+    const g = axeX(new THREE.CylinderGeometry(rr, rr, x1 - x0, 72, 1, true, Math.PI / 2, Math.PI));
+    const m = mesh(g, mat, (x0 + x1) / 2); m.material.side = THREE.DoubleSide; return m;
+  };
+  S.add(lunette, coupe(RL + 0.35, XL - 6, -7, M.peinture()));
+  S.add(lunette, coupe(RL + 0.33, XL - 6, -7, M.flocage()));
+  S.add(lunette, coupe(1.6, -7, -0.2, M.noir()));
+  S.add(lunette, mesh(new THREE.RingGeometry(1.6, RL + 0.35, 48, 1, -Math.PI / 2, Math.PI).rotateY(Math.PI / 2), M.noir(), -7));
+  for (const o of [{ xv: XL + 0.25, t: 0.4, sf: 0.18, sb: 0.12 }, { xv: XL - 0.17, t: 0.2, sf: -0.12, sb: 0.02 }]) S.add(lunette, lentille(RL, o.xv, o.t, o.sf, o.sb));
+  S.add(lunette, mesh(axeX(new THREE.TorusGeometry(RL + 0.4, 0.12, 10, 64).rotateX(Math.PI / 2)), M.noir(), XL));
+  // colliers, queue d'aronde et pied
+  for (const x of [-30, -15]) {
+    S.add(lunette, mesh(axeX(new THREE.CylinderGeometry(RL + 0.45, RL + 0.45, 0.8, 64, 1, true, Math.PI / 2, Math.PI)), M.noir(), x)).material.side = THREE.DoubleSide;
+    S.add(lunette, mesh(new THREE.BoxGeometry(0.8, 0.6, 1.2), M.noir(), x, -RL - 0.7, 0));
+  }
+  S.add(lunette, mesh(new THREE.BoxGeometry(20, 0.35, 1.6), M.alu(), -22.5, -RL - 1.15, 0));
+  S.add(lunette, mesh(new THREE.CylinderGeometry(0.5, 0.5, 6, 20), M.noir(), -22.5, -RL - 4.3, 0));
+  S.add(lunette, mesh(new THREE.CylinderGeometry(2.2, 2.4, 0.4, 32), M.noir(), -22.5, -RL - 7.3, 0));
+  filtreSolaire = S.add(lunette, mesh(axeX(new THREE.CylinderGeometry(RL + 0.55, RL + 0.55, 0.12, 64)), M.filmSolaire(), XL - 6.15));
+}
+
+// ---------- L'astre (se déplace dans la vue Doppler) ----------
+const astre = S.part("astre", "Le Soleil", { ancre: [XE, 2.2, 0] });
+const astreMobile = new THREE.Group();
+function construireAstre() {
+  vider(astreMobile);
+  const s = src();
+  astre.nom = s.nom; astre.etiquette.el.textContent = s.nom;
+  astre.texte = s.texte; astre.chiffres = s.chiffres;
+  if (st.source === "m42") {
+    const nuage = mesh(new THREE.SphereGeometry(1.6, 24, 16), M.lumineux(0xff7a96, 0.12)); astreMobile.add(nuage);
+    for (const [x, y, z, c, t] of [[0, 0, 0, 0xff6f8a, 6], [0.9, 0.5, 0.3, 0xff8fa5, 4], [-0.8, -0.3, 0.4, 0xff5f7f, 4.5], [0.1, 0.1, 0.2, 0x8fe0cf, 2.6]]) {
+      const h = halo(c, t); h.position.set(x, y, z); astreMobile.add(h);
+    }
+    for (const [x, y] of [[0.15, 0.1], [-0.1, 0.05], [0.05, -0.12], [-0.05, -0.04]]) { const h = halo(0xe8f0ff, 0.7); h.position.set(x, y, 0.3); astreMobile.add(h); }
+  } else {
+    astreMobile.add(mesh(new THREE.SphereGeometry(0.9, 32, 20), new THREE.MeshBasicMaterial({ color: s.couleur, toneMapped: false })));
+    astreMobile.add(halo(s.couleur, 3.2));
+  }
+}
+astreMobile.position.x = XE;
+S.add(astre, astreMobile);
+
+// ---------- Ondes émises par l'astre (effet Doppler, vitesse exagérée) ----------
+const C_SIM = 3.2, PERIODE_ONDE = 0.3, VIE_ONDE = 3, CYCLE = 9;
+const NO = Math.ceil(VIE_ONDE / PERIODE_ONDE) + 1;
+const geoOnde = new THREE.BufferGeometry();
+{
+  const n = 120, pos = new Float32Array(n * 3);
+  for (let i = 0; i < n; i++) { const a = (i / n) * 2 * Math.PI; pos.set([Math.cos(a), 0, Math.sin(a)], i * 3); }
+  geoOnde.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  geoOnde.setAttribute("color", new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+}
+const ondes = new THREE.Group(); S.scene.add(ondes);
+const anneaux = [];
+for (let k = 0; k < NO; k++) {
+  const a = new THREE.LineLoop(geoOnde, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.8, depthWrite: false }));
+  ondes.add(a); anneaux.push(a);
+}
+const betaSim = () => Math.sign(st.v) * 0.6 * Math.sqrt(Math.min(1, Math.abs(st.v) / VMAX)); // exagéré, pour être visible
+let betaColore = null;
+function colorerOndes() {
+  const b = betaSim(); if (b === betaColore) return; betaColore = b;
+  const col = geoOnde.attributes.color, pos = geoOnde.attributes.position, c = new THREE.Color();
+  // l'astre file vers -X quand il s'éloigne (v > 0) : devant lui, ondes comprimées (bleu) ; derrière, étirées (rouge)
+  for (let i = 0; i < col.count; i++) {
+    const cosPsi = -Math.sign(b) * pos.getX(i); // angle entre la direction de l'onde et la vitesse
+    const l = 545 * (1 - Math.abs(b) * cosPsi);
+    c.setHex(hexLambda(l)); col.setXYZ(i, c.r, c.g, c.b);
+  }
+  col.needsUpdate = true;
+}
+const xAstre = (t) => XE - betaSim() * C_SIM * (((t % CYCLE) + CYCLE) % CYCLE - CYCLE / 2);
+function animerOndes(time) {
+  colorerOndes();
+  const k0 = Math.floor(time / PERIODE_ONDE);
+  for (let k = 0; k < NO; k++) {
+    const te = (k0 - k) * PERIODE_ONDE, age = time - te, a = anneaux[k];
+    a.visible = age >= 0 && age < VIE_ONDE;
+    if (!a.visible) continue;
+    a.position.set(xAstre(te), 0, 0);
+    a.scale.setScalar(Math.max(0.01, C_SIM * age));
+    a.material.opacity = 0.85 * (1 - age / VIE_ONDE);
+  }
+  const x = xAstre(time);
+  astreMobile.position.x = x;
+  astre.ancre.set(x, 2.2, 0);
+  // l'astre s'efface et réapparaît au bout de son trajet
+  const ph = ((time % CYCLE) + CYCLE) % CYCLE, f = Math.min(1, ph / 0.4, (CYCLE - ph) / 0.4);
+  const fondu = Math.abs(betaSim()) < 1e-6 ? 1 : f;
+  astreMobile.traverse((o) => { if (o.material) { o.material.transparent = true; o.material.opacity = (o.isSprite ? 1 : o.material.userData.op ?? (o.material.userData.op = o.material.opacity)) * fondu; } });
+}
+
+// ---------- Trajet de la lumière ----------
+const rayons = faisceau(0.5, 0.32, 900);
+S.scene.add(rayons.group);
+const LISTE_CONTINU = []; for (let l = 400; l <= 700; l += 15) LISTE_CONTINU.push(l);
+function lambdasRayons() {
+  const s = src();
+  if (s.T) return LISTE_CONTINU.map((l) => [l, intensite(l, 2)]);
+  const raies = s.em.filter(([l, a]) => a >= 0.04 && l > 395 && l < 705).map(([l, a]) => [l * (1 + st.v / C_KMS), a]);
+  if (flammeActive() && s.id !== "sodium") raies.push([NA2, 0.45]);
+  return raies;
+}
+function poserRayons() {
+  const liste = [], blanc = couleurSource();
+  const lambdas = lambdasRayons(), m = Math.max(...lambdas.map((x) => x[1])) || 1;
+  // avant la fente : lumière de la lampe, ou cône de la lunette
+  if (auLabo()) for (const z of [-0.6, 0, 0.6]) liste.push({ pts: [[XLAMPE + 0.9, 0, z * 1.4], [0, 0, 0]], cols: [blanc] });
+  else for (const z of [-RL * 0.85, 0, RL * 0.85]) liste.push({ pts: [[XE + 10, 0, z], [XL, 0, z], [0, 0, 0]], cols: [blanc, blanc] });
+  // après la fente : un trajet par longueur d'onde et par bord du faisceau
+  for (const [l, I] of lambdas) {
+    const k = Math.sqrt(Math.max(0, I / m)); if (k < 0.08) continue;
+    const c = hexLambda(l, k);
+    for (const z0 of [-DEMI, 0, DEMI]) {
+      const t = tracer(l, z0);
+      liste.push({ pts: t.pts, cols: [blanc, blanc, c, c, c] });
+    }
+  }
+  rayons.poser(liste);
+}
+
+// ---------- Angle de déviation (vue de dessus) ----------
+const deviation = new THREE.Group(); S.scene.add(deviation);
+let pointDev;
+{
+  const t = tracer(L0, 0), E = t.pts[3], d = t.sortie;
+  pointDev = E.clone().addScaledVector(d, -E.z / d.z);
+  const tirets = new THREE.LineDashedMaterial({ color: 0x9fb3cc, dashSize: 0.35, gapSize: 0.25, transparent: true, opacity: 0.7 });
+  const ligne = new THREE.Line(new THREE.BufferGeometry().setFromPoints([pointDev, pointDev.clone().add(V(10, 0))]), tirets);
+  ligne.computeLineDistances(); deviation.add(ligne);
+  const arc = [];
+  for (let i = 0; i <= 40; i++) arc.push(pointDev.clone().add(dir(D0 * i / 40).multiplyScalar(8)));
+  deviation.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(arc), new THREE.LineBasicMaterial({ color: 0x9fb3cc, transparent: true, opacity: 0.8 })));
+}
+const angleTxt = (D0 / DEG).toFixed(0);
+
+// ---------- Étiquettes libres ----------
+const lumVis = () => S.state.lumiere;
+S.label("Faisceau parallèle", () => V((F1 + XP) / 2 - 0.5, 0).add(new THREE.Vector3(0, 1.3, 0)), { lumiere: true, visible: lumVis });
+S.label(`Déviation ≈ ${angleTxt}° (550 nm)`, () => pointDev.clone().add(dir(D0 / 2).multiplyScalar(8.6)).add(new THREE.Vector3(0, 0.3, 0)), { lumiere: true, visible: lumVis });
+S.label("Le spectre", () => SCAP.clone().add(new THREE.Vector3(0, -1.2, 0)).addScaledVector(dCam, -0.3), { lumiere: true, visible: lumVis });
+S.label("Ondes lumineuses (vitesse très exagérée)", () => new THREE.Vector3(XE, 0.5, -8.5), { lumiere: true, visible: () => !auLabo() });
+const lblNous = S.label("", () => new THREE.Vector3(XE + 7.5, 0.6, 3.2), { lumiere: true, visible: () => !auLabo() && Math.abs(st.v) >= 0.5 });
+const lblDos = S.label("", () => new THREE.Vector3(XE - 7.5, 0.6, 3.2), { lumiere: true, visible: () => !auLabo() && Math.abs(st.v) >= 0.5 });
+
+// ---------- Encart 1 : le spectre ----------
+function preparer(cv, ratio) {
+  const W = cv.clientWidth; if (!W) return null;
+  const H = Math.round(W * ratio), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  }
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  return { ctx, W, H };
+}
+const css3 = ([r, g, b], k = 1) => `rgb(${Math.round(255 * r * k)},${Math.round(255 * g * k)},${Math.round(255 * b * k)})`;
+const ENCRE = "#c4d0e0", FILET = "rgba(255,255,255,0.12)", DOUX = "rgba(196,208,224,0.55)";
+/** Bande du spectre et courbe d'intensité entre lo et hi (nm). */
+function dessinerBande(ctx, x0, x1, yb, hb, yc, hc, lo, hi, smin) {
+  const n = Math.round(x1 - x0), I = new Float32Array(n);
+  let m = 0;
+  for (let i = 0; i < n; i++) { I[i] = intensite(lo + (i + 0.5) / n * (hi - lo), smin); m = Math.max(m, I[i]); }
+  m = m || 1;
+  for (let i = 0; i < n; i++) {
+    const l = lo + (i + 0.5) / n * (hi - lo);
+    ctx.fillStyle = css3(rvbLambda(l), Math.sqrt(Math.min(1, I[i] / m)));
+    ctx.fillRect(x0 + i, yb, 1.2, hb);
+  }
+  ctx.strokeStyle = FILET; ctx.lineWidth = 1; ctx.strokeRect(x0 - 0.5, yb - 0.5, n + 1, hb + 1);
+  // courbe
+  ctx.strokeStyle = FILET; ctx.beginPath(); ctx.moveTo(x0, yc + hc); ctx.lineTo(x1, yc + hc); ctx.stroke();
+  ctx.strokeStyle = "#f6f9fd"; ctx.lineWidth = 1.4; ctx.beginPath();
+  for (let i = 0; i < n; i++) { const y = yc + hc - (I[i] / m) * hc; i ? ctx.lineTo(x0 + i, y) : ctx.moveTo(x0 + i, y); }
+  ctx.stroke();
+  return m;
+}
+const police = (w) => (w < 280 ? "9px Arial" : "10.5px Arial");
+function graduer(ctx, x0, x1, y, lo, hi, pasMaj, pasMin, dec = 0) {
+  const X = (l) => x0 + (l - lo) / (hi - lo) * (x1 - x0);
+  ctx.strokeStyle = DOUX; ctx.fillStyle = ENCRE; ctx.font = police(x1 - x0); ctx.textAlign = "center"; ctx.textBaseline = "top";
+  for (let l = Math.ceil(lo / pasMin) * pasMin; l <= hi + 1e-6; l += pasMin) {
+    const maj = Math.abs(l / pasMaj - Math.round(l / pasMaj)) < 1e-6;
+    ctx.beginPath(); ctx.moveTo(X(l), y); ctx.lineTo(X(l), y + (maj ? 5 : 2.5)); ctx.stroke();
+    if (maj) ctx.fillText(nombre(l, dec), X(l), y + 7);
+  }
+  return X;
+}
+function dessinerSpectre() {
+  const ap = S.apercus[0], z = preparer(ap.canvas, 0.66); if (!z) return;
+  const { ctx, W, H } = z, s = src();
+  const x0 = 10, x1 = W - 10, lo = 380, hi = 720, nmPx = (hi - lo) / (x1 - x0);
+  const yb = 34, hb = Math.round(H * 0.24), ya = yb + hb + 3, yc = ya + 24, hc = H - yc - 8;
+  dessinerBande(ctx, x0, x1, yb, hb, yc, hc, lo, hi, 0.8 * nmPx);
+  const X = graduer(ctx, x0, x1, ya, lo, hi, W < 300 ? 100 : 50, 10);
+  if (W >= 300) { ctx.textAlign = "right"; ctx.fillText("nm", x1, ya + 7); }
+  // courbe du corps noir et maximum (loi de Wien)
+  if (s.T) {
+    let m = 0; for (let i = 0; i <= 200; i++) m = Math.max(m, intensite(lo + i * (hi - lo) / 200, 0.8 * nmPx));
+    ctx.setLineDash([3, 3]); ctx.strokeStyle = "rgba(255,200,97,0.8)"; ctx.lineWidth = 1; ctx.beginPath();
+    for (let i = 0; i <= 120; i++) { const l = lo + i * (hi - lo) / 120, y = yc + hc - (planck(l, s.T) / s.pmax) / m * hc; i ? ctx.lineTo(X(l), y) : ctx.moveTo(X(l), y); }
+    ctx.stroke(); ctx.setLineDash([]);
+    const lm = wien(s.T), court = W < 300;
+    ctx.fillStyle = "#ffc861"; ctx.font = police(W); ctx.textBaseline = "top";
+    if (lm < lo) { ctx.textAlign = "left"; ctx.fillText(court ? `← max. ${nombre(lm, 0)} nm` : `← maximum vers ${nombre(lm, 0)} nm (ultraviolet)`, x0 + 2, yc + 1); }
+    else if (lm > hi) { ctx.textAlign = "right"; ctx.fillText(court ? `max. ${nombre(lm, 0)} nm →` : `maximum vers ${nombre(lm, 0)} nm (infrarouge) →`, x1 - 2, yc + 1); }
+    else {
+      ctx.setLineDash([2, 3]); ctx.strokeStyle = "rgba(255,200,97,0.7)"; ctx.beginPath(); ctx.moveTo(X(lm), yc); ctx.lineTo(X(lm), yc + hc); ctx.stroke(); ctx.setLineDash([]);
+      ctx.textAlign = "left"; ctx.fillText(court ? `max. ${nombre(lm, 0)} nm` : `maximum vers ${nombre(lm, 0)} nm`, X(lm) + 4, yc + 1);
+    }
+  }
+  // noms des raies, sur deux rangées pour ne pas se chevaucher
+  const etiq = [...s.etiq];
+  if (flammeActive() && s.id !== "sodium") etiq.push([589.3, "Na D"]);
+  etiq.sort((a, b) => a[0] - b[0]);
+  ctx.font = police(W); ctx.textAlign = "center"; ctx.textBaseline = "alphabetic";
+  const fin = [-1e9, -1e9];
+  for (const [l0, t] of etiq) {
+    const x = X(l0 * (1 + st.v / C_KMS)), w = ctx.measureText(t).width;
+    const rang = x - w / 2 > fin[0] + 3 ? 0 : x - w / 2 > fin[1] + 3 ? 1 : 0;
+    fin[rang] = x + w / 2;
+    const y = rang ? 12 : 26;
+    ctx.fillStyle = ENCRE; ctx.fillText(t, x, y);
+    ctx.strokeStyle = DOUX; ctx.beginPath(); ctx.moveTo(x, y + 2); ctx.lineTo(x, yb - 1); ctx.stroke();
+  }
+  let t = `<p>${s.resume}</p>`;
+  if (flammeActive()) t += s.T ? `<p>La flamme, moins chaude que le filament, <strong>absorbe</strong> les raies jaunes du sodium : deux raies sombres à 589 nm.</p>`
+    : s.id === "sodium" ? `<p>La flamme émet les mêmes raies que la lampe : rien de nouveau.</p>` : `<p>La flamme ajoute les deux raies jaunes du sodium, <strong>en émission</strong> : devant un tube faible, elle est la plus brillante.</p>`;
+  if (ap.legende.innerHTML !== t) ap.legende.innerHTML = t;
+}
+
+// ---------- Encart 2 : loupe sur une raie, décalage Doppler ----------
+const titreLoupe = S.apercus[1].el.querySelector(".eyebrow");
+function dessinerLoupe() {
+  const ap = S.apercus[1], s = src(), lref = s.ref, nomRef = lref === HA ? "Hα" : "Na D2";
+  titreLoupe.textContent = lref === HA ? "Loupe sur Hα (± 5 nm)" : "Loupe sur le sodium (± 5 nm)";
+  const z = preparer(ap.canvas, 0.5); if (!z) return;
+  const { ctx, W, H } = z;
+  const lo = lref - 5, hi = lref + 5, x0 = 10, x1 = W - 10;
+  const yb = 16, hb = Math.round(H * 0.3), ya = yb + hb + 3, yc = ya + 22, hc = H - yc - 6;
+  dessinerBande(ctx, x0, x1, yb, hb, yc, hc, lo, hi, 0.6 * (hi - lo) / (x1 - x0));
+  const X = graduer(ctx, x0, x1, ya, lo, hi, 2, 1, 0);
+  // position au repos (pointillés) et position mesurée
+  const lobs = lref * (1 + st.v / C_KMS), dl = lobs - lref;
+  ctx.setLineDash([3, 3]); ctx.strokeStyle = "rgba(246,249,253,0.85)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(X(lref), yb - 6); ctx.lineTo(X(lref), H - 6); ctx.stroke(); ctx.setLineDash([]);
+  ctx.font = "10px Arial"; ctx.fillStyle = ENCRE; ctx.textBaseline = "alphabetic";
+  const aGauche = dl > 0;
+  ctx.textAlign = aGauche ? "right" : "left"; ctx.fillText("au repos", X(lref) + (aGauche ? -3 : 3), yb - 6);
+  if (Math.abs(st.v) >= 0.5) {
+    const c = dl > 0 ? "#ff6b5e" : "#7eb4e8";
+    ctx.strokeStyle = c; ctx.fillStyle = c; ctx.lineWidth = 1.5;
+    const ya2 = yb + hb + 1;
+    ctx.beginPath(); ctx.moveTo(X(lobs), yb - 6); ctx.lineTo(X(lobs), ya2); ctx.stroke();
+    // flèche du décalage
+    const yf = yc + 8, xa = X(lref), xb = X(lobs);
+    if (Math.abs(xb - xa) > 6) {
+      ctx.beginPath(); ctx.moveTo(xa, yf); ctx.lineTo(xb, yf); ctx.stroke();
+      const sgn = Math.sign(xb - xa);
+      ctx.beginPath(); ctx.moveTo(xb, yf); ctx.lineTo(xb - sgn * 5, yf - 3.5); ctx.lineTo(xb - sgn * 5, yf + 3.5); ctx.closePath(); ctx.fill();
+    }
+    ctx.textAlign = aGauche ? "left" : "right"; ctx.fillText("mesurée", X(lobs) + (aGauche ? 3 : -3), yb - 6);
+  }
+  // légende
+  let t;
+  const L = (x) => nombre(x, 2);
+  if (auLabo()) {
+    const raieVisible = s.id === "sodium" || (s.id === "hydrogene") || (s.id === "filament" && flammeActive());
+    t = raieVisible
+      ? `<p><strong>${nomRef} au repos : ${L(lref)} nm.</strong> Au laboratoire, la source est immobile : c'est la position de référence.</p>`
+      : `<p>Spectre continu : <strong>aucune raie</strong>, donc rien à mesurer. Allumez la flamme au sodium.</p>`;
+  } else {
+    const sens = st.v > 0.5 ? "s'éloigne (décalage vers le rouge)" : st.v < -0.5 ? "s'approche (décalage vers le bleu)" : "ne s'approche ni ne s'éloigne";
+    t = `<p><strong>Δλ = ${signe(dl, 3)} nm</strong> sur ${L(lref)} nm. v = c × Δλ ÷ λ = <strong>${signe(st.v)} km/s</strong> : l'astre ${sens}.</p>`
+      + `<p>Même à 300 km/s, le décalage n'est que de 0,1 % : l'astre ne change pas de couleur à l'œil. Seule une raie permet de le mesurer. Andromède s'approche à 301 km/s (Δλ = −0,66 nm sur Hα) ; M87 s'éloigne à 1 284 km/s (+2,81 nm).</p>`;
+  }
+  if (ap.legende.innerHTML !== t) ap.legende.innerHTML = t;
+}
+
+// ---------- Spectre sur le capteur (texture) ----------
+function dessinerCapteur() {
+  const ctx = capteurCv.getContext("2d"), w = capteurCv.width, h = capteurCv.height;
+  ctx.fillStyle = "#06080c"; ctx.fillRect(0, 0, w, h);
+  const hs = (FENTE_H * F2 / F1) / CAPTEUR[1] * h; // image de la fente : 5 mm × 150/100
+  const lo = 385, hi = 715;
+  const xa = (posCapteur(lo) / CAPTEUR[0] + 0.5) * w, xb = (posCapteur(hi) / CAPTEUR[0] + 0.5) * w;
+  const i0 = Math.floor(Math.min(xa, xb)), i1 = Math.ceil(Math.max(xa, xb));
+  const vals = [];
+  let m = 0;
+  for (let i = i0; i <= i1; i++) { const l = lambdaCapteur(((i + 0.5) / w - 0.5) * CAPTEUR[0]); const I = intensite(l, 0.95); vals.push([l, I]); m = Math.max(m, I); }
+  m = m || 1;
+  for (let k = 0; k < vals.length; k++) {
+    const [l, I] = vals[k]; if (l < lo || l > hi) continue;
+    ctx.fillStyle = css3(rvbLambda(l), Math.sqrt(Math.min(1, I / m)));
+    ctx.fillRect(i0 + k, (h - hs) / 2, 1.3, hs);
+  }
+  capteurTex.needsUpdate = true;
+}
+
+// ---------- Mise à jour générale ----------
+let sale = true;
+function maj() {
+  sale = true;
+  const lab = auLabo();
+  lampe.group.visible = lab;
+  flamme.group.visible = flammeActive();
+  lunette.group.visible = !lab;
+  astre.group.visible = !lab;
+  ondes.visible = !lab;
+  filtreSolaire.visible = st.source === "soleil";
+  if (!lab) {
+    lblNous.el.textContent = st.v > 0 ? "Vers nous : ondes étirées, vers le rouge" : "Vers nous : ondes comprimées, vers le bleu";
+    lblDos.el.textContent = st.v > 0 ? "Ondes comprimées" : "Ondes étirées";
+  }
+  poserRayons();
+  dessinerCapteur();
+}
+function choisirSource(id) {
+  st.source = id;
+  const s = src(), lab = auLabo();
+  for (const k of Object.keys(SOURCES)) document.getElementById("r-s-" + k).setAttribute("aria-pressed", String(k === id));
+  S.activerCommande("vitesse", !lab);
+  S.activerCommande("flamme", lab);
+  const v = lab ? 0 : s.v;
+  cmdVitesse.valeur = +pDe(v).toFixed(1);
+  S.regler("vitesse", cmdVitesse.valeur);
+  st.v = v;
+  if (lab) construireLampe(); else construireAstre();
+  if (lab && typeof vueActive !== "undefined" && vueActive === "doppler") { vueActive = "iso"; S.vue("iso"); }
+  S.notice(id === "soleil" ? "Soleil : jamais sans filtre solaire certifié devant l'objectif, ni dans le chercheur." : null, true);
+  maj();
+  S.refreshInfo();
+}
+
+// la vue Doppler montre un astre : depuis une lampe du laboratoire, on passe à Véga.
+// Une lampe choisie pendant la vue Doppler ramène à la vue 3/4.
+let vueActive = "iso";
+document.querySelectorAll("[data-view]").forEach((b) => b.addEventListener("click", () => {
+  vueActive = b.dataset.view;
+  if (vueActive === "doppler" && auLabo()) choisirSource("vega");
+}));
+
+let largeurs = "";
+S.onFrame(({ time }) => {
+  rayons.group.visible = S.state.lumiere;
+  deviation.visible = S.state.lumiere;
+  rayons.photons.visible = S.state.anim || S.reduced;
+  if (S.state.lumiere) rayons.animer(time, 3);
+  if (!auLabo()) animerOndes(time);
+  const l = S.apercus.map((a) => a.canvas.clientWidth).join();
+  if (sale || l !== largeurs) { largeurs = l; sale = false; dessinerSpectre(); dessinerLoupe(); }
+});
+
+choisirSource("soleil");
+S.start();
+choisirSource("soleil");
+</script>
+</body>
+</html>
