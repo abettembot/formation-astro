@@ -219,6 +219,12 @@ const latGroup = new THREE.Group(); latGroup.position.y = PIVOT; latGroup.rotati
 const raGroup = new THREE.Group(); raGroup.rotation.y = -H_CIBLE * HEURE;
 const decGroup = new THREE.Group(); decGroup.position.y = YD; decGroup.rotation.x = (90 - DEC_CIBLE) * DEG;
 latGroup.add(raGroup); raGroup.add(decGroup);
+// orientation idéale (suivi parfait, sans erreur) : groupes sans pièce, qui donnent la direction de l'étoile
+const raIdeal = new THREE.Group(), decIdeal = new THREE.Group(); decIdeal.position.y = YD; decIdeal.rotation.x = decGroup.rotation.x;
+raIdeal.rotation.y = raGroup.rotation.y; latGroup.add(raIdeal); raIdeal.add(decIdeal);
+// Mouvements amplifiés : les écarts de la monture (erreur périodique, corrections, dérive) sont multipliés par AMPLI
+// dans la vue 3D, partout à la fois (tube, roue, vis), pour rester cohérents entre eux. Le suivi du ciel, lui, est réel.
+const AMPLI = 2000;
 const monde = (g, p) => { g.updateWorldMatrix(true, false); return g.localToWorld(new THREE.Vector3(...p)); };
 
 // ---------- Simulation ----------
@@ -240,6 +246,7 @@ const S = createSchema({
     { type: "curseur", id: "seeing", label: "Turbulence", min: 1, max: 4, pas: 0.5, valeur: 2.5, format: (x) => v(x, x % 1 ? 1 : 0) + "″" },
     { type: "curseur", id: "station", label: "Erreur de mise en station", min: 0, max: 30, pas: 1, valeur: 5, format: (x) => x + "′", onInput: () => { majFiches(); S.refreshInfo(); } },
     { type: "bascule", id: "boucle", label: "Boucle de guidage", actif: true },
+    { type: "bascule", id: "ampli", label: "Amplification", actif: true },
     { type: "bascule", id: "coupe", label: "Carter en coupe", actif: true, onChange: (on) => couperCarter(on) },
   ],
   vues: [
@@ -261,7 +268,8 @@ const S = createSchema({
       { couleur: COULEURS.corail, texte: "Il envoie à la monture une impulsion de quelques dizaines de millisecondes, qui accélère ou ralentit un moteur pour ramener l'étoile. L'agressivité est la part de l'écart corrigée à chaque fois." },
     ])}
     <p class="spec">Pendant ce temps, la caméra principale pose 3 min à 1,03″ par pixel. On vise une erreur de suivi d'environ la moitié, soit ≈ 0,5″ : les étoiles ne grossissent alors presque pas.</p>
-    <p>Coupez l'autoguidage pour voir l'erreur périodique étirer les étoiles. Raccourcissez la pose de guidage et poussez l'agressivité : PHD2 se met à poursuivre la turbulence.</p>`,
+    <p class="spec">Dans la vue 3D, les écarts de la monture sont amplifiés ${AMPLI.toLocaleString("fr-FR")} fois (bouton « Amplification ») : ±${PE_A1}″ d'erreur périodique deviennent ±${v(PE_A1 * AMPLI / 3600, 1)}°. Le suivi du ciel, lui, est à la vraie vitesse, en temps accéléré × ${ACCEL}.</p>
+    <p>Coupez l'autoguidage pour voir le tube osciller et l'erreur périodique étirer les étoiles. Raccourcissez la pose de guidage et poussez l'agressivité : PHD2 se met à poursuivre la turbulence.</p>`,
 });
 S.scene.add(latGroup);
 S.lumieres.principale.position.set(8, 10, 10);
@@ -345,10 +353,11 @@ const flashAD = halo(COULEURS.corail, 0.9); flashAD.position.set(X_VIS + 0.2, Y_
 // ---------- Vis sans fin (tourne d'un tour en 638 s) ----------
 const vis = S.part("vis", "Vis sans fin", {
   parent: latGroup, ancre: [X_VIS + 0.1, Y_ROUE + 0.15, 0.25],
-  texte: "Petite vis dont le filet engrène dans les dents de la roue. Elle fait un tour pendant que la roue avance d'une dent. Si elle est un peu excentrée ou son filet mal taillé, le télescope avance un peu trop vite puis un peu trop lentement, à chaque tour : c'est l'erreur périodique. Elle revient toutes les 638 s avec presque la même forme : on peut donc l'enregistrer pour la compenser d'avance (correction de l'erreur périodique, PEC).",
+  texte: "Petite vis dont le filet engrène dans les dents de la roue. Elle fait un tour pendant que la roue avance d'une dent. Si elle est un peu excentrée ou son filet mal taillé, le télescope avance un peu trop vite puis un peu trop lentement, à chaque tour : c'est l'erreur périodique. Elle revient toutes les 638 s avec presque la même forme : on peut donc l'enregistrer pour la compenser d'avance (correction de l'erreur périodique, PEC). Dans la vue 3D, l'écart est amplifié : le filet avance et recule le long de l'axe, et la roue le suit, un peu en avance ou en retard.",
   chiffres: `1 tour = 86 164 s ÷ 135 dents = ${v(PERIODE, 0)} s · HEQ5 de série : de ±10 à ±20″ selon l'exemplaire · ±10″ dans ce schéma`,
 });
-const rotorVis = new THREE.Group(); rotorVis.position.set(X_VIS, Y_ROUE, 0);
+const glisseVis = new THREE.Group(); glisseVis.position.set(X_VIS, Y_ROUE, 0); // la vis avance et recule le long de son axe
+const rotorVis = new THREE.Group(); glisseVis.add(rotorVis);
 {
   const pasFilet = 2 * Math.PI * R_ROUE / DENTS, L = 0.36, tours = L / pasFilet;
   class Helice extends THREE.Curve {
@@ -361,7 +370,7 @@ const rotorVis = new THREE.Group(); rotorVis.position.set(X_VIS, Y_ROUE, 0);
   rotorVis.add(mesh(axeZ(new THREE.CylinderGeometry(0.03, 0.03, 0.22, 12)), M.alu(), 0, 0, 0.28));
   rotorVis.add(mesh(new THREE.BoxGeometry(0.012, 0.07, 0.12), M.noir(), 0, 0.03, 0.28));
 }
-S.add(vis, rotorVis);
+S.add(vis, glisseVis);
 // paliers de la vis
 for (const z of [-0.24, 0.24]) S.add(vis, mesh(new THREE.BoxGeometry(0.16, 0.16, 0.05), M.noir(), X_VIS, Y_ROUE, z));
 
@@ -373,6 +382,10 @@ const roue = S.part("roue", "Roue dentée", {
 });
 S.add(roue, mesh(new THREE.CylinderGeometry(R_ROUE - 0.012, R_ROUE - 0.012, 0.08, 96), M.alu(), 0, Y_ROUE, 0));
 S.add(roue, mesh(new THREE.CylinderGeometry(0.2, 0.2, 0.1, 48), M.noir(), 0, Y_ROUE, 0));
+{ // repère peint sur la roue : on la voit avancer d'une dent à chaque tour de vis
+  const r = mesh(new THREE.BoxGeometry(0.11, 0.012, 0.022), M.noir(), 0, Y_ROUE + 0.046, 0);
+  r.position.x = R_ROUE - 0.075; S.add(roue, r);
+}
 {
   const dents = new THREE.InstancedMesh(new THREE.BoxGeometry(0.02, 0.07, 0.009), M.alu(), DENTS);
   const o = new THREE.Object3D();
@@ -488,43 +501,82 @@ const ordi = S.part("ordi", "Ordinateur et PHD2", {
 }
 
 // ---------- Câbles et trajets (lumière de l'étoile, images, impulsions) ----------
-const pUSBGuide = monde(decGroup, [GX - 0.19, Y_FOC_G - 0.5, 0]);
-const pCam = monde(decGroup, [TX, 2.6, RT + 1.66]);
+// Ils suivent le tube quand il bouge : on les recalcule à chaque mouvement visible (poserCables).
 const pMonture = monde(latGroup, [-R_AD, 0.3, 0.1]);
 // prises USB sur le côté droit de l'ordinateur (repère de la table, tourné de ROT_ORDI)
 const surTable = (x, y, z) => new THREE.Vector3(x, y, z).applyAxisAngle(new THREE.Vector3(0, 1, 0), ROT_ORDI).add(ORDI);
 const pOrdi = surTable(1.75, 0.1, 0.4);
 const courbe = (pts) => new THREE.CatmullRomCurve3(pts.map((p) => (p.isVector3 ? p : new THREE.Vector3(...p))));
-const cableGuide = courbe([pUSBGuide, monde(decGroup, [TX - RT - 0.2, -1.2, 0.3]), monde(decGroup, [-1.3, -2.6, 0.3]), [-0.6, -1.2, 1.0], [-2.4, -4.6, 3.2], [-4.6, -4.4, 5.3], surTable(2.6, 0.05, 0.4), pOrdi]);
 const cableMonture = courbe([surTable(1.75, 0.1, 0.8), surTable(2.6, 0.05, 0.9), [-4.5, -4.2, 5.6], [-2.2, -4.4, 3.0], [-0.6, -0.9, 0.9], pMonture]);
-const cableCam = courbe([pCam, monde(decGroup, [TX + 0.3, 1.2, RT + 0.6]), monde(decGroup, [-1.3, -2.4, 0.5]), [-0.5, -1.3, 1.1], [-2.6, -4.5, 3.4], [-4.7, -4.3, 5.1], surTable(2.6, 0.05, 0.0), surTable(1.75, 0.1, 0.0)]);
+let cableGuide, cableCam;
+function tracerCables() {
+  cableGuide = courbe([monde(decGroup, [GX - 0.19, Y_FOC_G - 0.5, 0]), monde(decGroup, [TX - RT - 0.2, -1.2, 0.3]), monde(decGroup, [-1.3, -2.6, 0.3]), [-0.6, -1.2, 1.0], [-2.4, -4.6, 3.2], [-4.6, -4.4, 5.3], surTable(2.6, 0.05, 0.4), pOrdi]);
+  cableCam = courbe([monde(decGroup, [TX, 2.6, RT + 1.66]), monde(decGroup, [TX + 0.3, 1.2, RT + 0.6]), monde(decGroup, [-1.3, -2.4, 0.5]), [-0.5, -1.3, 1.1], [-2.6, -4.5, 3.4], [-4.7, -4.3, 5.1], surTable(2.6, 0.05, 0.0), surTable(1.75, 0.1, 0.0)]);
+}
+tracerCables();
 const cables = S.part("cables", "Câbles", {
   ancre: cableMonture.getPoint(0.62).toArray(),
   texte: "Un câble USB apporte les images de la caméra de guidage ; un autre relie l'ordinateur à la monture pour lui envoyer les impulsions, par un pilote de monture (EQMOD, ASCOM ou INDI). Autre solution : un câble ST-4 direct entre la caméra de guidage et la prise « autoguidage » de la monture. Attachez-les au tube : un câble qui tire ou qui accroche fait sauter l'étoile.",
   chiffres: "Une image toutes les 1 à 3 s · impulsions de quelques dizaines à quelques centaines de millisecondes",
 });
-for (const c of [cableGuide, cableMonture, cableCam]) S.add(cables, mesh(new THREE.TubeGeometry(c, 90, 0.025, 6), M.caoutchouc()));
+const gaine = (c) => new THREE.TubeGeometry(c, 90, 0.025, 6);
+const meshGuide = S.add(cables, mesh(gaine(cableGuide), M.caoutchouc()));
+const meshCam = S.add(cables, mesh(gaine(cableCam), M.caoutchouc()));
+S.add(cables, mesh(gaine(cableMonture), M.caoutchouc()));
 
 const boucle = faisceau(0.55, 0.3, 96);
 S.scene.add(boucle.group);
-{
-  // lumière de l'étoile : rayons parallèles jusqu'à l'objectif, puis cône jusqu'au capteur de la caméra de guidage
+const _o = new THREE.Vector3(), _d = new THREE.Vector3();
+function poserCables() {
+  tracerCables();
+  for (const [m, c] of [[meshGuide, cableGuide], [meshCam, cableCam]]) { m.geometry.dispose(); m.geometry = gaine(c); }
+  // lumière de l'étoile : elle arrive de la vraie direction de l'étoile (orientation idéale) jusqu'à l'objectif,
+  // puis converge dans la lunette guide, qui, elle, bouge avec le tube
+  const etoile = monde(decIdeal, [0, 1, 0]).sub(monde(decIdeal, [0, 0, 0])).normalize();
   const trajets = [];
   for (const [a, b] of [[0.22, 0], [-0.22, 0], [0, 0.22], [0, -0.22]]) {
-    trajets.push({ pts: [monde(decGroup, [GX + a, Y_OBJ_G + 7, b]), monde(decGroup, [GX + a, Y_OBJ_G, b]), monde(decGroup, [GX, Y_FOC_G, 0])], cols: [COULEURS.etoile, COULEURS.ambre] });
+    const obj = monde(decGroup, [GX + a, Y_OBJ_G, b]);
+    trajets.push({ pts: [obj.clone().addScaledVector(etoile, 7), obj, monde(decGroup, [GX, Y_FOC_G, 0])], cols: [COULEURS.etoile, COULEURS.ambre] });
   }
-  const le = (c, n) => c.getSpacedPoints(n);
-  trajets.push({ pts: le(cableGuide, 40), cols: Array(40).fill(COULEURS.orange) });
-  trajets.push({ pts: le(cableMonture, 30), cols: Array(30).fill(COULEURS.corail) });
+  trajets.push({ pts: cableGuide.getSpacedPoints(40), cols: Array(40).fill(COULEURS.orange) });
+  trajets.push({ pts: cableMonture.getSpacedPoints(30), cols: Array(30).fill(COULEURS.corail) });
   boucle.poser(trajets);
 }
+poserCables();
 // étiquettes de l'engrenage : seulement de près, sinon elles s'entassent sur la tête de la monture
 const pres = () => S.camera.position.distanceTo(monde(latGroup, [X_VIS, Y_ROUE, 0])) < 9;
 vis.etiquette.visible = roue.etiquette.visible = pres;
 const boucleVisible = () => S.state.boucle;
-S.label("Étoile guide", () => monde(decGroup, [GX, Y_OBJ_G + 6.5, 0]), { lumiere: true, visible: boucleVisible });
+S.label("Étoile guide", () => monde(decIdeal, [GX, Y_OBJ_G + 6.5, 0]), { lumiere: true, visible: boucleVisible });
 S.label("Images de guidage", () => cableGuide.getPoint(0.4).add(new THREE.Vector3(0, 0.25, 0)), { lumiere: true, visible: boucleVisible });
 S.label("Impulsions de correction", () => cableMonture.getPoint(0.25).add(new THREE.Vector3(0, 0.25, 0)), { lumiere: true, visible: boucleVisible });
+
+// ---------- Mouvements de la monture : suivi du ciel réel, écarts amplifiés ----------
+const ADOUCI = 12 * 3600;                       // les écarts amplifiés plafonnent en douceur vers ±12° (ex. étalonnage)
+const amplifier = (sec, k) => { const x = sec * k; return ADOUCI * Math.tanh(x / ADOUCI); }; // ″ → ″ affichés
+const H_FIN = -0.5;                             // au-delà, la monture revient au début de la séance (comme un GoTo)
+let tSuivi = null, hAffiche = H_CIBLE, signature = "";
+function poserMonture(dt) {
+  const s = sim.s, k = S.state.ampli && !S.reduced ? AMPLI : 1;
+  // suivi : l'angle horaire avance de 15,04″ par seconde de ciel
+  if (tSuivi === null) tSuivi = s.t;
+  let h = S.reduced ? H_CIBLE : H_CIBLE + (s.t - tSuivi) * V_SID / 54000;
+  if (h > H_FIN) { tSuivi = s.t; h = H_CIBLE; }
+  hAffiche = Math.abs(h - hAffiche) < 0.02 ? h : hAffiche + Math.sign(h - hAffiche) * Math.min(Math.abs(h - hAffiche), dt * 1.2); // retour en 2 s
+  // écarts de la monture par rapport à la position verrouillée par PHD2 (″ de l'axe d'AD, ″ de déclinaison)
+  const eRa = erreurPeriodique(s.t) + s.offRa - s.lock.ra / COS_DEC, eDec = s.dec - s.lock.dec;
+  raIdeal.rotation.y = -hAffiche * HEURE;
+  raGroup.rotation.y = raIdeal.rotation.y - amplifier(eRa, k) / 3600 * DEG;
+  decGroup.rotation.x = decIdeal.rotation.x + amplifier(eDec, k) / 3600 * DEG;
+  // vis : elle tourne à sa vraie vitesse, un tour par dent (en AD, les impulsions ne font que l'accélérer ou la ralentir
+  // un instant, elle ne recule jamais). L'écart de la roue (défaut de la vis + corrections) est montré comme un décalage
+  // du filet le long de l'axe, ce qui revient au même : la roue suit exactement le filet.
+  rotorVis.rotation.z = 2 * Math.PI * s.t / PERIODE;
+  glisseVis.position.z = R_ROUE * amplifier(eRa, k) / 3600 * DEG;
+  // câbles et rayons : seulement si le tube a bougé de façon visible
+  const sig = (raGroup.rotation.y * 2000).toFixed(0) + "|" + (decGroup.rotation.x * 2000).toFixed(0);
+  if (sig !== signature) { signature = sig; poserCables(); }
+}
 
 // ---------- Fiches qui suivent la simulation ----------
 function majFiches() {
@@ -766,13 +818,14 @@ S.onFrame(({ dt }) => {
     const p = params();
     while (reserve >= PAS) { sim.pas(p); reserve -= PAS; }
   }
-  if (anime) rotorVis.rotation.z = 2 * Math.PI * sim.s.t / PERIODE;
+  poserMonture(dt);
   // éclat des moteurs pendant une impulsion
   for (const axe of ["ra", "dec"]) eclat[axe] = simule && !S.reduced && sim.s.actif[axe] ? 1 : Math.max(0, eclat[axe] - dt * 4);
   flashAD.material.opacity = eclat.ra; flashDec.material.opacity = eclat.dec;
   flashAD.visible = flashDec.visible = S.state.boucle;
   boucle.group.visible = S.state.boucle;
   boucle.photons.visible = anime || S.reduced;
+  S.notice(S.state.ampli && !S.reduced ? `Mouvements de la monture amplifiés ${AMPLI.toLocaleString("fr-FR")} fois` : null);
   if (S.state.boucle) boucle.animer(S.time, 4); // sous « animations réduites », S.time reste à 0 : particules immobiles le long des trajets
   // encarts : à chaque nouvelle image de guidage, et au moins 4 fois par seconde
   delaiDessin -= dt;
