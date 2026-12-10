@@ -208,7 +208,8 @@ const GX = TX - RT - 0.55;            // axe de la lunette guide, sur le tube
 const Y_OBJ_G = 1.6, Y_FOC_G = Y_OBJ_G - 2; // objectif de la lunette guide et son foyer (focale 200 mm)
 const R_ROUE = 0.33, Y_ROUE = 0.95;   // roue dentée d'AD, dans le carter
 const X_VIS = R_ROUE + 0.085;         // axe de la vis sans fin
-const ORDI = new THREE.Vector3(-4.2, Y_SOL + 7.2, 5.0); // plateau de la table de l'ordinateur
+const ORDI = new THREE.Vector3(-6.8, Y_SOL + 7, 7.6);  // plateau de la table de l'ordinateur (70 cm de haut)
+const ROT_ORDI = -0.38;                                 // l'écran regarde la vue 3/4
 
 const v = (x, d = 1) => x.toLocaleString("fr-FR", { minimumFractionDigits: d, maximumFractionDigits: d });
 const ms = (x) => Math.round(Math.abs(x)).toLocaleString("fr-FR") + " ms";
@@ -246,7 +247,7 @@ const S = createSchema({
     { id: "iso", label: "3/4", pos: () => (innerWidth > 760 ? [-11.4, 6, 27.4] : [-15, 9, 29]), cible: () => (innerWidth > 760 ? [2.4, -1.6, 1.9] : [0.4, 0.2, 0.5]) },
     { id: "vis", label: "Vis sans fin", fov: 30, exacte: true, pos: () => monde(latGroup, [X_VIS + 2.1, Y_ROUE + 0.45, 1.9]), cible: () => monde(latGroup, [X_VIS - 0.2, Y_ROUE - 0.05, -0.05]) },
     { id: "guide", label: "Lunette guide", fov: 34, exacte: true, pos: () => monde(decGroup, [GX - 2.8, Y_FOC_G - 1.4, 6.6]), cible: () => monde(decGroup, [GX + 0.4, 1.3, 0]) },
-    { id: "ordi", label: "Ordinateur", fov: 30, exacte: true, pos: () => ORDI.clone().add(new THREE.Vector3(-0.62, 0.62, 1.4)), cible: () => ORDI.clone().add(new THREE.Vector3(0.1, 0.1, -0.1)) },
+    { id: "ordi", label: "Ordinateur", fov: 30, exacte: true, pos: () => ORDI.clone().add(new THREE.Vector3(-3.4, 4.4, 9.8)), cible: () => ORDI.clone().add(new THREE.Vector3(1.4, 0.9, -0.2)) },
   ],
   apercu: [{ titre: "Les deux caméras" }, { titre: "Courbe de guidage (PHD2)" }],
   intro: () => `
@@ -470,18 +471,19 @@ S.add(camGuide, mesh(axeX(new THREE.CylinderGeometry(0.04, 0.04, 0.08, 12)), M.a
 const ecranCv = document.createElement("canvas"); ecranCv.width = 480; ecranCv.height = 300;
 const ecranTex = new THREE.CanvasTexture(ecranCv); ecranTex.colorSpace = THREE.SRGBColorSpace; ecranTex.anisotropy = 4;
 const ordi = S.part("ordi", "Ordinateur et PHD2", {
-  ancre: [ORDI.x, ORDI.y + 0.45, ORDI.z],
+  ancre: [ORDI.x, ORDI.y + 3.2, ORDI.z - 0.6],
   texte: "PHD2, logiciel libre et gratuit, reçoit chaque image, trouve le centre de l'étoile, calcule son écart à la position de départ et décide de la correction. Avant de guider, il s'étalonne : il pousse l'étoile vers l'ouest puis vers le nord, et en déduit l'orientation de la caméra et la vitesse à laquelle la monture déplace l'étoile. À refaire si l'on tourne la caméra de guidage, de préférence près du méridien et de l'équateur céleste.",
 });
 {
-  S.add(ordi, mesh(new THREE.BoxGeometry(0.9, 0.04, 0.6), M.noir(), ORDI.x, ORDI.y - 0.02, ORDI.z));
-  for (const [dx, dz] of [[-0.4, -0.25], [0.4, -0.25], [-0.4, 0.25], [0.4, 0.25]]) S.add(ordi, barre([ORDI.x + dx, ORDI.y - 0.04, ORDI.z + dz], [ORDI.x + dx * 1.1, Y_SOL, ORDI.z + dz * 1.1], 0.05, M.alu(), 10));
-  const g = new THREE.Group(); g.position.copy(ORDI); g.rotation.y = -0.38;
-  g.add(mesh(new THREE.BoxGeometry(0.34, 0.02, 0.24), M.noir(), 0, 0.01, 0));
-  const dos = new THREE.Group(); dos.position.set(0, 0.02, -0.12); dos.rotation.x = -0.25; g.add(dos);
-  dos.add(mesh(new THREE.BoxGeometry(0.34, 0.23, 0.012), M.noir(), 0, 0.115, -0.006));
+  // table pliante de 60 × 45 cm et ordinateur portable de 34 cm
+  const g = new THREE.Group(); g.position.copy(ORDI); g.rotation.y = ROT_ORDI;
+  g.add(mesh(new THREE.BoxGeometry(6, 0.25, 4.5), M.noir(), 0, -0.125, 0));
+  for (const [dx, dz] of [[-2.7, -2], [2.7, -2], [-2.7, 2], [2.7, 2]]) g.add(barre([dx, -0.25, dz], [dx * 1.04, Y_SOL - ORDI.y, dz * 1.04], 0.15, M.alu(), 12));
+  g.add(mesh(new THREE.BoxGeometry(3.4, 0.2, 2.4), M.noir(), 0, 0.1, 0.2));
+  const dos = new THREE.Group(); dos.position.set(0, 0.2, -1.0); dos.rotation.x = -0.25; g.add(dos);
+  dos.add(mesh(new THREE.BoxGeometry(3.4, 2.3, 0.1), M.noir(), 0, 1.15, -0.05));
   const ecranMat = M.lumineux(0xffffff); ecranMat.map = ecranTex; ecranMat.side = THREE.FrontSide;
-  dos.add(mesh(new THREE.PlaneGeometry(0.32, 0.2), ecranMat, 0, 0.115, 0.001));
+  dos.add(mesh(new THREE.PlaneGeometry(3.2, 2.0), ecranMat, 0, 1.15, 0.005));
   S.add(ordi, g);
 }
 
@@ -489,13 +491,15 @@ const ordi = S.part("ordi", "Ordinateur et PHD2", {
 const pUSBGuide = monde(decGroup, [GX - 0.19, Y_FOC_G - 0.5, 0]);
 const pCam = monde(decGroup, [TX, 2.6, RT + 1.66]);
 const pMonture = monde(latGroup, [-R_AD, 0.3, 0.1]);
-const pOrdi = ORDI.clone().add(new THREE.Vector3(-0.16, 0.02, 0.05));
+// prises USB sur le côté droit de l'ordinateur (repère de la table, tourné de ROT_ORDI)
+const surTable = (x, y, z) => new THREE.Vector3(x, y, z).applyAxisAngle(new THREE.Vector3(0, 1, 0), ROT_ORDI).add(ORDI);
+const pOrdi = surTable(1.75, 0.1, 0.4);
 const courbe = (pts) => new THREE.CatmullRomCurve3(pts.map((p) => (p.isVector3 ? p : new THREE.Vector3(...p))));
-const cableGuide = courbe([pUSBGuide, monde(decGroup, [TX - RT - 0.2, -1.2, 0.3]), monde(decGroup, [-1.3, -2.6, 0.3]), [-0.6, -1.2, 1.0], [-2.6, -3.4, 3.4], [-4.0, -2.5, 4.7], pOrdi]);
-const cableMonture = courbe([pOrdi.clone().add(new THREE.Vector3(0.04, 0, 0)), [-3.6, -2.6, 4.6], [-2.3, -3.5, 3.1], [-0.6, -0.9, 0.9], pMonture]);
-const cableCam = courbe([pCam, monde(decGroup, [TX + 0.3, 1.2, RT + 0.6]), monde(decGroup, [-1.3, -2.4, 0.5]), [-0.5, -1.3, 1.1], [-2.5, -3.3, 3.5], [-4.1, -2.5, 4.8], pOrdi.clone().add(new THREE.Vector3(-0.04, 0, 0))]);
+const cableGuide = courbe([pUSBGuide, monde(decGroup, [TX - RT - 0.2, -1.2, 0.3]), monde(decGroup, [-1.3, -2.6, 0.3]), [-0.6, -1.2, 1.0], [-2.4, -4.6, 3.2], [-4.6, -4.4, 5.3], surTable(2.6, 0.05, 0.4), pOrdi]);
+const cableMonture = courbe([surTable(1.75, 0.1, 0.8), surTable(2.6, 0.05, 0.9), [-4.5, -4.2, 5.6], [-2.2, -4.4, 3.0], [-0.6, -0.9, 0.9], pMonture]);
+const cableCam = courbe([pCam, monde(decGroup, [TX + 0.3, 1.2, RT + 0.6]), monde(decGroup, [-1.3, -2.4, 0.5]), [-0.5, -1.3, 1.1], [-2.6, -4.5, 3.4], [-4.7, -4.3, 5.1], surTable(2.6, 0.05, 0.0), surTable(1.75, 0.1, 0.0)]);
 const cables = S.part("cables", "Câbles", {
-  ancre: [3.5, -2.3, 2.4],
+  ancre: cableMonture.getPoint(0.62).toArray(),
   texte: "Un câble USB apporte les images de la caméra de guidage ; un autre relie l'ordinateur à la monture pour lui envoyer les impulsions, par un pilote de monture (EQMOD, ASCOM ou INDI). Autre solution : un câble ST-4 direct entre la caméra de guidage et la prise « autoguidage » de la monture. Attachez-les au tube : un câble qui tire ou qui accroche fait sauter l'étoile.",
   chiffres: "Une image toutes les 1 à 3 s · impulsions de quelques dizaines à quelques centaines de millisecondes",
 });
@@ -519,8 +523,8 @@ const pres = () => S.camera.position.distanceTo(monde(latGroup, [X_VIS, Y_ROUE, 
 vis.etiquette.visible = roue.etiquette.visible = pres;
 const boucleVisible = () => S.state.boucle;
 S.label("Étoile guide", () => monde(decGroup, [GX, Y_OBJ_G + 6.5, 0]), { lumiere: true, visible: boucleVisible });
-S.label("Images de guidage", () => cableGuide.getPoint(0.72).add(new THREE.Vector3(0, 0.25, 0)), { lumiere: true, visible: boucleVisible });
-S.label("Impulsions de correction", () => cableMonture.getPoint(0.45).add(new THREE.Vector3(0, 0.25, 0)), { lumiere: true, visible: boucleVisible });
+S.label("Images de guidage", () => cableGuide.getPoint(0.4).add(new THREE.Vector3(0, 0.25, 0)), { lumiere: true, visible: boucleVisible });
+S.label("Impulsions de correction", () => cableMonture.getPoint(0.25).add(new THREE.Vector3(0, 0.25, 0)), { lumiere: true, visible: boucleVisible });
 
 // ---------- Fiches qui suivent la simulation ----------
 function majFiches() {
@@ -586,6 +590,17 @@ function imagePose(n) {
   return cv;
 }
 const BLEU = css(COULEURS.bleu), ROUGE = css(COULEURS.rouge), VERT = css(COULEURS.vert), CORAIL = css(COULEURS.corail);
+const etatCameras = {
+  cal: (cal) => [`Étalonnage : ${["vers l'ouest", "retour vers l'est", "vers le nord", "retour vers le sud"][cal.phase]} (${Math.min(cal.k, CAL_N)}/${CAL_N})`,
+    "PHD2 envoie 12 impulsions de 1 000 ms dans chaque direction et suit l'étoile. Les points bleus (AD) et rouges (déclinaison) dessinent un « L » : il en déduit l'orientation de la caméra et la vitesse de chaque axe."],
+  libre: ["Suivi seul, sans correction", "L'étoile guide quitte la croix verte : la monture suit le ciel avec son erreur périodique et sa dérive. Sur la photo, l'étoile s'allonge au fil de la pose."],
+  guide: ["Guidage en cours", "À gauche, l'étoile guide et la croix verte de sa position de départ ; la flèche montre la dernière correction. À droite, la pose de 3 min de la caméra principale, centrée sur l'étoile."],
+};
+const CORR_REFUS = "Dernière correction : aucune (changement de sens refusé en déclinaison)";
+const CORR_SEUIL = "Dernière correction : aucune (écart sous le mouvement minimal de 0,15 px)";
+const texteCorrection = (ra, dec) => `Dernière correction : ${ra ? `AD ${ms(ra)} ${ra > 0 ? "est" : "ouest"}` : "AD —"} · ${dec ? `Déc ${ms(dec)} ${dec > 0 ? "sud" : "nord"}` : "Déc —"}`;
+const textePose = (n, guidee, fMin, fMax, rms) => `Pose n° ${n}${guidee ? "" : " (non guidée)"} : étoiles de ${v(fMin)}″ × ${v(fMax)}″ · erreur réelle de suivi ${v(rms, 2)}″ RMS · temps accéléré × ${ACCEL}`;
+const htmlCameras = (titre, texte, corr, pose) => `<h2>${titre}</h2><p>${texte}</p><p class="spec">${corr}</p><p class="spec">${pose}</p>`;
 function dessinerCameras() {
   const ap = S.apercus[0], cv = ap.canvas, W = cv.clientWidth;
   const s = sim.s, cal = s.cal && s.cal.actif ? s.cal : null;
@@ -635,25 +650,11 @@ function dessinerCameras() {
     ctx.fillText(cal ? (etroit ? "En attente" : "Photo en attente") : etroit ? `${Math.floor(tp / 60)} min ${String(Math.floor(tp % 60)).padStart(2, "0")}` : `Photo · ${Math.floor(tp / 60)} min ${String(Math.floor(tp % 60)).padStart(2, "0")} s`, x2 + c / 2, c + 14);
   }
   // légende
-  let titre, texte;
-  if (cal) {
-    const dir = ["vers l'ouest", "retour vers l'est", "vers le nord", "retour vers le sud"][cal.phase];
-    titre = `Étalonnage : ${dir} (${Math.min(cal.k, CAL_N)}/${CAL_N})`;
-    texte = "PHD2 envoie 12 impulsions de 1 000 ms dans chaque direction et suit l'étoile. Les points bleus (AD) et rouges (déclinaison) dessinent un « L » : il en déduit l'orientation de la caméra et la vitesse de chaque axe.";
-  } else if (!S.state.guidage) {
-    titre = "Suivi seul, sans correction";
-    texte = "L'étoile guide quitte la croix verte : la monture suit le ciel avec son erreur périodique et sa dérive. Sur la photo, l'étoile s'allonge au fil de la pose.";
-  } else {
-    titre = "Guidage en cours";
-    texte = "À gauche, l'étoile guide et la croix verte de sa position de départ ; la flèche montre la dernière correction. À droite, la pose de 3 min de la caméra principale, centrée sur l'étoile.";
-  }
+  const [titre, texte] = cal ? etatCameras.cal(cal) : S.state.guidage ? etatCameras.guide : etatCameras.libre;
   const d = s.derniere, f = s.finie;
-  const corr = d && (d.ra || d.dec)
-    ? `Dernière correction : ${d.ra ? `AD ${ms(d.ra)} ${d.ra > 0 ? "est" : "ouest"}` : "AD —"} · ${d.dec ? `Déc ${ms(d.dec)} ${d.dec > 0 ? "sud" : "nord"}` : "Déc —"}`
-    : S.state.guidage && !cal ? (d && d.refus ? "Dernière correction : aucune (changement de sens refusé en déclinaison)" : "Dernière correction : aucune (écart sous le mouvement minimal de 0,15 px)") : "Aucune correction envoyée";
-  ap.legende.innerHTML = `<h2>${titre}</h2><p>${texte}</p>
-    <p class="spec">${corr}</p>
-    <p class="spec">${f ? `Pose n° ${f.numero}${f.guidee ? "" : " (non guidée)"} : étoiles de ${v(f.fwhmMin)}″ × ${v(f.fwhmMax)}″ · erreur réelle de suivi ${v(f.rms, 2)}″ RMS` : "Première pose en cours"} · temps accéléré × ${ACCEL}</p>`;
+  const corr = d && (d.ra || d.dec) ? texteCorrection(d.ra, d.dec)
+    : S.state.guidage && !cal ? (d && d.refus ? CORR_REFUS : CORR_SEUIL) : "Aucune correction envoyée";
+  ap.legende.innerHTML = htmlCameras(titre, texte, corr, f ? textePose(f.numero, f.guidee, f.fwhmMin, f.fwhmMax, f.rms) : `Première pose en cours · temps accéléré × ${ACCEL}`);
 }
 
 // ---------- Encart 2 et écran de l'ordinateur : courbe de guidage ----------
@@ -701,16 +702,39 @@ function dessinerGraphe() {
     dessinerCourbe(ctx, W, H);
   }
   const r = sim.rms(100);
-  let texte;
-  if (cal) texte = "Pendant l'étalonnage, PHD2 ne trace rien : la courbe repart de zéro quand le guidage reprend.";
-  else if (!S.state.guidage) texte = `Sans correction, la courbe bleue suit l'erreur périodique : ±${PE_A1}″ en ${v(PERIODE, 0)} s. La rouge dérive lentement, à cause de la mise en station.`;
-  else if (S.state.poseG <= 1 && S.state.aggr >= 90) texte = "Poses courtes et corrections fortes : PHD2 poursuit la turbulence. Chaque saut de l'étoile déclenche une correction inutile, que la monture exécute vraiment : l'erreur réelle de suivi augmente.";
-  else if (S.state.aggr <= 30) texte = "Corrections trop timides : l'erreur périodique n'est rattrapée qu'en partie, la courbe bleue ondule et les étoiles s'élargissent en AD.";
-  else if (S.state.poseG >= 4) texte = "Poses de guidage longues : la turbulence se moyenne, et la HEQ5, qui ondule lentement, reste bien suivie. Sur une monture plus nerveuse ou par vent, l'écart aurait le temps de grandir entre deux corrections.";
-  else texte = "Le RMS est l'écart moyen de l'étoile à sa position de départ. La courbe mélange les sauts rapides de la turbulence, impossibles à corriger, et ce qui reste de l'erreur de la monture. Repère : un RMS total sous la moitié de l'échantillonnage de la photo (≈ 0,5″) ne grossit presque pas les étoiles.";
-  ap.legende.innerHTML = `<h2>${r && !cal ? `RMS total ${v(r.tot, 2)}″` : "En attente de mesures"}</h2>
+  const texte = cal ? TEXTES_GRAPHE.cal : !S.state.guidage ? TEXTES_GRAPHE.libre
+    : S.state.poseG <= 1 && S.state.aggr >= 90 ? TEXTES_GRAPHE.poursuite
+    : S.state.aggr <= 30 ? TEXTES_GRAPHE.timide
+    : S.state.poseG >= 4 ? TEXTES_GRAPHE.longues : TEXTES_GRAPHE.normal;
+  ap.legende.innerHTML = r && !cal ? htmlGraphe(r.tot, texte, r.ra, r.dec) : htmlGraphe(null, texte);
+}
+const TEXTES_GRAPHE = {
+  cal: "Pendant l'étalonnage, PHD2 ne trace rien : la courbe repart de zéro quand le guidage reprend.",
+  libre: `Sans correction, la courbe bleue suit l'erreur périodique : ±${v(PE_A1 * COS_DEC, 0)}″ sur le ciel en ${v(PERIODE, 0)} s. La rouge dérive lentement, à cause de la mise en station.`,
+  poursuite: "Poses courtes et corrections fortes : PHD2 poursuit la turbulence. Chaque saut de l'étoile déclenche une correction inutile, que la monture exécute vraiment : l'erreur réelle de suivi augmente.",
+  timide: "Corrections trop timides : l'erreur périodique n'est rattrapée qu'en partie, la courbe bleue ondule et les étoiles s'élargissent en AD.",
+  longues: "Poses de guidage longues : la turbulence se moyenne, et la HEQ5, qui ondule lentement, reste bien suivie. Sur une monture plus nerveuse ou par vent, l'écart aurait le temps de grandir entre deux corrections.",
+  normal: "Le RMS est l'écart moyen de l'étoile à sa position de départ. La courbe mélange les sauts rapides de la turbulence, impossibles à corriger, et ce qui reste de l'erreur de la monture. Repère : un RMS total sous la moitié de l'échantillonnage de la photo (≈ 0,5″) ne grossit presque pas les étoiles.",
+};
+function htmlGraphe(tot, texte, ra, dec) {
+  return `<h2>${tot != null ? `RMS total ${v(tot, 2)}″` : "En attente de mesures"}</h2>
     <p>${texte}</p>
-    <p class="spec">${r && !cal ? `<span style="color:${BLEU}">■</span> AD ${v(r.ra, 2)}″ · <span style="color:${ROUGE}">■</span> Déc ${v(r.dec, 2)}″ · soit ${v(r.tot / ECH_G, 2)} px de la caméra de guidage` : "AD en bleu, déclinaison en rouge, comme dans PHD2"} · barres : corrections envoyées</p>`;
+    <p class="spec">${tot != null ? `<span style="color:${BLEU}">■</span> AD ${v(ra, 2)}″ · <span style="color:${ROUGE}">■</span> Déc ${v(dec, 2)}″ · soit ${v(tot / ECH_G, 2)} px de la caméra de guidage` : "AD en bleu, déclinaison en rouge, comme dans PHD2"} · barres : corrections envoyées</p>`;
+}
+/** « Le problème habituel » : la légende d'un encart change de longueur avec l'état de la simulation, et l'encart
+ *  du dessous saute. On lui donne la hauteur de la plus haute de ses variantes, recalculée quand la largeur change. */
+function figerHauteur(el, variantes) {
+  el.style.minHeight = "";
+  let h = 0;
+  for (const html of variantes) { el.innerHTML = html; h = Math.max(h, el.offsetHeight); }
+  el.style.minHeight = h + "px";
+}
+function figerLegendes() {
+  const etats = [etatCameras.cal({ phase: 1, k: CAL_N }), etatCameras.cal({ phase: 3, k: CAL_N }), etatCameras.libre, etatCameras.guide];
+  const corrs = [texteCorrection(-2500, 2500), texteCorrection(2500, 0), CORR_REFUS, CORR_SEUIL, "Aucune correction envoyée"];
+  const pose = textePose(888, false, 88.8, 88.8, 88.88);
+  figerHauteur(S.apercus[0].legende, etats.flatMap(([t, x]) => corrs.map((c) => htmlCameras(t, x, c, pose))));
+  figerHauteur(S.apercus[1].legende, Object.values(TEXTES_GRAPHE).flatMap((x) => [htmlGraphe(88.88, x, 88.88, 88.88), htmlGraphe(null, x)]));
 }
 function dessinerEcran() {
   const ctx = ecranCv.getContext("2d"), W = ecranCv.width, H = ecranCv.height;
@@ -757,6 +781,7 @@ S.onFrame(({ dt }) => {
   if (im !== derniereImage || delaiDessin <= 0 || W !== largeurs) {
     const nouvellePose = sim.s.finie && sim.s.finie.numero !== poseVue;
     const nouvelEtalonnage = sim.s.cal && sim.s.cal.fini && sim.s.cal.fini !== calVue;
+    if (W !== largeurs) figerLegendes();
     derniereImage = im; delaiDessin = 0.25; largeurs = W;
     dessiner();
     if (nouvellePose) poseVue = sim.s.finie.numero;
