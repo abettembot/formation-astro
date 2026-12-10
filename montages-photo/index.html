@@ -1,0 +1,727 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Les montages photo</title>
+<meta name="description" content="Schéma 3D interactif des quatre montages photo sur une lunette 80/480 : au foyer, afocal avec un smartphone, projection oculaire et appareil en parallèle. Trajet de la lumière, focale obtenue et image de la Lune sur le capteur.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, axeX, mesh, legende, faisceau, halo, lentille, objectifLunette, textures } from "../commun/schema.js";
+
+// ---------- Échelle : 1 unité = 20 mm, proportions réelles ----------
+// Axe optique de la lunette selon X : objectif vers +X, la lumière de la Lune arrive de +X.
+// Lunette 80/480 : objectif en x = 12, foyer 480 mm (24 unités) derrière lui, en x = −12.
+// Optique en lentilles minces :
+//  - afocal : l'oculaire (focale f) a son foyer au foyer de la lunette ; la pupille de sortie est à f·(1 + f/480) derrière lui ;
+//  - projection : l'oculaire est à u = f·d/(d − f) du foyer, le capteur à d = 70 mm derrière lui ; grandissement d/f − 1.
+// La Lune mesure 31′ (0,52°) : son image fait F × 2·tan(0,26°) ≈ F × 0,00908 mm.
+const U = 20;
+const XO = 12, F0 = 480, D0 = 80, XF = XO - F0 / U;   // objectif, foyer de la lunette seule
+const R = 2, RT = 2.25, TB = -5;                      // rayon de l'objectif, du tube ; arrière du tube
+const LUNE = 0.52, TAN_LUNE = 2 * Math.tan(LUNE / 2 * Math.PI / 180);
+const JUPITER = 45, ARCSEC = 206265;                  // Jupiter à l'opposition (″)
+const REFLEX = { w: 22.3, h: 14.9, pix: 3.72 };       // Canon EOS 2000D, APS-C
+const TEL = { f: 5, w: 6.6, h: 5.0, pix: 1.64, ouv: 2.8 }; // smartphone : objectif ≈ 5 mm f/1,8 (≈ 26 mm en équivalent 24 × 36)
+const CHAMP_APP = 52;                                 // champ apparent d'un Plössl (°)
+const D_PROJ = 70;                                    // distance oculaire → capteur en projection (mm)
+const LAT = 49.65 * Math.PI / 180;                    // latitude du lieu (inclinaison de l'axe horaire)
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+const RAYON_FAISCEAU = 0.65;                          // hauteur des rayons tracés, en fraction de l'ouverture
+
+const v = (x, d = 1) => (+x.toFixed(d)).toString().replace(".", ",");
+const ent = (x) => Math.round(x).toLocaleString("fr-FR");
+const pct = (x) => `${Math.round(100 * x)} %`;
+
+const MONTAGES = {
+  foyer: { bouton: "Au foyer", nom: "Au foyer de la lunette" },
+  afocal: { bouton: "Afocal", nom: "Afocal (smartphone)" },
+  projection: { bouton: "Projection", nom: "Projection oculaire" },
+  parallele: { bouton: "En parallèle", nom: "En parallèle" },
+};
+// oculaires : position des pièces par rapport à la lentille mince équivalente L (unités, + vers l'objectif)
+// av : bout du coulant · ep : épaulement · ar : lentille d'œil · oe : bout de l'œilleton · r : rayon du corps
+const OCULAIRES = {
+  25: { f: 25, av: 2.05, ep: 0.75, ar: -0.55, oe: -0.8, r: 0.95 },
+  10: { f: 10, av: 1.6, ep: 0.3, ar: -0.2, oe: -0.45, r: 0.85 },
+};
+const RETICULE = { f: 12.5, av: 1.65, ep: 0.35, ar: -0.25, oe: -0.5, r: 0.85 };
+const OBJECTIFS = {
+  14: { f: 14, N: 2.8, long: 4.75, r: 2.0, nom: "Grand-angle 14 mm f/2,8",
+    cibles: "un large pan de la Voie lactée (près de 80° de long), les grandes constellations, la lumière zodiacale" },
+  50: { f: 50, N: 1.8, long: 2.0, r: 1.7, nom: "Objectif 50 mm f/1,8",
+    cibles: "les constellations, les nuages de la Voie lactée, les comètes brillantes" },
+  200: { f: 200, N: 2.8, long: 6.8, r: 2.1, nom: "Téléobjectif 200 mm f/2,8",
+    cibles: "la galaxie d'Andromède (M31), les Pléiades (M45), la nébuleuse d'Orion (M42), une comète avec sa queue" },
+};
+let montage = "foyer", oculaire = 25, objectifPhoto = 50;
+
+// ---------- Optique : focale, champ, Lune sur le capteur ----------
+let g = {};
+function calculer() {
+  const n = { montage };
+  if (montage === "afocal") {
+    const oc = OCULAIRES[oculaire], G = F0 / oc.f;
+    Object.assign(n, { oc, G, F: G * TEL.f, cap: TEL, pupille: D0 / G });
+    n.champReel = CHAMP_APP / G;                                        // champ réel ≈ champ apparent ÷ grossissement
+    n.cercle = 2 * n.F * Math.tan(n.champReel / 2 * Math.PI / 180);   // cercle du diaphragme de champ sur le capteur (mm)
+    n.inverse = true;
+  } else if (montage === "projection") {
+    const oc = OCULAIRES[oculaire], m = D_PROJ / oc.f - 1;
+    Object.assign(n, { oc, m, F: F0 * m, cap: REFLEX, u: oc.f * D_PROJ / (D_PROJ - oc.f), inverse: true });
+  } else if (montage === "parallele") {
+    const o = OBJECTIFS[objectifPhoto];
+    Object.assign(n, { obj: o, F: o.f, N: o.N, cap: REFLEX, inverse: false });
+  } else Object.assign(n, { F: F0, cap: REFLEX, inverse: false });
+  if (n.N === undefined && montage !== "afocal") n.N = n.F / D0;
+  n.champ = [n.cap.w, n.cap.h].map((c) => 2 * Math.atan(c / 2 / n.F) * 180 / Math.PI);
+  n.dLune = n.F * TAN_LUNE;                       // diamètre de l'image de la Lune (mm)
+  n.lunePx = n.dLune * 1000 / n.cap.pix;
+  n.ech = ARCSEC * n.cap.pix / 1000 / n.F;        // ″ par pixel
+  n.jupPx = n.F * JUPITER / ARCSEC * 1000 / n.cap.pix;
+  g = n;
+}
+calculer();
+
+function angle2(a, b) {
+  if (a < 1) return `${Math.round(a * 60)}′ × ${Math.round(b * 60)}′`;
+  const d = a >= 10 ? 0 : a >= 2 ? 1 : 2;
+  return `${v(a, d)}° × ${v(b, d)}°`;
+}
+const titreOculaire = () => `oculaire de ${oculaire} mm`;
+
+// ---------- Schéma ----------
+const S = createSchema({
+  surtitre: "Support de formation · Astrophoto",
+  titre: "Les montages photo",
+  sousTitre: "Exemple : lunette 80/480 · f/6 · reflex APS-C",
+  distanceMax: 90,
+  apercu: { titre: "Sur le capteur" },
+  commandes: [
+    { type: "raccourcis", id: "montages", label: "Montage", boutons: Object.entries(MONTAGES).map(([id, m]) => ({ id: "m-" + id, label: m.bouton, onClick: () => choisir(id) })) },
+    { type: "raccourcis", id: "oculaires", label: "Oculaire (afocal, projection)", boutons: Object.keys(OCULAIRES).sort((a, b) => b - a).map((f) => ({ id: "oc-" + f, label: `${f} mm`, onClick: () => { oculaire = +f; maj(); if (vueCourante && vueCourante !== "iso") S.vue(vueCourante); } })) },
+    { type: "raccourcis", id: "objectifs", label: "Objectif (en parallèle)", boutons: Object.keys(OBJECTIFS).map((f) => ({ id: "ob-" + f, label: `${f} mm`, onClick: () => { objectifPhoto = +f; maj(); if (vueCourante && vueCourante !== "iso") S.vue(vueCourante); } })) },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+    { type: "bascule", id: "coupe", label: "Tube en coupe", actif: true, onChange: () => { construireLunette(S.state.coupe); maj(); } },
+  ],
+  vues: [
+    // sur ordinateur, l'encart occupe la droite de l'écran : la vue d'ensemble vise un point décalé vers la droite
+    { id: "iso", label: "3/4", pos: () => (innerWidth < 760 ? [-42, montage === "parallele" ? 13 : 10, 40] : [-36.5, montage === "parallele" ? 12 : 9, 34]),
+      cible: () => [innerWidth < 760 ? -2 : 0.5, montage === "parallele" ? 0.6 : -1.8, innerWidth < 760 ? 0 : 5.5] },
+    { id: "profil", label: "Profil", pos: () => vueProfil().pos, cible: () => vueProfil().cible, fov: 34 },
+    { id: "image", label: "Image obtenue", pos: () => vueEcran().pos, cible: () => vueEcran().cible, fov: 30, exacte: true },
+  ],
+  intro: () => introMontage(),
+});
+const sousTitre = document.querySelector("#panel header p");
+
+// ---------- Fabriques de formes (axe X ; en coupe, on garde la moitié z ≤ 0) ----------
+const ouvert = (m) => { m.side = THREE.DoubleSide; return m; };
+const phi = (coupe) => (coupe ? [Math.PI / 2, Math.PI] : [0, 2 * Math.PI]);
+function cylindre(r, x0, x1, mat, coupe, y = 0, z = 0) {
+  if (x0 > x1) [x0, x1] = [x1, x0];
+  return mesh(axeX(new THREE.CylinderGeometry(r, r, x1 - x0, 64, 1, true, ...phi(coupe))), ouvert(mat), (x0 + x1) / 2, y, z);
+}
+function plein(r, x0, x1, mat, y = 0, z = 0) {
+  if (x0 > x1) [x0, x1] = [x1, x0];
+  return mesh(axeX(new THREE.CylinderGeometry(r, r, x1 - x0, 48)), mat, (x0 + x1) / 2, y, z);
+}
+function disque(r0, r1, x, mat, coupe, y = 0, z = 0) {
+  const geo = coupe ? new THREE.RingGeometry(r0, r1, 64, 1, -Math.PI / 2, Math.PI) : new THREE.RingGeometry(r0, r1, 64);
+  return mesh(geo.rotateY(Math.PI / 2), ouvert(mat), x, y, z);
+}
+/** Tube épais de rIn à rOut, de x0 à x1. */
+function epais(rIn, rOut, x0, x1, mat, coupe, y = 0) {
+  const pts = [[rIn, x0], [rOut, x0], [rOut, x1], [rIn, x1], [rIn, x0]].map(([r, x]) => new THREE.Vector2(r, x));
+  const m = mesh(axeX(new THREE.LatheGeometry(pts, 64, ...phi(coupe))), ouvert(mat));
+  m.position.y = y;
+  return m;
+}
+/** Boîte de x0 à x1, y0 à y1, z0 à z1 ; en coupe, tronquée à z = 0 (null si rien ne reste). */
+function boite(x0, x1, y0, y1, z0, z1, mat, coupe) {
+  if (coupe) z1 = Math.min(z1, 0);
+  if (z1 <= z0 + 1e-6) return null;
+  return mesh(new THREE.BoxGeometry(x1 - x0, y1 - y0, z1 - z0), mat, (x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2);
+}
+/** Cylindre plein entre deux points. */
+function barre(r, a, b, mat, seg = 24) {
+  const d = b.clone().sub(a), m = mesh(new THREE.CylinderGeometry(r, r, d.length(), seg), mat);
+  m.position.copy(a).add(b).multiplyScalar(0.5);
+  m.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), d.normalize());
+  return m;
+}
+const ajouter = (p, m) => m && S.add(p, m);
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+
+// ---------- Éléments ----------
+const lunette = S.part("lunette", "Lunette 80/480", {
+  ancre: [XO - 4, RT + 0.35, 0],
+  texte: "Lunette apochromatique de 80 mm de diamètre : ses lentilles ramènent toutes les couleurs au même foyer, sans liseré coloré autour des étoiles. Selon le montage, elle sert de téléobjectif (au foyer), de lunette d'observation devant le téléphone (afocal), de première optique avant l'oculaire (projection), ou de support qui suit le ciel (en parallèle). Elle a assez de tirage pour amener le capteur au foyer, sans obstruction centrale ni collimation à refaire : elle convient à tous ces montages.",
+  chiffres: "D = 80 mm · F = 480 mm · f/6 · pouvoir séparateur ≈ 1,5″ · image de la Lune au foyer : 4,4 mm",
+});
+const porte = S.part("porte", "Porte-oculaire", {
+  ancre: [TB - 1.2, 1.95, 0],
+  texte: "Son tube coulissant porte l'appareil ou l'oculaire et fait la mise au point. Sans renvoi coudé, le foyer se trouve plus loin derrière la lunette : on sort davantage le tube. Il doit tenir le poids d'un reflex, environ 500 g, sans glisser ni basculer.",
+  chiffres: "Coulant 50,8 mm (2″) · course ≈ 80 mm · molette démultipliée 1:10 · vis de blocage",
+});
+const allonge = S.part("allonge", "Allonge 2″", {
+  texte: "Tube vide qui recule l'oculaire. Une lunette est prévue pour un renvoi coudé, qui ajoute 60 à 100 mm au trajet de la lumière. Tout droit, sans renvoi, l'oculaire n'atteint le foyer qu'avec une allonge. Elle se termine par une réduction 50,8 → 31,75 mm qui reçoit l'oculaire ou le tube de projection.",
+  chiffres: "Longueur 60 mm · coulant 50,8 mm · réduction vers 31,75 mm (1¼″)",
+});
+const adaptT = S.part("adaptT", "Adaptateur T 2″", {
+  texte: "Tube coulant de 50,8 mm terminé par un filetage T2. Il prend la place de l'oculaire dans le porte-oculaire et reçoit la bague T. Il existe aussi en 31,75 mm, mais ce tube étroit assombrit les coins d'un capteur APS-C.",
+  chiffres: "Coulant 50,8 mm · filetage T2 (M42 × 0,75) · aucune lentille",
+});
+const bagueT = S.part("bagueT", "Bague T", {
+  texte: "Bague sans optique qui relie le filetage T2 à la baïonnette du boîtier. Elle se choisit selon la marque de l'appareil (ici Canon EF). Bague et boîtier font ensemble 55 mm, du filetage au capteur : c'est le tirage standard du T2.",
+  chiffres: "Bague T Canon EF · 11 mm · 11 + 44 = 55 mm",
+});
+const tubeProj = S.part("tubeProj", "Tube de projection", {
+  texte: "Tube qui loge l'oculaire et reçoit la bague T à l'arrière. Sa longueur fixe la distance entre l'oculaire et le capteur, donc le grandissement : plus le capteur est loin, plus l'image est grande. Certains modèles sont réglables.",
+  chiffres: `Oculaire → capteur : ${D_PROJ} mm · coulant 31,75 mm · filetage T2`,
+});
+const ocu = S.part("oculaire", "Oculaire", {});
+const support = S.part("support", "Support de smartphone", {
+  texte: "Pince qui serre l'oculaire d'un côté et le téléphone de l'autre. Ses réglages centrent l'objectif du téléphone sur la pupille de sortie, à la bonne distance, puis bloquent tout. À la main, l'image tremble et le disque lumineux se décentre sans arrêt.",
+  chiffres: "Pince universelle · réglages haut-bas et gauche-droite · serrage sur oculaire de 30 à 50 mm",
+});
+const tel = S.part("tel", "Smartphone", {
+  texte: "Son petit objectif, réglé sur l'infini, reçoit le faisceau parallèle comme le ferait l'œil et forme l'image sur son capteur. La focale équivalente vaut le grossissement multiplié par la focale de cet objectif. On bloque la mise au point du téléphone sur l'infini et on baisse l'exposition (sinon la Lune sort toute blanche), puis on règle la lunette en regardant l'écran. On déclenche au retardateur pour ne pas faire bouger l'ensemble.",
+  chiffres: "Objectif ≈ 5 mm f/1,8 (≈ 26 mm en équivalent 24 × 36) · capteur ≈ 6,6 × 5,0 mm · 12 Mpx, pixels ≈ 1,6 µm",
+});
+const boitier = S.part("boitier", "Reflex", {});
+const rotule = S.part("rotule", "Rotule", {
+  texte: "Rotule photo vissée sur le collier de la lunette. L'appareil vise dans la même direction que la lunette, ou un peu à côté pour cadrer. Son poids déplace l'équilibre : on règle de nouveau la position du tube et les contrepoids.",
+  chiffres: "Vis 1/4″ · charge ≈ 5 kg · blocage en un seul bouton",
+});
+const objP = S.part("objP", "Objectif photo", {});
+const monture = S.part("monture", "Monture équatoriale", {});
+
+// ---------- Lunette, colliers, queue d'aronde ----------
+function construireLunette(coupe) {
+  S.viderElement(lunette);
+  const lent = objectifLunette("apo", R, XO);
+  for (const l of lent) S.add(lunette, lentille(R, l.xv, l.t, l.sf, l.sb));
+  S.add(lunette, cylindre(RT - 0.03, lent.at(-1).xv - lent.at(-1).t - 0.1, lent[0].xv + 0.1, M.noir(), coupe)); // barillet
+  S.add(lunette, cylindre(RT, TB, XO - 0.25, M.peinture(), coupe));
+  S.add(lunette, cylindre(RT - 0.02, TB, XO - 0.25, M.flocage(), coupe));
+  S.add(lunette, cylindre(RT + 0.2, XO - 0.6, XO + 3.6, M.noir(), coupe));       // pare-buée
+  S.add(lunette, cylindre(RT + 0.19, XO - 0.6, XO + 3.6, M.flocage(), coupe));
+  S.add(lunette, disque(1.75, RT, TB, M.noir(), coupe));                          // fond du tube
+  // colliers : pieds et queue d'aronde tournés vers la tête de la monture, perpendiculaires à l'axe de déclinaison
+  const dessous = new THREE.Group(); dessous.rotation.x = LAT;
+  for (const x of [-1.5, 7]) {
+    S.add(lunette, epais(RT + 0.01, RT + 0.22, x - 0.3, x + 0.3, M.noir(), false));
+    dessous.add(mesh(new THREE.BoxGeometry(0.6, 0.45, 0.9), M.noir(), x, -RT - 0.35, 0));
+    if (x < 0) dessous.add(mesh(new THREE.CylinderGeometry(0.12, 0.12, 0.5, 16), M.alu(), x, RT + 0.42, 0));
+  }
+  dessous.add(mesh(new THREE.BoxGeometry(11.5, 0.35, 2.2), M.alu(), 2.75, -RT - 0.75, 0)); // queue d'aronde
+  S.add(lunette, dessous);
+}
+
+// ---------- Monture équatoriale (schéma : tête, axes, contrepoids, haut du trépied) ----------
+const D_DEC = V(0, Math.cos(LAT), Math.sin(LAT));      // axe de déclinaison (vers le tube)
+const P_AH = V(0, Math.sin(LAT), -Math.cos(LAT));      // axe horaire (vers le pôle nord céleste, nord = −Z)
+const SELLE = V(2.75, 0, 0).addScaledVector(D_DEC, -(RT + 1.1)), TETE = SELLE.clone().addScaledVector(D_DEC, -5);
+{
+  const ah = (k) => TETE.clone().addScaledVector(P_AH, k), dec = (k) => TETE.clone().addScaledVector(D_DEC, k);
+  const selle = S.add(monture, mesh(new THREE.BoxGeometry(5, 0.4, 2.6), M.peinture()));               // selle, serrée sur la queue d'aronde
+  selle.position.copy(SELLE).addScaledVector(D_DEC, 0.12); selle.rotation.x = LAT;
+  S.add(monture, barre(0.8, dec(0.2), dec(4.7), M.peinture(), 40));             // corps de l'axe de déclinaison
+  S.add(monture, barre(1.0, dec(4.7), dec(5.0), M.noir(), 40));
+  S.add(monture, barre(0.95, ah(1.0), ah(-4.4), M.peinture(), 40));             // corps de l'axe horaire
+  S.add(monture, barre(1.0, ah(1.0), ah(1.3), M.noir(), 40));
+  S.add(monture, barre(0.13, dec(-0.5), dec(-9.5), M.alu(), 16));               // barre de contrepoids
+  S.add(monture, barre(1.4, dec(-6.6), dec(-7.8), M.noir(), 40));               // contrepoids
+  const moteur = S.add(monture, mesh(new THREE.BoxGeometry(1.2, 1.2, 1.0), M.noir()));
+  moteur.position.copy(ah(-1.5)).add(V(1.25, 0, 0));
+  const base = ah(-4.4);
+  S.add(monture, mesh(new THREE.BoxGeometry(2.2, 1.6, 2.6), M.peinture(), base.x, base.y - 0.6, base.z));
+  S.add(monture, mesh(new THREE.CylinderGeometry(1.9, 1.9, 0.5, 48), M.noir(), base.x, base.y - 1.65, base.z)); // tête du trépied
+  for (let k = 0; k < 3; k++) {                                                    // pieds
+    const a = k * 2 * Math.PI / 3 + 0.5, haut = V(base.x + Math.cos(a) * 1.4, base.y - 1.9, base.z + Math.sin(a) * 1.4);
+    const bas = V(base.x + Math.cos(a) * 11, base.y - 32, base.z + Math.sin(a) * 11);
+    S.add(monture, barre(0.28, haut, bas, M.alu(), 16));
+  }
+  monture.ancre.copy(ah(-2.6)).add(V(0, 0, 1.3));
+  monture.texte = "Monture mise en station : son axe horaire est parallèle à l'axe de rotation de la Terre, donc incliné sur l'horizon d'un angle égal à la latitude du lieu. Un moteur le fait tourner d'un tour en 23 h 56 min, en sens inverse de la Terre : les étoiles restent immobiles sur le capteur pendant la pose (pour la Lune, qui avance parmi les étoiles, on choisit la vitesse lunaire). Plus la focale est longue, plus ce suivi doit être précis.";
+}
+
+// ---------- Pièces du train (reconstruites à chaque changement) ----------
+const ECRAN_REFLEX = [3.07, 2.05], ECRAN_TEL = [7.1, 3.35];     // écran arrière (unités : 61 × 41 mm, 142 × 67 mm)
+const cvReflex = Object.assign(document.createElement("canvas"), { width: 600, height: 400 });
+const cvTel = Object.assign(document.createElement("canvas"), { width: 1060, height: 500 });
+const texReflex = new THREE.CanvasTexture(cvReflex), texTel = new THREE.CanvasTexture(cvTel);
+texReflex.colorSpace = texTel.colorSpace = THREE.SRGBColorSpace;
+let pos = {};   // positions utiles : capteur, écran, vues
+
+function construirePorte(coupe, xPO) {
+  // embase fixée au tube, tube coulissant sorti jusqu'à xPO, molettes
+  S.add(porte, cylindre(1.75, TB - 0.9, TB + 0.1, M.noir(), coupe));
+  S.add(porte, disque(1.38, 1.75, TB - 0.9, M.noir(), coupe));
+  S.add(porte, cylindre(1.4, xPO, TB + 0.8, M.alu(), coupe));
+  S.add(porte, cylindre(1.37, xPO, TB + 0.8, M.flocage(), coupe));
+  S.add(porte, disque(1.27, 1.44, xPO, M.noir(), coupe));
+  S.add(porte, mesh(new THREE.BoxGeometry(0.7, 0.35, 1.6), M.noir(), TB - 0.45, -1.9, 0));
+  S.add(porte, mesh(new THREE.CylinderGeometry(0.07, 0.07, 3, 12).rotateX(Math.PI / 2), M.alu(), TB - 0.45, -2.0, 0));
+  for (const s of [-1, 1]) S.add(porte, mesh(new THREE.CylinderGeometry(0.4, 0.4, 0.22, 24).rotateX(Math.PI / 2), M.caoutchouc(), TB - 0.45, -2.0, s * 1.35));
+  porte.ancre.set(TB - 1.2, 1.95, 0);
+}
+/** Allonge 2″ dont l'extrémité côté observateur est en e (la réduction 31,75 mm affleure en e). Renvoie la position du bout du porte-oculaire. */
+function construireAllonge(coupe, e) {
+  S.add(allonge, epais(1.27, 1.45, e, e + 3, M.noir(), coupe));
+  S.add(allonge, epais(1.15, 1.27, e + 3, e + 4.4, M.alu(), coupe));        // nez de 50,8 mm dans le porte-oculaire
+  S.add(allonge, epais(0.8, 1.45, e - 0.2, e, M.noir(), coupe));            // réduction 31,75 mm : collerette
+  S.add(allonge, epais(0.8, 0.88, e, e + 1.6, M.alu(), coupe));
+  allonge.ancre.set(e + 1.5, -1.85, 0);
+  return e + 3;
+}
+/** Oculaire dont la lentille mince équivalente est en L. sansCoulant : logé dans le tube de projection. */
+function construireOculaire(coupe, oc, L, sansCoulant = false) {
+  const { av, ep, ar, oe, r } = oc;
+  if (!sansCoulant) {
+    S.add(ocu, epais(0.7, 0.79, L + ep, L + av, M.alu(), coupe));            // coulant 31,75 mm
+    S.add(ocu, epais(0.55, r - 0.04, L + oe, L + ar, M.caoutchouc(), coupe)); // œilleton
+  }
+  S.add(ocu, epais(r - 0.12, r, L + ar, L + ep, M.noir(), coupe));          // corps
+  S.add(ocu, epais(0.7, r + 0.04, L + ep - 0.08, L + ep, M.alu(), coupe));   // épaulement
+  S.add(ocu, lentille(0.62, L + 0.07, 0.14, 0.04, 0.04));
+  S.add(ocu, lentille(0.55, L + ar + 0.12, 0.1, 0.03, 0.02));
+  ocu.ancre.set(L + ar / 2 + ep / 2, r + 0.35, 0);
+}
+/** Reflex : capteur en xs, axe optique à la hauteur yc. Renvoie le centre de l'écran arrière. */
+function construireReflex(coupe, xs, yc) {
+  const p = boitier, xm = xs + 2.2, xf = xm - 0.17, xb = xs - 1.6, hy = yc + 2.0, bas = yc - 2.4, lz = 3.25;
+  S.add(p, epais(1.15, 1.5, xf, xm, M.alu(), coupe, yc));                   // baïonnette EF
+  if (coupe) { // boîtier ouvert : chambre noire, miroir relevé, capteur
+    const hc = yc + 1.12, bc = yc - 1.12;
+    ajouter(p, boite(xb, xf, hc, hy, -lz, 0, M.noir(), false));
+    ajouter(p, boite(xb, xf, bas, bc, -lz, 0, M.noir(), false));
+    ajouter(p, boite(xb, xs - 0.04, bc, hc, -lz, 0, M.noir(), false));
+    ajouter(p, boite(xs - 0.04, xf, bc, hc, -lz, -1.5, M.flocage(), false)).material.side = THREE.DoubleSide;
+    ajouter(p, boite(xs + 0.25, xf - 0.25, hc - 0.06, hc - 0.02, -0.75, 0, M.miroir(), false)); // miroir relevé pendant la pose
+  } else ajouter(p, boite(xb, xf, bas, hy, -lz, lz, M.noir(), false));
+  ajouter(p, boite(xs - 0.1, xs + 1.85, hy, hy + 0.95, -1.2, 1.2, M.noir(), coupe));       // prisme et viseur
+  ajouter(p, boite(xf - 0.05, xf + 0.7, bas, hy - 0.35, lz - 1.3, lz + 0.15, M.caoutchouc(), coupe)); // poignée
+  ajouter(p, boite(xs + 0.6, xs + 1.6, hy, hy + 0.25, 1.5, 2.6, M.noir(), coupe));          // déclencheur, molette
+  const capteur = S.add(p, mesh(new THREE.BoxGeometry(0.02, REFLEX.h / U, REFLEX.w / U), M.noir(), xs, yc, 0));
+  capteur.material.color.set(0x1d2740);
+  // écran arrière, tourné vers l'observateur (−X)
+  const ec = V(xb - 0.006, yc + 0.15, coupe ? -ECRAN_REFLEX[0] / 2 - 0.1 : -0.45);
+  const ecran = S.add(p, mesh(new THREE.PlaneGeometry(...ECRAN_REFLEX).rotateY(-Math.PI / 2),
+    new THREE.MeshBasicMaterial({ map: texReflex, toneMapped: false }), ec.x, ec.y, ec.z));
+  ecran.material.color.set(0xffffff);
+  p.ancre.set(xs + 0.9, hy + 1.3, 0);
+  return ec;
+}
+function construireBagueT(coupe, xs, yc = 0) {
+  S.add(bagueT, epais(1.1, 1.5, xs + 2.2, xs + 2.75, M.noir(), coupe, yc));
+  S.add(bagueT, epais(1.1, 1.56, xs + 2.2, xs + 2.3, M.alu(), coupe, yc));
+  bagueT.ancre.set(xs + 2.47, yc - 1.95, 0);
+}
+
+function construireTrain() {
+  const coupe = S.state.coupe;
+  for (const p of [porte, allonge, adaptT, bagueT, tubeProj, ocu, support, tel, boitier, rotule, objP]) S.viderElement(p);
+  pos = { yc: 0 };
+  let xPO;
+  if (montage === "foyer") {
+    const xs = XF;
+    construireBagueT(coupe, xs);
+    S.add(adaptT, epais(1.05, 1.5, xs + 2.75, xs + 3.0, M.alu(), coupe));     // collerette T2
+    S.add(adaptT, epais(1.15, 1.27, xs + 3.0, xs + 5.4, M.alu(), coupe));     // coulant 50,8 mm
+    adaptT.ancre.set(xs + 3.2, -1.85, 0);
+    xPO = xs + 3.0;
+    pos.ecran = construireReflex(coupe, xs, 0);
+    pos.xs = xs;
+  } else if (montage === "afocal") {
+    const oc = OCULAIRES[oculaire], L = XF - oc.f / U, s = L + oc.ep;
+    xPO = construireAllonge(coupe, s + 0.2);
+    construireOculaire(coupe, oc, L);
+    // smartphone : objectif sur la pupille de sortie, téléphone tenu à l'horizontale
+    const xP = L - (oc.f + oc.f * oc.f / F0) / U, yT = -1.0, zT = -2.9, eT = 0.4;
+    pos.xP = xP;
+    const corps = S.add(tel, mesh(new THREE.BoxGeometry(eT, 3.6, 7.5), M.noir(), xP - 0.02 - eT / 2, yT, zT));
+    corps.material.color.set(0x2b3038);
+    S.add(tel, plein(0.22, xP - 0.06, xP, M.noir()));                         // bloc photo
+    S.add(tel, lentille(0.12, xP + 0.005, 0.05, 0.015, 0.015));
+    const capt = S.add(tel, mesh(new THREE.BoxGeometry(0.01, TEL.h / U, TEL.w / U), M.noir(), xP - TEL.f / U, 0, 0));
+    capt.material.color.set(0x1d2740);
+    const ec = V(xP - 0.02 - eT - 0.006, yT, zT);
+    S.add(tel, mesh(new THREE.PlaneGeometry(...ECRAN_TEL).rotateY(-Math.PI / 2), new THREE.MeshBasicMaterial({ map: texTel, toneMapped: false }), ec.x, ec.y, ec.z));
+    pos.ecran = ec;
+    tel.ancre.set(xP - 0.2, yT + 2.25, zT - 2.2);
+    // support : plaque percée contre le dos du téléphone, mâchoires, pince sur l'oculaire
+    const forme = new THREE.Shape();
+    forme.moveTo(-1.0, -2.05); forme.lineTo(5.0, -2.05); forme.lineTo(5.0, 0.95); forme.lineTo(-1.0, 0.95); forme.closePath();
+    const trou = new THREE.Path(); trou.absarc(0, 0, oc.r + 0.12, 0, 2 * Math.PI, true); forme.holes.push(trou);
+    const plaque = new THREE.ExtrudeGeometry(forme, { depth: 0.1, bevelEnabled: false, curveSegments: 32 }).rotateY(Math.PI / 2);
+    S.add(support, mesh(plaque, M.noir(), xP + 0.0, 0, 0)).material.side = THREE.DoubleSide;
+    for (const [y0, y1] of [[yT + 1.8, yT + 2.1], [yT - 2.1, yT - 1.8]]) ajouter(support, boite(xP - 0.55, xP + 0.1, y0, y1, zT - 0.9, zT + 0.9, M.noir(), false));
+    const xc = L + oc.ar + 0.45;
+    S.add(support, epais(oc.r, oc.r + 0.14, xc - 0.25, xc + 0.25, M.alu(), false));
+    ajouter(support, boite(xc - 0.12, xc + 0.12, -2.3, -oc.r - 0.05, -0.12, 0.12, M.alu(), false));
+    ajouter(support, boite(xP + 0.05, xc + 0.12, -2.45, -2.25, -0.3, 0.3, M.alu(), false));
+    support.ancre.set(xc, -2.55, 0.3);
+  } else if (montage === "projection") {
+    const oc = OCULAIRES[oculaire], L = XF - g.u / U, xs = L - D_PROJ / U, s = L + oc.ep + 0.3;
+    xPO = construireAllonge(coupe, s + 0.2);
+    construireOculaire(coupe, oc, L, true);
+    S.add(tubeProj, epais(oc.r + 0.02, oc.r + 0.12, xs + 2.75, s, M.noir(), coupe));
+    S.add(tubeProj, epais(oc.r + 0.02, 1.15, s - 0.08, s, M.noir(), coupe));
+    S.add(tubeProj, epais(0.7, 0.79, s, s + 1.4, M.alu(), coupe));             // coulant 31,75 mm
+    S.add(tubeProj, epais(oc.r + 0.02, 1.45, xs + 2.75, xs + 2.95, M.alu(), coupe)); // filetage T2
+    tubeProj.ancre.set((xs + 2.75 + s) / 2, -1.6, 0);
+    construireBagueT(coupe, xs);
+    pos.ecran = construireReflex(coupe, xs, 0);
+    pos.xs = xs; pos.L = L;
+  } else {
+    // la lunette garde un oculaire réticulé pour contrôler le suivi
+    const L = XF - RETICULE.f / U;
+    xPO = construireAllonge(coupe, L + RETICULE.ep + 0.2);
+    construireOculaire(coupe, RETICULE, L);
+    // rotule sur le collier avant, appareil et objectif photo au-dessus
+    const o = OBJECTIFS[objectifPhoto], xr = 7, y0 = RT + 0.22, yc = y0 + 1.7 + 2.4, xs = 6.4;
+    S.add(rotule, mesh(new THREE.CylinderGeometry(0.55, 0.6, 0.55, 32), M.noir(), xr, y0 + 0.27, 0));
+    S.add(rotule, mesh(new THREE.SphereGeometry(0.48, 32, 16), M.alu(), xr, y0 + 0.85, 0));
+    S.add(rotule, mesh(new THREE.CylinderGeometry(0.25, 0.25, 0.4, 24), M.noir(), xr, y0 + 1.35, 0));
+    S.add(rotule, mesh(new THREE.BoxGeometry(1.8, 0.15, 1.6), M.noir(), xr, y0 + 1.62, 0));
+    S.add(rotule, mesh(new THREE.CylinderGeometry(0.1, 0.1, 0.9, 12).rotateX(Math.PI / 2), M.alu(), xr, y0 + 0.85, 0.85));
+    rotule.ancre.set(xr + 0.8, y0 + 0.9, 0.6);
+    pos.ecran = construireReflex(coupe, xs, yc);
+    // objectif : corps, bague de mise au point, lentille frontale
+    const xm = xs + 2.2, xa = xm + o.long;
+    S.add(objP, cylindre(1.18, xm, xm + 0.4, M.alu(), coupe, yc));
+    if (objectifPhoto === 14) {
+      S.add(objP, cylindre(1.4, xm + 0.4, xa - 1.6, M.noir(), coupe, yc));
+      S.add(objP, epais(1.4, o.r, xa - 1.6, xa - 1.3, M.noir(), coupe, yc));
+      S.add(objP, cylindre(o.r, xa - 1.3, xa, M.noir(), coupe, yc));
+      S.add(objP, mesh(new THREE.SphereGeometry(1.55, 32, 16, 0, Math.PI * 2, 0, 0.75).rotateZ(-Math.PI / 2), M.lentille(), xa - 1.5, yc, 0));
+    } else {
+      S.add(objP, cylindre(o.r, xm + 0.4, xa, M.noir(), coupe, yc));
+      S.add(objP, lentille(o.r - 0.1, xa - 0.08, 0.22, 0.08, 0.05)).position.y = yc;
+    }
+    S.add(objP, cylindre(o.r + 0.04, xm + 0.6 + o.long * 0.3, xm + 0.6 + o.long * 0.55, M.caoutchouc(), coupe, yc)); // bague de mise au point
+    S.add(objP, disque(objectifPhoto === 14 ? 1.06 : o.r - 0.22, o.r, xa, M.noir(), coupe, yc));
+    objP.ancre.set(xa - o.long / 2, yc + o.r + 0.35, 0);
+    objP.nom = o.nom;
+    pos.xs = xs; pos.yc = yc; pos.xFront = xa; pos.xRear = xm + 0.3;
+  }
+  construirePorte(coupe, xPO);
+  textesMontage();
+  for (const p of [ocu, boitier, objP]) p.etiquette.el.textContent = p.nom;
+  for (const p of S.parts) p.group.visible = p.group.children.length > 0;
+  if (S.state.selected && !S.parts.find((p) => p.id === S.state.selected)?.group.visible) S.select(null);
+}
+
+// ---------- Textes des pièces qui changent avec le montage ----------
+function textesMontage() {
+  const oc = montage === "parallele" ? RETICULE : OCULAIRES[oculaire];
+  if (montage === "afocal") {
+    ocu.nom = `Oculaire de ${oc.f} mm`;
+    const recul = oc.f * (1 + oc.f / F0) + oc.ar * U;   // de la lentille d'œil à la pupille de sortie (mm)
+    ocu.texte = `Il grossit l'image formée au foyer de la lunette et renvoie un faisceau parallèle, comme pour l'œil. Tout ce faisceau sort par un petit disque lumineux, la pupille de sortie, environ ${v(recul, 0)} mm derrière la dernière lentille : c'est là qu'on place l'objectif du téléphone. ${g.pupille > TEL.ouv
+      ? `Cette pupille (${v(g.pupille, 1)} mm) est plus large que l'ouverture du téléphone (${v(TEL.ouv)} mm) : le bord du faisceau est perdu, comme si la lunette ne faisait que ${ent(TEL.ouv * g.G)} mm.`
+      : `Cette pupille (${v(g.pupille, 1)} mm) entre en entier dans l'objectif du téléphone : rien n'est perdu.`}`;
+    ocu.chiffres = `${F0} ÷ ${oc.f} = grossissement ${v(g.G)} · champ apparent ${CHAMP_APP}° → champ réel ${v(g.champReel, 1)}° · pupille de sortie ${v(g.pupille, 1)} mm · ouverture du téléphone ≈ ${v(TEL.ouv)} mm de diamètre`;
+  } else if (montage === "projection") {
+    ocu.nom = `Oculaire de ${oc.f} mm`;
+    ocu.texte = `Placé un peu plus loin du foyer que pour l'observation (${v(g.u, 1)} mm au lieu de ${oc.f} mm), il ne renvoie plus un faisceau parallèle : il projette une image réelle et agrandie sur le capteur. Plus sa focale est courte et le capteur loin, plus l'image est grande.`;
+    ocu.chiffres = `Grandissement = distance oculaire–capteur ÷ focale de l'oculaire − 1 = ${D_PROJ} ÷ ${oc.f} − 1 = ${v(g.m, 1)}`;
+  } else {
+    ocu.nom = "Oculaire réticulé";
+    ocu.texte = "Oculaire muni d'une croix éclairée. Pendant une longue pose, on garde une étoile sur la croix et on corrige à la raquette dès qu'elle s'écarte. Une caméra d'autoguidage peut faire ce travail à notre place.";
+    ocu.chiffres = `Focale 12,5 mm · grossissement ${v(F0 / 12.5, 0)} · réticule éclairé par une diode rouge`;
+  }
+  const capteurTxt = `Canon EOS 2000D · capteur APS-C ${v(REFLEX.w)} × ${v(REFLEX.h)} mm · 6 000 × 4 000 pixels de ${v(REFLEX.pix, 2)} µm`;
+  if (montage === "parallele") {
+    boitier.nom = "Reflex";
+    boitier.texte = "Appareil photo équipé de son propre objectif. C'est lui qui photographie le ciel ; la lunette le porte et sert de viseur. La monture le fait tourner avec le ciel : on peut poser plusieurs minutes sans filé d'étoiles.";
+    boitier.chiffres = capteurTxt;
+    const o = g.obj;
+    objP.texte = `Il forme l'image à la place de la lunette. Sa focale fixe le champ photographié. Très lumineux (f/${v(o.N)}), il enregistre en quelques minutes ${o.cibles}.`;
+    objP.chiffres = `Focale ${o.f} mm · f/${v(o.N)} · champ ${angle2(...g.champ)} sur capteur APS-C · ${v(g.ech, 1)}″ par pixel`;
+  } else {
+    boitier.nom = "Reflex sans objectif";
+    boitier.texte = montage === "foyer"
+      ? "Boîtier reflex dont on a retiré l'objectif : la lunette devient son téléobjectif. Le capteur se place exactement au foyer de l'objectif de la lunette. On déclenche avec une télécommande ou le retardateur, miroir relevé quelques secondes avant (ou en visée sur l'écran), pour ne pas faire vibrer l'ensemble."
+      : "Le même boîtier, sans objectif, vissé derrière le tube de projection. À cette focale, la moindre vibration se voit : on relève le miroir quelques secondes avant (ou on vise sur l'écran) et on déclenche avec une télécommande.";
+    boitier.chiffres = `${capteurTxt} · tirage EF 44 mm (de la baïonnette au capteur)`;
+  }
+  monture.chiffres = montage === "afocal" ? "Type EQ5 · suivi motorisé sur l'axe horaire · poses de 1/1000 s à 1 s avec le téléphone"
+    : `Type EQ5 · un pixel du capteur = ${v(g.ech, g.ech < 10 ? 2 : 1)}″ : c'est l'erreur de suivi à ne pas dépasser`;
+}
+
+// ---------- Trajet de la lumière : faisceau du centre de la Lune (6 rayons) et de son bord supérieur (2 rayons) ----------
+const lum = faisceau(0.55, 0.22, 64);
+S.scene.add(lum.group);
+const pointImage = halo(COULEURS.corail, 0.35), pointFoyer = halo(COULEURS.ambre, 0.3);
+lum.group.add(pointImage, pointFoyer);
+const BORD = LUNE / 2 * Math.PI / 180;                // demi-diamètre de la Lune (rad)
+function poserRayons() {
+  const trajets = [], k = RAYON_FAISCEAU;
+  const faisceaux = [[0, [[1, 0], [-1, 0], [0, 1], [0, -1], [0.7, 0.7], [-0.7, -0.7]]], [BORD, [[1, 0], [-1, 0]]]];
+  pointFoyer.visible = false;
+  for (const [t, entrees] of faisceaux) {
+    if (montage === "parallele") {
+      const o = g.obj, hF = k * o.f / o.N / 2 / U, hR = k * (pos.xRear - pos.xs) / (2 * o.N);
+      const I = V(pos.xs, pos.yc - o.f / U * t, 0);   // image renversée par l'objectif
+      for (const [a, b] of entrees) {
+        const Fr = V(pos.xFront, pos.yc + a * hF, b * hF), A = Fr.clone().add(V(9, 9 * t, 0));
+        trajets.push({ pts: [A, Fr, V(pos.xRear, pos.yc + a * hR, b * hR), I], cols: [SEG[0], SEG[1], SEG[2]] });
+      }
+      continue;
+    }
+    const P0 = V(XF, -F0 / U * t, 0);                 // image donnée par l'objectif de la lunette
+    for (const [a, b] of entrees) {
+      const C = V(XO, a * k * R, b * k * R), A = C.clone().add(V(9, 9 * t, 0));
+      const surPlan = (x) => C.clone().lerp(P0, (x - XO) / (XF - XO));
+      if (montage === "foyer") trajets.push({ pts: [A, C, P0], cols: [SEG[0], SEG[1]] });
+      else if (montage === "afocal") {
+        // à la sortie de l'oculaire, les rayons d'un même point sont parallèles à la droite image → centre de l'oculaire
+        const L = XF - g.oc.f / U, Q = surPlan(L), pente = -P0.y / (L - XF);
+        const P = V(pos.xP, Q.y + pente * (pos.xP - L), Q.z);
+        const Ip = V(pos.xP - TEL.f / U, -pente * TEL.f / U, 0);
+        trajets.push({ pts: [A, C, Q, P, Ip], cols: [SEG[0], SEG[1], SEG[2], SEG[3]] });
+      } else {
+        const I2 = V(pos.xs, -P0.y * D_PROJ / g.u, 0);  // deuxième image, agrandie et retournée
+        trajets.push({ pts: [A, C, surPlan(pos.L), I2], cols: [SEG[0], SEG[1], SEG[2]] });
+      }
+    }
+  }
+  if (montage === "parallele") pointImage.position.set(pos.xs + 0.02, pos.yc, 0);
+  else {
+    pointImage.position.copy(montage === "afocal" ? V(pos.xP - TEL.f / U - 0.01, 0, 0) : V(pos.xs + 0.02, 0, 0));
+    if (montage !== "foyer") { pointFoyer.visible = true; pointFoyer.position.set(XF, 0, 0); }
+  }
+  pointImage.scale.setScalar(montage === "afocal" ? 0.15 : 0.35);
+  lum.poser(trajets);
+}
+const lumiereVisible = () => S.state.lumiere;
+S.label("Lumière de la Lune", () => montage === "parallele" ? V(pos.xFront + 6, pos.yc + 1.5, 0) : V(XO + 6, R + 0.9, 0), { lumiere: true, visible: lumiereVisible });
+S.label("Foyer de la lunette", () => V(XF, -0.55, 0), { lumiere: true, visible: () => lumiereVisible() && S.state.coupe && (montage === "afocal" || montage === "projection") });
+S.label("Pupille de sortie", () => V(pos.xP + 0.1, 0.55, 0), { lumiere: true, visible: () => lumiereVisible() && montage === "afocal" });
+S.label("Image sur le capteur", () => V(pos.xs, (pos.yc || 0) - 0.95, 0), { lumiere: true, visible: () => lumiereVisible() && montage !== "afocal" && S.state.coupe });
+
+// ---------- La Lune, au loin dans la direction visée ----------
+{
+  const tex = new THREE.CanvasTexture(textures.faceLune()); tex.colorSpace = THREE.SRGBColorSpace;
+  const lune = mesh(new THREE.CircleGeometry(3.2, 64).rotateY(-Math.PI / 2), new THREE.MeshBasicMaterial({ map: tex, transparent: true, toneMapped: false, depthWrite: false }), 105, 3, 0);
+  S.scene.add(lune);
+}
+
+// ---------- Image obtenue : encart et écran de l'appareil ----------
+/** Dessine l'image du capteur (w × h px) : Lune à l'échelle, cercle de l'oculaire en afocal, champ du foyer en parallèle. */
+function dessinerImage(ctx, x0, y0, w, h) {
+  const k = w / g.cap.w, cx = x0 + w / 2, cy = y0 + h / 2;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(x0, y0, w, h); ctx.clip();
+  ctx.fillStyle = montage === "afocal" ? "#000" : "#03060c"; ctx.fillRect(x0, y0, w, h);
+  if (montage === "afocal") { // ciel vu dans le champ de l'oculaire, un peu éclairé par la Lune
+    ctx.fillStyle = "#0b1422"; ctx.beginPath(); ctx.arc(cx, cy, g.cercle / 2 * k, 0, 2 * Math.PI); ctx.fill();
+  }
+  const dl = g.dLune * k;
+  ctx.save();
+  ctx.translate(cx, cy);
+  if (g.inverse) ctx.rotate(Math.PI);
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(textures.faceLune(), -dl / 2, -dl / 2, dl, dl);
+  ctx.restore();
+  if (montage === "afocal") { // tout ce qui sort du diaphragme de champ de l'oculaire reste noir
+    const rc = g.cercle / 2 * k;
+    ctx.fillStyle = "#000";
+    ctx.beginPath(); ctx.rect(x0, y0, w, h); ctx.arc(cx, cy, rc, 0, 2 * Math.PI, true); ctx.fill("evenodd");
+    const dg = ctx.createRadialGradient(cx, cy, rc * 0.82, cx, cy, rc);
+    dg.addColorStop(0, "rgba(0,0,0,0)"); dg.addColorStop(1, "rgba(0,0,0,0.75)");
+    ctx.fillStyle = dg; ctx.beginPath(); ctx.arc(cx, cy, rc, 0, 2 * Math.PI); ctx.fill();
+  }
+  if (montage === "parallele") { // champ de la lunette au foyer, sur le même capteur
+    const wp = w * g.F / F0, hp = h * g.F / F0;
+    ctx.setLineDash([Math.max(3, w / 90), Math.max(3, w / 90)]); ctx.lineWidth = Math.max(1, w / 260);
+    ctx.strokeStyle = "rgba(255,200,97,0.85)";
+    ctx.strokeRect(cx - wp / 2, cy - hp / 2, wp, hp);
+    ctx.setLineDash([]);
+  }
+  ctx.restore();
+}
+function dessinerEcrans() {
+  // reflex : écran 3:2 entièrement occupé par l'image
+  let ctx = cvReflex.getContext("2d");
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, cvReflex.width, cvReflex.height);
+  if (montage !== "afocal") dessinerImage(ctx, 0, 0, cvReflex.width, cvReflex.height);
+  texReflex.needsUpdate = true;
+  // téléphone tenu à l'horizontale : image 4:3 au centre, bouton de déclenchement à droite
+  ctx = cvTel.getContext("2d");
+  const W = cvTel.width, H = cvTel.height;
+  ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
+  if (montage === "afocal") {
+    const hi = H, wi = hi * TEL.w / TEL.h;
+    dessinerImage(ctx, (W - wi) / 2, 0, wi, hi);
+    ctx.strokeStyle = "rgba(255,255,255,0.9)"; ctx.lineWidth = 6;
+    ctx.beginPath(); ctx.arc(W - 75, H / 2, 38, 0, 2 * Math.PI); ctx.stroke();
+    ctx.fillStyle = "rgba(255,255,255,0.9)"; ctx.beginPath(); ctx.arc(W - 75, H / 2, 29, 0, 2 * Math.PI); ctx.fill();
+    ctx.font = "26px Arial"; ctx.textAlign = "center"; ctx.fillStyle = "#ffc861";
+    ctx.fillText("PHOTO", W - 75, H / 2 - 70);
+  }
+  texTel.needsUpdate = true;
+}
+function dessinerEncart() {
+  const ap = S.apercu, canvas = ap.canvas, W = canvas.clientWidth;
+  if (W) {
+    const dpr = Math.min(devicePixelRatio, 2), H = Math.round(W * g.cap.h / g.cap.w), lab = 20;
+    if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round((H + lab) * dpr)) {
+      canvas.width = Math.round(W * dpr); canvas.height = Math.round((H + lab) * dpr); canvas.style.height = H + lab + "px";
+    }
+    const ctx = canvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, W, H + lab);
+    dessinerImage(ctx, 0, 0, W, H);
+    ctx.strokeStyle = "rgba(255,255,255,0.35)"; ctx.lineWidth = 1; ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+    ctx.font = "11.5px Arial"; ctx.fillStyle = "#c4d0e0"; ctx.textAlign = "left";
+    const lib = montage === "afocal" ? `Capteur du téléphone · ${v(TEL.w)} × ${v(TEL.h)} mm` : `Capteur APS-C · ${v(REFLEX.w)} × ${v(REFLEX.h)} mm`;
+    const court = montage === "afocal" ? "Téléphone" : "APS-C";
+    ctx.fillText(ctx.measureText(lib).width < W ? lib : court, 0, H + 14);
+  }
+  // légende
+  const champ = montage === "afocal" ? `de ${v(g.champReel, 1)}° (disque limité par l'oculaire)` : angle2(...g.champ);
+  let occupe;
+  if (montage === "afocal") occupe = `La Lune occupe ${pct(g.dLune / g.cercle)} du diamètre du disque lumineux. Autour, le noir est le bord du champ de l'oculaire.`;
+  else if (g.dLune > g.cap.w) occupe = `La Lune (${v(g.dLune, 0)} mm) déborde du capteur : on n'en photographie qu'une partie.`;
+  else occupe = `La Lune occupe ${pct(g.dLune / g.cap.h)} de la hauteur de l'image.`;
+  const sens = g.inverse ? "Image tournée de 180°, comme dans l'oculaire : le sud est en haut." : "Image à l'endroit, comme à l'œil nu : le nord est en haut.";
+  const pointilles = montage === "parallele" ? `<p>En pointillés : ce que cadre le même capteur au foyer de la lunette.</p>` : "";
+  const fd = g.N ? ` · f/${v(g.N, 1)}` : "";
+  ap.legende.innerHTML = `<h2>${montage === "afocal" ? "Focale équivalente" : "Focale"} ${ent(g.F)} mm${fd}</h2>
+    <p>${occupe} Son image mesure ${v(g.dLune, g.dLune < 1 ? 2 : 1)} mm, soit ${ent(g.lunePx)} pixels.</p>
+    <p>${sens}</p>${pointilles}
+    <p class="spec">Champ ${champ} · ${v(g.ech, g.ech < 1 ? 2 : 1)}″ par pixel (angle de ciel vu par un pixel)${montage === "foyer" || montage === "projection" ? ` · Jupiter (45″) : ${ent(g.jupPx)} pixels` : ""}</p>`;
+}
+
+// ---------- Fiche de vue d'ensemble ----------
+const voir = (href, titre) => `<a class="voir" href="../${href}/">${titre}</a>`;
+function introMontage() {
+  const dl = v(g.dLune, g.dLune < 1 ? 2 : 1);
+  if (montage === "foyer") return `
+    <div class="eyebrow">Montage au foyer</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La lumière de la Lune arrive en rayons parallèles et entre dans la lunette." },
+      { couleur: SEG[1], texte: `L'objectif la fait converger. À ${F0} mm de lui, il forme une image de la Lune de ${dl} mm : c'est son foyer.` },
+      { couleur: SEG[3], texte: "Le capteur du boîtier, sans objectif, est placé exactement à ce foyer. La lunette devient un téléobjectif de 480 mm ouvert à f/6." },
+    ])}
+    <p><strong>Avantages.</strong> Aucune optique ajoutée : l'image est la plus nette et la plus lumineuse que donne la lunette. Le montage est simple et solide.</p>
+    <p><strong>Limites.</strong> La focale est fixe. Sans aplanisseur de champ (une lentille qui rend le plan de netteté bien plat), les étoiles des coins s'allongent. En pose longue, le suivi doit être précis à ${v(g.ech, 1)}″ près, d'où l'autoguidage : ${voir("guidage", "L'autoguidage")}.</p>
+    <p><strong>Cibles.</strong> La Lune entière, le Soleil avec un filtre solaire certifié fixé devant l'objectif, les amas et nébuleuses brillants (Pléiades, M42), les comètes.</p>
+    <p class="spec">Focale ${F0} mm · f/6 · champ ${angle2(...g.champ)} · ${v(g.ech, 2)}″ par pixel</p>
+    <p>Pour régler la distance au capteur avec un réducteur ou des filtres : ${voir("trajet-photo", "Trajet optique d'une photo")}. Avant de viser le Soleil : ${voir("soleil-securite", "Observer le Soleil sans danger")}.</p>`;
+  if (montage === "afocal") return `
+    <div class="eyebrow">Montage afocal</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La lumière de la Lune entre dans la lunette." },
+      { couleur: SEG[1], texte: "L'objectif forme l'image de la Lune à son foyer, comme pour l'observation." },
+      { couleur: SEG[2], texte: `L'oculaire de ${g.oc.f} mm la grossit ${v(g.G)} fois et renvoie un faisceau parallèle. Ce faisceau sort par la pupille de sortie, un disque de ${v(g.pupille, 1)} mm.` },
+      { couleur: SEG[3], texte: "L'objectif du téléphone, posé sur cette pupille, fait converger le faisceau sur son capteur, comme le cristallin de l'œil sur la rétine." },
+    ])}
+    <p><strong>Avantages.</strong> Un simple téléphone et un support suffisent. On voit l'image tout de suite et on la partage aussitôt.</p>
+    <p><strong>Limites.</strong> Le centrage est délicat : décalé d'un millimètre, le disque lumineux se coupe. Le bord de l'oculaire laisse un cercle noir. Petit capteur, poses courtes : pas de ciel profond.</p>
+    <p><strong>Cibles.</strong> La Lune, le Soleil avec un filtre solaire certifié fixé devant l'objectif, les planètes brillantes (Jupiter et ses satellites, Saturne) avec un oculaire de courte focale (10 mm).</p>
+    <p class="spec">Focale équivalente = grossissement × focale du téléphone = ${v(g.G)} × ${TEL.f} = ${ent(g.F)} mm · même cadrage qu'un ${ent(Math.round(g.F * 43.3 / Math.hypot(TEL.w, TEL.h) / 10) * 10)} mm sur un appareil plein format (24 × 36)</p>
+    <p>Choix de l'oculaire et pupille de sortie : ${voir("oculaires", "Les oculaires")}. Avant de viser le Soleil : ${voir("soleil-securite", "Observer le Soleil sans danger")}.</p>`;
+  if (montage === "projection") return `
+    <div class="eyebrow">Projection oculaire</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La lumière de la Lune entre dans la lunette." },
+      { couleur: SEG[1], texte: "L'objectif forme une première image de la Lune à son foyer." },
+      { couleur: SEG[2], texte: `L'oculaire de ${g.oc.f} mm, placé à ${v(g.u, 1)} mm de cette image, en projette une deuxième, agrandie ${v(g.m, 1)} fois, sur le capteur ${D_PROJ} mm derrière lui.` },
+    ])}
+    <p><strong>Avantages.</strong> Une très longue focale avec un oculaire ordinaire : les cratères et les planètes deviennent grands sur le capteur.</p>
+    <p><strong>Limites.</strong> À f/${v(g.N, 0)}, l'image est ${ent((g.N * D0 / F0) ** 2)} fois moins lumineuse qu'au foyer : poses plus longues, sensibles aux vibrations et à la turbulence. L'oculaire n'est pas conçu pour projeter : les bords sont flous. Aujourd'hui, une Barlow fait le même travail plus simplement.</p>
+    <p><strong>Cibles.</strong> Les cratères de la Lune, les planètes (Jupiter, Saturne, Mars à l'opposition).</p>
+    <p class="spec">Focale résultante = ${F0} × (${D_PROJ} ÷ ${g.oc.f} − 1) = ${ent(g.F)} mm · f/${v(g.N, 1)} · champ ${angle2(...g.champ)}</p>
+    <p>Pour allonger la focale avec une Barlow : ${voir("barlow-reducteur", "Barlow et réducteur de focale")} et ${voir("imagerie-planetaire", "Imagerie planétaire")}.</p>`;
+  const o = g.obj;
+  return `
+    <div class="eyebrow">Montage en parallèle</div>
+    ${legende([
+      { couleur: SEG[0], texte: "La lumière de la Lune entre directement dans l'objectif de l'appareil photo, pas dans la lunette." },
+      { couleur: SEG[1], texte: `Les lentilles de l'objectif de ${o.f} mm la font converger.` },
+      { couleur: SEG[2], texte: `L'image se forme sur le capteur : la Lune n'y mesure que ${dl} mm.` },
+    ])}
+    <p>L'appareil est fixé sur la lunette, qui sert à le porter, à viser et à contrôler le suivi. La monture équatoriale fait tourner l'ensemble avec le ciel : on pose plusieurs minutes sans filé d'étoiles.</p>
+    <p><strong>Avantages.</strong> Grand champ, objectifs que l'on a déjà, suivi peu exigeant : un pixel vaut ${v(g.ech, 0)}″, soit une erreur de suivi tolérée ${ent(F0 / g.F)} fois plus grande qu'au foyer de la lunette.</p>
+    <p><strong>Limites.</strong> La Lune et les planètes sont minuscules. L'appareil déplace l'équilibre de la monture.</p>
+    <p><strong>Cibles.</strong> Au ${o.f} mm : ${o.cibles}.</p>
+    <p class="spec">Focale ${o.f} mm · f/${v(o.N, 1)} · champ ${angle2(...g.champ)} · ${v(g.ech, 1)}″ par pixel</p>
+    <p>Sans monture, sur un simple trépied : ${voir("file-etoiles", "Filé d'étoiles")}.</p>`;
+}
+
+// ---------- Vues qui suivent le montage ----------
+function vueProfil() {
+  if (montage === "afocal") { const x = pos.xP + 1.6; return { pos: [x, 1.2, 13], cible: [x, -0.6, 0] }; }
+  if (montage === "parallele") { const x = pos.xs + 3; return { pos: [x, 4.5, 30], cible: [x, 3.2, 0] }; }
+  const x = pos.xs + 3.2;
+  return { pos: [x, 0.4, 15], cible: [x, 0, 0] };
+}
+function vueEcran() {
+  // recul calculé pour que tout l'écran tienne dans la vue, et décalé pour ne pas passer sous l'encart sur ordinateur
+  const e = pos.ecran, larg = montage === "afocal" ? ECRAN_TEL[0] : ECRAN_REFLEX[0], t = Math.tan(15 * Math.PI / 180);
+  const mob = innerWidth < 760, asp = mob ? innerWidth / (innerHeight * 1.4) : innerWidth / innerHeight;
+  const d = Math.max(montage === "afocal" ? 17 : 10.5, larg * 0.6 / (t * asp)), dz = mob ? 0 : larg * 0.35;
+  return { pos: [e.x - d, e.y + 0.35, e.z + 0.5 + dz], cible: [e.x, e.y, e.z + dz] };
+}
+
+// ---------- Mise à jour ----------
+function maj() {
+  calculer();
+  construireTrain();
+  poserRayons();
+  dessinerEcrans();
+  dessinerEncart();
+  for (const k in MONTAGES) document.getElementById("r-m-" + k).setAttribute("aria-pressed", String(k === montage));
+  for (const f in OCULAIRES) {
+    const b = document.getElementById("r-oc-" + f);
+    b.setAttribute("aria-pressed", String(+f === oculaire));
+    b.disabled = montage !== "afocal" && montage !== "projection";
+  }
+  for (const f in OBJECTIFS) {
+    const b = document.getElementById("r-ob-" + f);
+    b.setAttribute("aria-pressed", String(+f === objectifPhoto));
+    b.disabled = montage !== "parallele";
+  }
+  sousTitre.textContent = {
+    foyer: "Exemple : lunette 80/480 · f/6 · reflex APS-C",
+    afocal: `Exemple : lunette 80/480 · ${titreOculaire()} · smartphone`,
+    projection: `Exemple : lunette 80/480 · ${titreOculaire()} · reflex APS-C`,
+    parallele: `Exemple : reflex APS-C · objectif de ${objectifPhoto} mm sur la lunette 80/480`,
+  }[montage];
+  S.refreshInfo();
+}
+// la vue « Profil » ou « Image obtenue » suit le montage choisi
+let vueCourante = "iso";
+document.querySelectorAll("#panel [data-view]").forEach((b) => b.addEventListener("click", () => { vueCourante = b.dataset.view; }));
+S.controls.addEventListener("start", () => { vueCourante = null; });
+function choisir(id) { montage = id; maj(); if (vueCourante && vueCourante !== "iso") S.vue(vueCourante); }
+
+let largeur = 0;
+S.onFrame(({ time }) => {
+  const W = S.apercu.canvas.clientWidth;
+  if (W !== largeur) { largeur = W; dessinerEncart(); }
+  const vis = lumiereVisible();
+  lum.group.visible = vis;
+  lum.photons.visible = S.state.anim || S.reduced;
+  if (vis) lum.animer(time, 5);
+});
+
+S.start();   // la bascule « Tube en coupe » construit la lunette et le train au démarrage
+</script>
+</body>
+</html>
