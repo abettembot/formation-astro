@@ -1,0 +1,543 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Les constellations en 3D</title>
+<meta name="description" content="Schéma 3D interactif : dix constellations et astérismes avec leurs étoiles à leurs vraies distances. Une constellation n'est qu'un effet de perspective.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, legende, nuagePoints, teinteBV, alea, gauss } from "../commun/schema.js";
+import { ETOILES, TRACES } from "../commun/ciel.js";
+import { CONSTELLATIONS } from "./donnees.js";
+
+// ---------- Échelle et repère ----------
+// Chaque constellation a son échelle (champ ech de donnees.js), pour que ses étoiles les plus lointaines soient à ≈ 50 unités :
+// par exemple Orion : 1 unité = 25 années-lumière ; Grande Ourse : 1 unité = 2,5 années-lumière.
+// Le Soleil (et la Terre) sont à l'origine. La constellation est devant, vers -Z, le nord céleste vers le haut (+Y).
+// Positions : catalogue Hipparcos de commun/ciel.js (J2000). Distances, mouvements propres et vitesses radiales :
+// Hipparcos 2007 et Gaia DR3 (voir chaque étoile). Mouvement supposé rectiligne et uniforme sur ±100 000 ans.
+const rad = Math.PI / 180;
+const KM_S = 1 / 299792.458;           // 1 km/s, en années-lumière par an
+const R_PLAT = 40;                      // rayon de la sphère céleste « à plat »
+const R_CIEL = 2000;                    // ciel de fond, à l'infini (il suit la caméra)
+const ANNEE = new Date().getFullYear();
+const parHip = new Map(ETOILES.map((e) => [e[4], e]));
+const fr = (n) => Math.round(n).toLocaleString("fr-FR");
+const signif = (n, k = 2) => { const p = Math.pow(10, Math.floor(Math.log10(n)) - k + 1); return fr(Math.round(n / p) * p); };
+const distTexte = (d, incert) => d < 20 ? d.toFixed(1).replace(".", ",") : d < 200 ? fr(d) : fr(Math.round(d / (incert && d > 1000 ? 100 : 10)) * (incert && d > 1000 ? 100 : 10));
+
+// ---------- Les données : dix figures (constellations-3d/donnees.js) ----------
+const CONSTS = CONSTELLATIONS;
+let C = CONSTS[0];
+
+// ---------- Géométrie : directions, vitesses, repère de chaque constellation ----------
+function dirEq(ad, dec) {
+  const a = ad * rad, d = dec * rad;
+  return new THREE.Vector3(Math.cos(d) * Math.cos(a), Math.cos(d) * Math.sin(a), Math.sin(d));
+}
+// vitesse dans l'espace (al/an) : vitesse radiale + mouvement propre × distance
+function vitesseEq(ad, dec, d, [pma, pmd, vr]) {
+  const a = ad * rad, de = dec * rad, k = 4.74047 * (d / 3.26156) / 1000; // km/s pour 1 mas/an
+  const est = new THREE.Vector3(-Math.sin(a), Math.cos(a), 0);
+  const nord = new THREE.Vector3(-Math.sin(de) * Math.cos(a), -Math.sin(de) * Math.sin(a), Math.cos(de));
+  return dirEq(ad, dec).multiplyScalar(vr).addScaledVector(est, pma * k).addScaledVector(nord, pmd * k).multiplyScalar(KM_S);
+}
+// repère de la scène : centre de la figure vers -Z, nord céleste vers +Y (l'est est à gauche, comme dans le ciel)
+function repere(dirs) {
+  const f = dirs.reduce((s, v) => s.add(v), new THREE.Vector3()).normalize();
+  const u = new THREE.Vector3(0, 0, 1).addScaledVector(f, -f.z).normalize();
+  const r = new THREE.Vector3().crossVectors(f, u);
+  return new THREE.Matrix3().set(r.x, r.y, r.z, u.x, u.y, u.z, -f.x, -f.y, -f.z);
+}
+for (const K of CONSTS) {
+  K.par = {};
+  K.arcs = [1, 2, 3, 4, 5].map((i) => i * 10 * K.ech);
+  for (const e of K.etoiles) {
+    K.par[e.id] = e;
+    e.pid = K.id + "-" + e.id;                                                     // identifiant unique de l'élément
+    const h = e.hip && parHip.get(e.hip);
+    if (h) { e.ad = h[0]; e.dec = h[1]; e.bv = h[3]; }
+  }
+  K.M = repere(K.etoiles.filter((e) => e.figure).map((e) => dirEq(e.ad, e.dec)));
+  for (const e of K.etoiles) {
+    e.dir = dirEq(e.ad, e.dec).applyMatrix3(K.M);                                  // direction vue du Soleil
+    e.p0 = e.dir.clone().multiplyScalar(e.lointain ? 95 : e.d / K.ech);           // position aujourd'hui (unités)
+    e.v = e.pm ? vitesseEq(e.ad, e.dec, e.d, e.pm).applyMatrix3(K.M).multiplyScalar(1 / K.ech) : new THREE.Vector3(); // unités/an
+    e.teinte = e.nuage === "nebuleuse" ? new THREE.Color(COULEURS.corail) : e.nuage === "amas" ? teinteBV(-0.1) : e.lointain ? new THREE.Color(0xe8dcc4) : teinteBV(e.bv);
+    e.pos = e.p0.clone();                                                          // position dessinée
+    e.visible = !e.alignement;
+  }
+  for (const e of K.etoiles) if (e.memeVitesse) e.v.copy(K.par[e.memeVitesse].v);   // membre d'un amas : même mouvement
+  K.hips = new Set(K.etoiles.map((e) => e.hip).filter(Boolean));
+  K.obsNom = "Depuis " + K.par[K.obs].nom;
+}
+const positionA = (e, t, cible = new THREE.Vector3()) => cible.copy(e.p0).addScaledVector(e.v, t);
+
+// ---------- Fiches : chiffres calculés ----------
+function chiffresEtoile(e, K) {
+  if (e.chiffres) return e.chiffres;
+  const Mv = e.m - 5 * Math.log10(e.d / 3.26156 / 10);
+  const L = Math.pow(10, 0.4 * (4.83 - Mv));
+  const dist = e.incert ? `≈ ${distTexte(e.d, true)} al (${fr(e.incert[0])} à ${fr(e.incert[1])} selon les mesures)` : `${distTexte(e.d)} al`;
+  const dec = (d) => Math.round((ANNEE - d) / 10) * 10;
+  const depart = e.incert ? `entre l'an ${dec(e.incert[1])} et l'an ${dec(e.incert[0])}` : e.d < 20 ? `en ${Math.round(ANNEE - e.d)}` : `vers l'an ${dec(e.d)}`;
+  return `Distance ${dist} · magnitude ${String(e.m).replace(".", ",").replace("-", "−")} · ${fr(e.T)} K · éclat réel ≈ ${L < 1 ? L.toFixed(1).replace(".", ",") : signif(L)} Soleils (en lumière visible) · lumière partie ${depart}`;
+}
+
+// ---------- Schéma ----------
+let vueCourante = "terre";
+const formatEpoque = (v) => v === 0 ? "Aujourd'hui" : (v > 0 ? "Dans " : "Il y a ") + fr(Math.abs(v)) + " ans";
+const S = createSchema({
+  surtitre: "Support de formation · Ciel",
+  titre: "Les constellations en 3D",
+  sousTitre: "10 figures du ciel, de 17 à 2 000 années-lumière",
+  distanceMax: 600,
+  commandes: [
+    { type: "curseur", id: "epoque", label: "Époque", min: -100000, max: 100000, pas: 1000, valeur: 0, format: formatEpoque, retour: "Aujourd'hui" },
+    { type: "liste", id: "constellation", label: "Figure", options: CONSTS.map((K) => ({ valeur: K.id, label: K.nom })), valeur: CONSTS[0].id,
+      onChange: (v) => choisir(CONSTS.find((K) => K.id === v)) },
+    { type: "bascule", id: "reel", label: "Distances réelles", actif: true },
+    { type: "bascule", id: "figure", label: "Figure", actif: true },
+    { type: "bascule", id: "visee", label: "Lignes de visée", actif: true },
+    { type: "bascule", id: "alignements", label: "Alignements", actif: false },
+  ],
+  vues: [
+    { id: "terre", label: "Depuis la Terre", immersif: true, pos: [0, 0, 0], cible: () => cadrageTerre().cible, fov: () => cadrageTerre().fov, fovMin: 12, fovMax: 120 },
+    { id: "iso", label: "3/4", pos: () => cadrageExterieur(VUE_ISO).pos, cible: () => cadrageExterieur(VUE_ISO).cible, exacte: true },
+    { id: "cote", label: "De côté", pos: () => cadrageExterieur(VUE_COTE).pos, cible: () => cadrageExterieur(VUE_COTE).cible, exacte: true },
+    { id: "etoile", label: CONSTS[0].obsNom, immersif: true, pos: () => obsPos(), cible: () => obsCible(), fov: () => innerWidth < 760 ? 95 : 75, fovMin: 20, fovMax: 120 },
+  ],
+  apercu: { titre: "Vu de la Terre" },
+  intro: () => `
+    <div class="eyebrow">Une figure vue d'ici seulement</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Depuis la Terre, on reconnaît la figure : ses étoiles semblent posées sur une même voûte, la sphère céleste." },
+      { couleur: COULEURS.ambre, texte: "En réalité, elles sont à des distances très différentes : l'étiquette de chaque étoile donne la sienne, en années-lumière." },
+      { couleur: COULEURS.orange, texte: "Vue de côté ou depuis une autre étoile, la figure se défait : elle n'existe que de notre point de vue." },
+      { couleur: COULEURS.corail, texte: "Les étoiles se déplacent aussi : en 100 000 ans, certaines figures changent de forme." },
+    ])}
+    <p><strong>${C.nom}.</strong> ${C.resume}</p>
+    <p class="spec">Une constellation est un effet de perspective : un dessin que nous traçons avec des étoiles qui, le plus souvent, n'ont aucun lien entre elles.</p>`,
+});
+const cam = S.camera;
+cam.far = 6000; cam.updateProjectionMatrix();
+S.ciel.visible = false; // remplacé par le vrai ciel (vu de la Terre) et par un fond neutre (ailleurs)
+document.querySelectorAll("#panel [data-view]").forEach((b) => b.addEventListener("click", () => { vueCourante = b.dataset.view; }));
+const boutonEtoile = document.querySelector('#panel [data-view="etoile"]');
+
+const matLigne = (couleur, opacite) => new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: opacite, depthWrite: false });
+function segments(n, mat) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(n * 6), 3));
+  g.setDrawRange(0, 0);
+  const l = new THREE.LineSegments(g, mat); l.frustumCulled = false;
+  return l;
+}
+function remplir(ligne, paires) {
+  const a = ligne.geometry.attributes.position;
+  paires.forEach(([p, q], i) => { a.setXYZ(2 * i, p.x, p.y, p.z); a.setXYZ(2 * i + 1, q.x, q.y, q.z); });
+  a.needsUpdate = true;
+  ligne.geometry.setDrawRange(0, paires.length * 2);
+}
+
+// ---------- Ciel de fond ----------
+// Vu de la Terre : la vraie carte du ciel, sans les étoiles dessinées en 3D. Ailleurs : un fond neutre.
+const fondReel = new THREE.Group(), fondNeutre = new THREE.Group();
+S.scene.add(fondReel, fondNeutre);
+for (const K of CONSTS) {
+  const pos = [], tei = [], tai = [];
+  for (const [ad, dec, m, bv, hip] of ETOILES) {
+    if (K.hips.has(hip)) continue;
+    const v = dirEq(ad, dec).applyMatrix3(K.M).multiplyScalar(R_CIEL);
+    const c = teinteBV(bv);
+    pos.push(v.x, v.y, v.z); tei.push(c.r, c.g, c.b); tai.push(Math.max(1.3, 5.2 - 0.85 * m));
+  }
+  K.fondPoints = nuagePoints(pos, tei, tai, 0.85);
+  const pts = [];
+  for (const t of TRACES) for (let i = 0; i + 3 < t.length; i += 2) {
+    pts.push(dirEq(t[i], t[i + 1]).applyMatrix3(K.M).multiplyScalar(R_CIEL * 0.999), dirEq(t[i + 2], t[i + 3]).applyMatrix3(K.M).multiplyScalar(R_CIEL * 0.999));
+  }
+  K.fondTraces = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), matLigne(0x8b9ab0, 0.28));
+  K.fond = new THREE.Group(); K.fond.add(K.fondPoints, K.fondTraces);
+  fondReel.add(K.fond);
+}
+{
+  const r = alea(7), pos = [], tei = [], tai = [], c = new THREE.Color(0x9fb0cc), v = new THREE.Vector3();
+  for (let i = 0; i < 1400; i++) {
+    v.set(gauss(r), gauss(r), gauss(r)).setLength(R_CIEL);
+    pos.push(v.x, v.y, v.z); tei.push(c.r, c.g, c.b); tai.push(1.2 + 2.2 * Math.pow(r(), 4));
+  }
+  fondNeutre.add(nuagePoints(pos, tei, tai, 0.7));
+}
+
+// ---------- Le Soleil et la Terre ----------
+const geoPick = new THREE.SphereGeometry(1, 12, 8);
+const matPick = () => new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
+const soleil = S.part("soleil", "Soleil et Terre", {
+  ancre: [0, 0, 0],
+  texte: "Notre point de vue. Toutes les constellations ont été dessinées depuis ici : la figure n'existe que vue de cet endroit. À l'échelle de ce schéma, la Terre et le Soleil sont confondus.",
+  chiffres: "Terre–Soleil : 8 minutes-lumière · étoile la plus proche : 4,2 al · invisibles à cette échelle",
+});
+const pickSoleil = S.add(soleil, new THREE.Mesh(geoPick, matPick()));
+const lueurSoleil = nuagePoints([0, 0, 0], [1, 0.84, 0.55], [12]);
+soleil.group.add(lueurSoleil);
+
+// ---------- Chaque constellation : étoiles, figure, visées, alignements ----------
+const rnd = alea(42);
+for (const K of CONSTS) {
+  K.racine = new THREE.Group(); S.scene.add(K.racine);
+  // étoiles (points lumineux, taille selon la magnitude) et cibles de clic invisibles
+  const n = K.etoiles.length, pos = [], tei = [], tai = [];
+  for (const e of K.etoiles) { pos.push(0, 0, 0); tei.push(e.teinte.r, e.teinte.g, e.teinte.b); tai.push(0); }
+  K.points = nuagePoints(pos, tei, tai); K.racine.add(K.points);
+  for (const e of K.etoiles) {
+    e.part = S.part(e.pid, e.nom, { parent: K.racine, texte: e.texte, chiffres: chiffresEtoile(e, K) });
+    e.pick = S.add(e.part, new THREE.Mesh(geoPick, matPick()));
+    if (e.nuage) {
+      // nébuleuse : gaz rose (hydrogène) et vert-bleu (oxygène) ; amas : étoiles bleutées serrées. Rayon e.rayon (al).
+      const p = [], t = [], s = [], neb = e.nuage === "nebuleuse", rr = e.rayon / K.ech * 0.45;
+      const c1 = new THREE.Color(neb ? COULEURS.corail : 0xc8d8ff), c2 = neb ? new THREE.Color(COULEURS.froid) : teinteBV(-0.15);
+      for (let i = 0; i < (neb ? 90 : 40); i++) {
+        const c = rnd() < 0.7 ? c1 : c2;
+        p.push(gauss(rnd) * rr, gauss(rnd) * rr, gauss(rnd) * rr); t.push(c.r, c.g, c.b); s.push(neb ? 2 + 3 * rnd() : 1.5 + 4 * Math.pow(rnd(), 3));
+      }
+      e.nuage3d = nuagePoints(p, t, s, neb ? 0.55 : 0.9); e.part.group.add(e.nuage3d);
+    }
+  }
+  K.figure = segments(K.lignes.length, matLigne(0xc4d0e0, 0.6)); K.racine.add(K.figure);
+  K.visees = segments(n, matLigne(COULEURS.ambre, 0.22)); K.racine.add(K.visees);
+  K.traces = segments(n, matLigne(0xc4d0e0, 0.35)); K.racine.add(K.traces);
+  K.align = segments(K.alignements.length, new THREE.LineDashedMaterial({ color: COULEURS.ambre, dashSize: 1.2, gapSize: 0.8, transparent: true, opacity: 0.75, depthWrite: false }));
+  K.racine.add(K.align);
+  // particules de lumière qui voyagent des étoiles vers la Terre
+  const NP = 420, pp = new Array(NP * 3).fill(0), pt = [], ps = new Array(NP).fill(0);
+  for (let i = 0; i < NP; i++) pt.push(1, 1, 1);
+  K.photons = nuagePoints(pp, pt, ps, 0.9); K.racine.add(K.photons);
+}
+
+// arcs de distance, centrés sur le Soleil (dans le plan vertical de la ligne de visée)
+const arcs = new THREE.Group(); S.scene.add(arcs);
+const matArc = matLigne(0xffffff, 0.16);
+for (let i = 1; i <= 5; i++) {
+  const R = i * 10, pts = [];
+  for (let a = -24; a <= 24; a += 2) pts.push(new THREE.Vector3(0, R * Math.sin(a * rad), -R * Math.cos(a * rad)));
+  arcs.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), matArc));
+}
+const arcEtiquettes = [1, 2, 3, 4, 5].map((i) => S.label("", () => new THREE.Vector3(0, -i * 10 * Math.sin(24 * rad), -i * 10 * Math.cos(24 * rad)),
+  { lumiere: true, visible: () => arcs.visible && matArc.opacity > 0.08 }));
+
+// sphère céleste (mode « à plat ») : grille équatoriale
+const sphere = new THREE.Group(); S.scene.add(sphere);
+const matSphere = matLigne(0x7eb4e8, 0);
+for (const K of CONSTS) {
+  const pts = [];
+  const push = (a, b) => pts.push(a.clone().applyMatrix3(K.M).multiplyScalar(R_PLAT), b.clone().applyMatrix3(K.M).multiplyScalar(R_PLAT));
+  for (let ad = 0; ad < 360; ad += 15) for (let d = -88; d < 88; d += 4) push(dirEq(ad, d), dirEq(ad, d + 4));
+  for (let d = -75; d <= 75; d += 15) for (let ad = 0; ad < 360; ad += 4) push(dirEq(ad, d), dirEq(ad + 4, d));
+  K.grille = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), matSphere);
+  sphere.add(K.grille);
+}
+S.label("Sphère céleste", () => new THREE.Vector3(0, R_PLAT * Math.sin(30 * rad), -R_PLAT * Math.cos(30 * rad)).applyAxisAngle(new THREE.Vector3(0, 1, 0), -40 * rad),
+  { lumiere: true, visible: () => matSphere.opacity > 0.08 && cam.position.length() > 3 });
+
+// ---------- Changer de constellation ----------
+function choisir(K) {
+  C = K;
+  for (const k of CONSTS) { k.racine.visible = k === K; k.fond.visible = k === K; k.grille.visible = k === K; }
+  K.arcs.forEach((d, i) => { arcEtiquettes[i].el.textContent = fr(d) + " al"; });
+  boutonEtoile.textContent = K.obsNom;
+  S.activerCommande("alignements", K.alignements.length > 0);
+  if (S.state.selected && !S.state.selected.startsWith(K.id + "-") && S.state.selected !== "soleil") S.select(null);
+  else if (!S.state.selected) S.refreshInfo();
+  encartSig = "";
+  if (demarre) S.vue(vueCourante);
+}
+let demarre = false;
+
+// ---------- Cadrage automatique des vues ----------
+// zones de l'écran ni sous le panneau ni sous l'encart : [x min, x max, y min, y max] en pixels
+function zonesLibres() {
+  const w = innerWidth, h = innerHeight;
+  const pr = document.getElementById("panel").getBoundingClientRect(), ar = document.getElementById("apercus").getBoundingClientRect();
+  return w < 760 ? [[10, w - 10, ar.bottom + 10, pr.top - 10], [ar.right + 10, w - 10, 10, pr.top - 10]]
+                 : [[pr.right + 30, ar.left - 30, 30, h - 30], [pr.right + 30, w - 30, ar.bottom + 30, h - 30]];
+}
+// vues extérieures : le Soleil et toute la figure, vus dans la direction donnée, centrés dans la meilleure zone libre
+const VUE_ISO = new THREE.Vector3(62, 31, 52).normalize(), VUE_COTE = new THREE.Vector3(1, 0.04, 0).normalize();
+function cadrageExterieur(dirVue) {
+  const w = innerWidth, h = innerHeight, mob = w < 760, H = mob ? 1.4 * h : h;
+  const pts = [new THREE.Vector3()];
+  for (const e of C.etoiles) if (!e.alignement && !e.lointain) pts.push(e.p0);
+  const boite = new THREE.Box3().setFromPoints(pts), cible = boite.getCenter(new THREE.Vector3());
+  const essai = cam.clone(), v = new THREE.Vector3(), droite = new THREE.Vector3(), haut = new THREE.Vector3();
+  essai.fov = 38; essai.updateProjectionMatrix();
+  const f = H / 2 / Math.tan(19 * rad);
+  let D = 2.2 * boite.getSize(v).length() + 20, meilleur = null;
+  for (const z of zonesLibres()) {
+    const c = cible.clone();
+    let d = D;
+    for (let n = 0; n < 5; n++) {
+      essai.position.copy(c).addScaledVector(dirVue, d); essai.up.set(0, 1, 0); essai.lookAt(c); essai.updateMatrixWorld();
+      let p0 = Infinity, p1 = -Infinity, q0 = Infinity, q1 = -Infinity;
+      for (const p of pts) {
+        v.copy(p).project(essai);
+        const x = (v.x * 0.5 + 0.5) * w, y = (-v.y * 0.5 + 0.5) * h;
+        p0 = Math.min(p0, x); p1 = Math.max(p1, x); q0 = Math.min(q0, y); q1 = Math.max(q1, y);
+      }
+      const k = Math.min(0.8 * (z[1] - z[0]) / Math.max(p1 - p0, 1), 0.8 * (z[3] - z[2]) / Math.max(q1 - q0, 1));
+      if (n === 4) { if (!meilleur || k / d > meilleur.k) meilleur = { k: k / d, pos: essai.position.clone(), cible: c.clone() }; break; }
+      droite.setFromMatrixColumn(essai.matrixWorld, 0); haut.setFromMatrixColumn(essai.matrixWorld, 1);
+      c.addScaledVector(droite, ((p0 + p1) / 2 - (z[0] + z[1]) / 2) * d / f).addScaledVector(haut, -((q0 + q1) / 2 - (z[2] + z[3]) / 2) * d / f);
+      d /= k;
+    }
+  }
+  return meilleur;
+}
+
+// ---------- Cadrage de la vue depuis la Terre ----------
+// La figure est centrée dans la zone libre de l'écran (entre le panneau et l'encart, ou sous l'encart),
+// aussi grande que possible. Repère de l'écran : voir resize() dans schema.js (centre de vue décalé hors du panneau).
+function cadrageTerre() {
+  const w = innerWidth, h = innerHeight, mob = w < 760, remplissage = mob ? 0.68 : 0.8; // place laissée aux étiquettes
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const e of C.etoiles) {
+    if (e.alignement) continue;
+    const g = gnom(e.dir); if (!g) continue;
+    x0 = Math.min(x0, g[0]); x1 = Math.max(x1, g[0]); y0 = Math.min(y0, g[1]); y1 = Math.max(y1, g[1]);
+  }
+  const zones = zonesLibres();
+  let z = zones[0], f = 0;
+  for (const q of zones) {
+    const fq = remplissage * Math.min((q[1] - q[0]) / Math.max(x1 - x0, 0.01), (q[3] - q[2]) / Math.max(y1 - y0, 0.01));
+    if (fq > f) { f = fq; z = q; }
+  }
+  const H = mob ? 1.4 * h : h;                                     // hauteur d'écran couverte par le champ
+  const champ = (f) => Math.min(mob ? 120 : 110, Math.max(15, 2 * Math.atan(H / 2 / f) / rad));
+  let fov = champ(f);
+  f = H / 2 / Math.tan(fov * rad / 2);
+  const ax = mob ? w / 2 : (w + document.getElementById("panel").offsetWidth + 20) / 2, ay = mob ? 0.3 * h : h / 2;
+  const xc = (z[0] + z[1]) / 2, yc = (z[2] + z[3]) / 2;
+  const cible = [(x0 + x1) / 2 - (xc - ax) / f, (y0 + y1) / 2 + (yc - ay) / f, -1];
+  // petits angles ci-dessus ; on corrige ensuite sur la vraie projection (grandes figures, champ large)
+  const essai = cam.clone(), v = new THREE.Vector3();
+  for (let n = 0; n < 4; n++) {
+    essai.position.set(0, 0, 0); essai.up.set(0, 1, 0); essai.fov = fov; essai.updateProjectionMatrix();
+    essai.lookAt(...cible); essai.updateMatrixWorld();
+    let p0 = Infinity, p1 = -Infinity, q0 = Infinity, q1 = -Infinity;
+    for (const e of C.etoiles) {
+      if (e.alignement) continue;
+      v.copy(e.dir).project(essai);
+      const x = (v.x * 0.5 + 0.5) * w, y = (-v.y * 0.5 + 0.5) * h;
+      p0 = Math.min(p0, x); p1 = Math.max(p1, x); q0 = Math.min(q0, y); q1 = Math.max(q1, y);
+    }
+    f *= Math.min(remplissage * (z[1] - z[0]) / Math.max(p1 - p0, 1), remplissage * (z[3] - z[2]) / Math.max(q1 - q0, 1));
+    fov = champ(f); f = H / 2 / Math.tan(fov * rad / 2);
+    cible[0] += ((p0 + p1) / 2 - xc) / f;
+    cible[1] -= ((q0 + q1) / 2 - yc) / f;
+  }
+  return { cible, fov };
+}
+
+// ---------- Observateur placé sur une autre étoile ----------
+const obsPos = () => C.par[C.obs].pos.clone();
+function obsCible() {
+  const o = C.par[C.obs].pos, c = new THREE.Vector3();
+  let n = 0;
+  for (const e of C.etoiles) if (e.figure && e.id !== C.obs) { c.add(e.pos); n++; }
+  return c.multiplyScalar(1 / n).sub(o).setLength(10).add(o);
+}
+
+// ---------- Animation de chaque image ----------
+let fPlat = 0; // 0 : distances réelles ; 1 : à plat sur la sphère céleste
+const tmp = new THREE.Vector3(), tmp2 = new THREE.Vector3(), tan1 = Math.tan(rad);
+const lissage = (x) => x * x * (3 - 2 * x);
+const borne = (x) => Math.min(1, Math.max(0, x));
+S.onFrame(({ dt, time }) => {
+  const K = C, t = S.state.epoque;
+  fPlat += Math.sign((S.state.reel ? 0 : 1) - fPlat) * Math.min(Math.abs((S.state.reel ? 0 : 1) - fPlat), dt * (S.reduced ? 10 : 0.8));
+  const k = lissage(fPlat), reel = 1 - k;
+  const pc = cam.position, dSoleil = pc.length();
+  const presTerre = borne(1 - (dSoleil - 1) / 6);            // 1 vu de la Terre, 0 dès qu'on s'en éloigne
+  for (const e of K.etoiles) e.visible = !e.alignement || S.state.alignements;
+
+  // positions dessinées : réelles (à l'époque choisie) ou ramenées sur la sphère céleste
+  for (const e of K.etoiles) {
+    if (e.lointain) e.pos.copy(e.dir).multiplyScalar(95 * reel + R_PLAT * k);
+    else { positionA(e, t, tmp); e.pos.copy(tmp).multiplyScalar(reel).addScaledVector(tmp.normalize(), R_PLAT * k); }
+  }
+  // vue depuis une autre étoile : les éclats sont recalculés depuis cet endroit
+  const obs = K.par[K.obs], prochObs = borne(1 - obs.pos.distanceTo(pc) / 4);
+  const tailles = K.points.geometry.attributes.taille, posAttr = K.points.geometry.attributes.position;
+  K.etoiles.forEach((e, i) => {
+    const dCam = e.pos.distanceTo(pc);
+    const cache = !e.visible || dCam < 0.4;
+    e.part.group.visible = !cache;
+    let m = e.m;
+    if (prochObs > 0 && !e.lointain) m += prochObs * 5 * Math.log10(Math.max(dCam, 0.05) / e.pos.length());
+    let px = cache || e.nuage ? 0 : Math.min(24, Math.max(2.8, 17 - 3.2 * m));
+    if (S.state.selected === e.pid || S.state.hovered === e.pid) px *= 1.35;
+    tailles.setX(i, px);
+    posAttr.setXYZ(i, e.pos.x, e.pos.y, e.pos.z);
+    e.pick.position.copy(e.pos);
+    e.pick.scale.setScalar(Math.max(e.nuage ? e.rayon / K.ech * 0.6 : 0, dCam * 0.022));
+    if (e.nuage3d) e.nuage3d.position.copy(e.pos);
+    // étiquette : nom et distance (le nom seul quand les étoiles sont « à plat »)
+    const d = e.lointain ? 0 : positionA(e, t, tmp2).length() * K.ech;
+    const txt = e.lointain ? `${e.nom} · ${e.distTexte}` : k > 0.5 ? e.nom : `${e.nom} · ${e.incert ? "≈ " : ""}${distTexte(d, e.incert)} al`;
+    if (e.part.etiquette.el.textContent !== txt) e.part.etiquette.el.textContent = txt;
+    const [dx, dy] = e.decal || [0, 0];
+    e.part.ancre.copy(e.pos).add(tmp2.set(dx, dy, 0).multiplyScalar(dCam * tan1));
+  });
+  tailles.needsUpdate = true; posAttr.needsUpdate = true;
+
+  // le Soleil, caché quand on regarde depuis la Terre
+  soleil.group.visible = dSoleil > 2;
+  pickSoleil.scale.setScalar(Math.max(0.3, dSoleil * 0.022));
+
+  // figure, lignes de visée, trajectoires, alignements
+  K.figure.visible = S.state.figure;
+  remplir(K.figure, K.lignes.map(([a, b]) => [K.par[a].pos, K.par[b].pos]));
+  const vises = K.etoiles.filter((e) => e.visible && !e.lointain);
+  K.visees.visible = K.photons.visible = S.state.visee;
+  K.visees.material.opacity = 0.22 * (1 - presTerre * 0.8) * (1 - prochObs);
+  remplir(K.visees, vises.map((e) => [new THREE.Vector3(), e.pos]));
+  K.traces.visible = t !== 0 && reel > 0.5;
+  remplir(K.traces, K.etoiles.filter((e) => e.visible && !e.lointain).map((e) => [positionA(e, -100000).multiplyScalar(reel), positionA(e, 100000).multiplyScalar(reel)]));
+  K.align.visible = S.state.alignements;
+  if (K.align.visible) { remplir(K.align, K.alignements.map(([a, b]) => [K.par[a].pos, K.par[b].pos])); K.align.computeLineDistances(); }
+
+  // particules de lumière : même vitesse pour toutes, la lumière des étoiles proches arrive plus vite
+  const pp = K.photons.geometry.attributes.position, ps = K.photons.geometry.attributes.taille, pt = K.photons.geometry.attributes.teinte;
+  let j = 0;
+  if (S.state.visee) for (const e of vises) {
+    const L = e.pos.length(), nb = Math.max(1, Math.round(L / 3.5));
+    for (let q = 0; q < nb && j < pp.count; q++, j++) {
+      const u = ((time * 5 / L) + q / nb) % 1;
+      pp.setXYZ(j, e.pos.x * (1 - u), e.pos.y * (1 - u), e.pos.z * (1 - u));
+      ps.setX(j, 3.4 * Math.sin(Math.PI * Math.min(1, u * 1.15)) * (1 - presTerre) * (1 - prochObs));
+      pt.setXYZ(j, e.teinte.r, e.teinte.g, e.teinte.b);
+    }
+  }
+  for (; j < pp.count; j++) ps.setX(j, 0);
+  pp.needsUpdate = ps.needsUpdate = pt.needsUpdate = true;
+
+  // arcs de distance (masqués vus de la Terre, où ils se réduisent à un trait) et sphère céleste
+  matArc.opacity = 0.16 * reel * borne((dSoleil - 3) / 8) * (1 - prochObs) * (S.state.visee ? 1 : 0);
+  arcs.visible = matArc.opacity > 0.005;
+  matSphere.opacity = 0.14 * k;
+  sphere.visible = k > 0.005;
+
+  // ciel de fond à l'infini : il suit la caméra
+  fondReel.position.copy(pc); fondNeutre.position.copy(pc);
+  const presCiel = presTerre * (t === 0 ? 1 : 0.55);
+  K.fondPoints.material.uniforms.opacite.value = 0.85 * presCiel;
+  K.fondTraces.material.opacity = 0.28 * presCiel;
+  fondReel.visible = presCiel > 0.01;
+  fondNeutre.children[0].material.uniforms.opacite.value = 0.7 * (1 - presTerre);
+  fondNeutre.visible = presTerre < 0.99;
+
+  dessinerEncart();
+});
+
+// ---------- Encart « Vu de la Terre » ----------
+// Projection gnomonique des directions vues du Soleil : la même, que les étoiles soient « à plat » ou à leur vraie distance.
+let encartSig = "";
+const rgb = (c, a = 1) => `rgba(${Math.round(c.r * 255)},${Math.round(c.g * 255)},${Math.round(c.b * 255)},${a})`;
+const gnom = (d) => d.z < -0.05 ? [d.x / -d.z, d.y / -d.z] : null;
+function champ(K, align) {
+  let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+  for (const e of K.etoiles) {
+    if (e.alignement && !align) continue;
+    for (const t of e.alignement ? [0] : [-100000, 0, 100000]) {
+      const g = gnom(positionA(e, t, tmp).normalize()); if (!g) continue;
+      x0 = Math.min(x0, g[0]); x1 = Math.max(x1, g[0]); y0 = Math.min(y0, g[1]); y1 = Math.max(y1, g[1]);
+    }
+  }
+  const mx = (x1 - x0) * 0.12 + 0.03, my = (y1 - y0) * 0.12 + 0.03;
+  return [x0 - mx, x1 + mx, y0 - my, y1 + my];
+}
+function dessinerEncart() {
+  const a = S.apercu, cv = a.canvas, W = cv.clientWidth;
+  if (!W) return;
+  const K = C, t = S.state.epoque, al = S.state.alignements;
+  const sig = [K.id, t, al, S.state.figure, S.state.labels, S.state.selected, W].join("|");
+  if (sig === encartSig) return;
+  encartSig = sig;
+  const [x0, x1, y0, y1] = champ(K, al);
+  const H = Math.round(W * 0.8), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; }
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  const ech = Math.min(W / (x1 - x0), H / (y1 - y0)), cx = W / 2 - (x0 + x1) / 2 * ech, cy = H / 2 + (y0 + y1) / 2 * ech;
+  const ecran = (g) => [cx + g[0] * ech, cy - g[1] * ech];
+  // étoiles du fond (fixes ici : seules celles de la constellation se déplacent)
+  for (const [ad, dec, m, bv, hip] of ETOILES) {
+    if (K.hips.has(hip) || m > 5) continue;
+    const g = gnom(dirEq(ad, dec).applyMatrix3(K.M)); if (!g) continue;
+    const [x, y] = ecran(g); if (x < -5 || y < -5 || x > W + 5 || y > H + 5) continue;
+    ctx.fillStyle = rgb(teinteBV(bv), t === 0 ? 0.55 : 0.3);
+    ctx.beginPath(); ctx.arc(x, y, Math.max(0.5, 2.2 - 0.35 * m), 0, 7); ctx.fill();
+  }
+  const proj = (e, tt) => e.lointain ? ecran(gnom(e.dir)) : ecran(gnom(positionA(e, tt, tmp).normalize()));
+  const traits = (paires, tt, style, tirets) => {
+    ctx.strokeStyle = style; ctx.setLineDash(tirets); ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (const [p, q] of paires) { const A = proj(K.par[p], tt), B = proj(K.par[q], tt); ctx.moveTo(A[0], A[1]); ctx.lineTo(B[0], B[1]); }
+    ctx.stroke(); ctx.setLineDash([]);
+  };
+  if (S.state.figure && t !== 0) traits(K.lignes, 0, "rgba(196,208,224,0.35)", [3, 3]);   // la figure d'aujourd'hui
+  if (al) traits(K.alignements, t, "rgba(255,200,97,0.7)", [4, 3]);
+  if (S.state.figure) traits(K.lignes, t, "rgba(196,208,224,0.7)", []);
+  ctx.font = "11px Arial"; ctx.textBaseline = "middle";
+  for (const e of K.etoiles) {
+    if (e.alignement && !al) continue;
+    const [x, y] = proj(e, t);
+    if (e.nuage === "nebuleuse") {
+      const g = ctx.createRadialGradient(x, y, 0, x, y, 7);
+      g.addColorStop(0, "rgba(255,107,94,0.55)"); g.addColorStop(1, "rgba(255,107,94,0)");
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, 7, 0, 7); ctx.fill();
+    } else if (e.nuage === "amas") {
+      const r0 = alea(3);
+      ctx.fillStyle = "rgba(205,220,255,0.9)";
+      for (let i = 0; i < 7; i++) { ctx.beginPath(); ctx.arc(x + (r0() - 0.5) * 9, y + (r0() - 0.5) * 6, 0.6 + r0(), 0, 7); ctx.fill(); }
+    } else {
+      const r = Math.min(6, Math.max(1.3, 4 - 0.8 * e.m));
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r * 2.4);
+      g.addColorStop(0, rgb(e.teinte)); g.addColorStop(0.35, rgb(e.teinte, 0.8)); g.addColorStop(1, rgb(e.teinte, 0));
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r * 2.4, 0, 7); ctx.fill();
+    }
+    if (S.state.selected === e.pid) { ctx.strokeStyle = "#5b9bd5"; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.arc(x, y, 9, 0, 7); ctx.stroke(); }
+    if (S.state.labels && W > 300 && (e.figure || e.alignement || e.nuage)) {
+      ctx.fillStyle = "rgba(196,208,224,0.85)";
+      const droite = x < W - 70;
+      ctx.textAlign = droite ? "left" : "right";
+      ctx.fillText(e.nom, x + (droite ? 8 : -8), y);
+    }
+  }
+  // échelle : 10°
+  const L10 = Math.tan(10 * rad) * ech;
+  ctx.strokeStyle = "rgba(196,208,224,0.6)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(10, H - 12); ctx.lineTo(10 + L10, H - 12); ctx.moveTo(10, H - 16); ctx.lineTo(10, H - 8); ctx.moveTo(10 + L10, H - 16); ctx.lineTo(10 + L10, H - 8); ctx.stroke();
+  ctx.textAlign = "left"; ctx.fillStyle = "rgba(196,208,224,0.75)"; ctx.fillText("10°", 14 + L10, H - 12);
+  a.legende.innerHTML = `<p><strong>${formatEpoque(t)}</strong> · ${K.nom}, nord en haut, est à gauche.</p>
+    <p>${t === 0 ? "À plat ou à leurs vraies distances, la figure vue d'ici est la même : on ne voit que des directions."
+      : "En pointillés, la figure d'aujourd'hui. Les étoiles du fond restent fixes sur ce schéma."}</p>`;
+}
+
+choisir(CONSTS[0]);
+dessinerEncart(); // l'encart prend sa taille avant le premier cadrage
+S.start();
+demarre = true;
+</script>
+</body>
+</html>

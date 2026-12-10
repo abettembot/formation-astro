@@ -903,7 +903,10 @@ const MOBILE = 760;
  *  - commandes : [{ type:"bascule", id, label, actif, onChange(v) }
  *                 | { type:"curseur", id, label, min, max, pas, valeur, format(v), onInput(v), retour }
  *                   (retour : libellé d'un bouton qui remet le curseur à sa valeur de départ)
- *                 | { type:"raccourcis", id, label, boutons:[{ id, label, onClick() }] }]
+ *                 | { type:"raccourcis", id, label, boutons:[{ id, label, onClick() }] }
+ *                 | { type:"liste", id, label, options:[{ valeur, label }], valeur, onChange(v) }]
+ *                   (liste déroulante, pour choisir parmi beaucoup d'exemples ; sa valeur est dans state[id],
+ *                    le <select> a l'id HTML « l-<id> »)
  *                 Un bouton de raccourci a l'id HTML « r-<id> » (aria-pressed réglable par le schéma).
  *  - intro : () => HTML de la fiche affichée quand rien n'est sélectionné
  *  - apercu : { titre } — encart fixe sur le côté de la vue 3D, avec un canvas et une légende
@@ -928,6 +931,7 @@ export function createSchema(cfg) {
     ...(cfg.animation === false ? [] : [{ type: "bascule", id: "anim", label: "Animation", actif: true }])];
   const curseurs = commandes.filter((c) => c.type === "curseur");
   const raccourcis = commandes.filter((c) => c.type === "raccourcis");
+  const listes = commandes.filter((c) => c.type === "liste");
   panel.innerHTML = `
     <header>
       <a class="home" href="../">← Tous les supports</a>
@@ -950,6 +954,11 @@ export function createSchema(cfg) {
         <output id="o-${c.id}"></output>
       </div>${c.retour ? `
       <div class="row"><button id="z-${c.id}" type="button">${c.retour}</button></div>` : ""}`).join("")}
+      ${listes.map((c) => `
+      <div class="liste">
+        <label for="l-${c.id}">${c.label}</label>
+        <select id="l-${c.id}">${c.options.map((o) => `<option value="${o.valeur}"${o.valeur === c.valeur ? " selected" : ""}>${o.label}</option>`).join("")}</select>
+      </div>`).join("")}
       ${raccourcis.map((c) => `
       <div class="raccourcis" role="group" aria-label="${c.label}">
         <span class="lib">${c.label}</span>
@@ -1121,10 +1130,12 @@ export function createSchema(cfg) {
     /** Affiche (texte) ou masque (null) le bandeau d'avertissement ; danger:true le borde de rouge corail. */
     notice(texte, danger = false) { notice.hidden = !texte; notice.classList.toggle("danger", !!danger); if (texte) notice.textContent = texte; },
     /** Change une commande depuis le script. Curseur : met la valeur et appelle onInput.
-     *  Bascule : met l'état et le bouton à jour, sans appeler onChange. */
+     *  Liste : met la valeur et appelle onChange. Bascule : met l'état et le bouton à jour, sans appeler onChange. */
     regler(id, valeur) {
       const c = curseurs.find((x) => x.id === id);
       if (c) { panel.querySelector(`#c-${id}`).value = valeur; c._init(); return; }
+      const l = listes.find((x) => x.id === id);
+      if (l) { panel.querySelector(`#l-${id}`).value = valeur; state[id] = valeur; l.onChange && l.onChange(valeur); return; }
       if (bascules.some((x) => x.id === id)) {
         state[id] = !!valeur;
         panel.querySelector(`#t-${id}`).setAttribute("aria-pressed", String(state[id]));
@@ -1193,6 +1204,11 @@ export function createSchema(cfg) {
     });
   }
   for (const c of raccourcis) for (const b of c.boutons) panel.querySelector(`#r-${b.id}`).addEventListener("click", () => b.onClick());
+  for (const c of listes) {
+    const sel = panel.querySelector(`#l-${c.id}`);
+    state[c.id] = sel.value;
+    sel.addEventListener("change", () => { state[c.id] = sel.value; c.onChange && c.onChange(sel.value); });
+  }
   for (const c of curseurs) {
     const input = panel.querySelector(`#c-${c.id}`), out = panel.querySelector(`#o-${c.id}`);
     const upd = () => { state[c.id] = +input.value; out.textContent = c.format ? c.format(state[c.id]) : input.value; c.onInput && c.onInput(state[c.id]); };
@@ -1337,10 +1353,11 @@ export function createSchema(cfg) {
   function start() {
     pickSale = true;
     for (const b of bascules) b.onChange && b.onChange(state[b.id]);
+    for (const c of listes) c.onChange && c.onChange(state[c.id]);
     for (const c of curseurs) c._init();
     renderInfo();
+    resize(); // avant le premier cadrage : une vue peut dépendre de la taille de l'écran
     goView(cfg.vues[0].id, true);
-    resize();
 
     const timer = new THREE.Timer();
     timer.connect(document);
