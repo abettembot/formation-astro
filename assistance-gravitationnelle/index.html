@@ -98,7 +98,8 @@ const jourDe = (jd) => jd - JD0;
 // Rencontre avec Jupiter : hyperbole exacte
 // =====================================================================
 // Repère plan : x le long du mouvement de Jupiter, y vers l'extérieur (à l'opposé du Soleil).
-// Scène : (x, 0, −y) en rayons de Jupiter ; le Soleil est donc du côté +z.
+// Scène : (−x, 0, −y) en rayons de Jupiter, vue du nord de l'écliptique (y de la scène) comme la vue « Système solaire » :
+// le Soleil est du côté +z et Jupiter file vers −x (vers la gauche, vue de dessus).
 const sim = {
   mode: "proche", ref: "jupiter", cote: 1, rp: RP_V2,
   tP: -TW, attP: 0,          // instant de la rencontre (s depuis le passage au plus près), pause en fin de boucle
@@ -146,12 +147,12 @@ function echantillonner() {
     traj.t[i] = o.t;
     traj.vRel[i] = Math.hypot(o.vx, o.vy);
     traj.vSol[i] = Math.hypot(o.vx + VJ, o.vy);
-    traj.posJ.push(new THREE.Vector3(o.x / RJ, 0, -o.y / RJ));
-    traj.posS.push(new THREE.Vector3((o.x + VJ * o.t) / RJ, 0, -o.y / RJ));
+    traj.posJ.push(new THREE.Vector3(-o.x / RJ, 0, -o.y / RJ));
+    traj.posS.push(new THREE.Vector3(-(o.x + VJ * o.t) / RJ, 0, -o.y / RJ));
   }
 }
 const indiceDe = (t) => { let lo = 0, hi = NT - 1; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (traj.t[m] <= t) lo = m; else hi = m; } return lo; };
-const jupiterX = (t) => sim.ref === "soleil" ? VJ * t / RJ : 0;
+const jupiterX = (t) => sim.ref === "soleil" ? -VJ * t / RJ : 0;
 
 // cadrage : boîte de la trajectoire sur J ± 2,5 jours (et de Jupiter dans le référentiel du Soleil)
 const cadre = { centre: new THREE.Vector3(), taille: 40 };
@@ -200,7 +201,7 @@ const S = createSchema({
     { id: "dessus", label: "Dessus", pos: () => viseur().add(new THREE.Vector3(0, cadre.taille * 1.1, 0.01)), cible: () => viseur() },
     { id: "systeme", label: "Système solaire", pos: [-21, 31, -10], cible: [-1.5, 0, 11] },
   ],
-  apercu: { titre: "Vitesse de la sonde" },
+  apercu: [{ titre: "Vitesse de la sonde" }, { titre: "Le trajet réel de Voyager 2" }],
   intro: () => vueSysteme() ? introSysteme() : introProche(),
 });
 S.camera.far = 5000; S.camera.updateProjectionMatrix();
@@ -345,7 +346,7 @@ function reconstruire() {
   echantillonner();
   poserTrait(ligneTraj, sim.ref === "soleil" ? traj.posS : traj.posJ);
   poserTrait(ligneFaite, sim.ref === "soleil" ? traj.posS : traj.posJ);
-  poserTrait(ligneJup, [new THREE.Vector3(VJ * -TW / RJ, 0, 0), new THREE.Vector3(VJ * TW / RJ, 0, 0)]);
+  poserTrait(ligneJup, [new THREE.Vector3(VJ * TW / RJ, 0, 0), new THREE.Vector3(-VJ * TW / RJ, 0, 0)]);
   ligneJup.visible = sim.ref === "soleil";
   calculerCadre();
   pTraj.texte = TXT_TRAJ[sim.ref];
@@ -371,6 +372,7 @@ function boutons() {
   presse("cote-derriere", sim.cote === 1); presse("cote-devant", sim.cote === -1);
   S.activerCommande("distance", !sys);
   S.activerCommande("fleches", !sys);
+  S.apercus[1].el.style.display = sys ? "none" : "";
   S.notice(!sys && sim.cote === -1 ? "Passage devant : la rencontre de Voyager 2 retournée comme dans un miroir. La sonde rattrape Jupiter, passe devant elle et ressort freinée." : null);
 }
 
@@ -564,6 +566,90 @@ function dessinerEncart() {
   if (html !== legendePrec) { ap.legende.innerHTML = html; legendePrec = html; }
 }
 
+// ---------- Encart : le trajet réel de Voyager 2, de la Terre à Saturne ----------
+// Vu du nord de l'écliptique et tourné comme la vue 3D : Jupiter (au moment du survol) en haut, le Soleil au centre,
+// donc le Soleil « en bas » vu depuis Jupiter, et Jupiter qui file vers la gauche (les planètes tournent dans le sens direct).
+const ap2 = S.apercus[1];
+const J_FIN_CARTE = jourDe(2444970.5);                 // 1er janvier 1982
+const ROT = (() => { const v = planete(PLANETES.jupiter, jourDe(JD_PERI), new THREE.Vector3()); return Math.PI / 2 - Math.atan2(-v.z, v.x); })();
+const tourner = (xe, ye) => [xe * Math.cos(ROT) - ye * Math.sin(ROT), xe * Math.sin(ROT) + ye * Math.cos(ROT)];
+const BORNES = (() => {                                // boîte du trajet affiché, du Soleil et du haut de l'orbite de Jupiter
+  let x0 = -1.2, x1 = 1.2, y0 = -1.2, y1 = 5.6;
+  for (let j = 0; j <= J_FIN_CARTE; j += PAS_V2) { const o = v2(j, {}), [x, y] = tourner(o.x, o.y); x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y); }
+  return { x0: x0 - 1.8, x1: x1 + 1.4, y0: y0 - 0.5, y1: y1 + 1.5 };
+})();
+let carteLargeur = 0;
+function dessinerCarte() {
+  const cv = ap2.canvas, dpr = Math.min(devicePixelRatio, 2), W = cv.clientWidth;
+  if (!W || W === carteLargeur) return;
+  carteLargeur = W;
+  const B = BORNES, k = W / (B.x1 - B.x0), H = Math.round((B.y1 - B.y0) * k);
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "#04070e"); grad.addColorStop(1, "#0c1528");
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+  const X = (x) => (x - B.x0) * k, Y = (y) => (B.y1 - y) * k;
+  const P = (xe, ye) => { const [x, y] = tourner(xe, ye); return [X(x), Y(y)]; };
+  const petit = W < 300;
+  // orbites
+  ctx.lineWidth = 1; ctx.strokeStyle = "rgba(196,208,224,0.22)";
+  for (const id of ["terre", "jupiter", "saturne"]) {
+    const pl = PLANETES[id], c = Math.cos(pl.w), sn = Math.sin(pl.w);
+    ctx.beginPath();
+    for (let i = 0; i <= 256; i++) {
+      const E = 2 * Math.PI * i / 256, x = pl.a * (Math.cos(E) - pl.e), y = pl.a * Math.sqrt(1 - pl.e * pl.e) * Math.sin(E);
+      const [px, py] = P(c * x - sn * y, sn * x + c * y);
+      if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+    }
+    ctx.stroke();
+  }
+  // sens de rotation des planètes : une pointe sur l'orbite de Jupiter, à gauche du point de survol
+  {
+    const r = 5.25, a0 = Math.PI / 2 + 0.55, a1 = a0 + 0.12;
+    const [xa, ya] = [X(r * Math.cos(a0)), Y(r * Math.sin(a0))], [xb, yb] = [X(r * Math.cos(a1)), Y(r * Math.sin(a1))];
+    const ang = Math.atan2(yb - ya, xb - xa);
+    ctx.fillStyle = "rgba(196,208,224,0.55)"; ctx.beginPath();
+    ctx.moveTo(xb, yb); ctx.lineTo(xb - 7 * Math.cos(ang - 0.45), yb - 7 * Math.sin(ang - 0.45)); ctx.lineTo(xb - 7 * Math.cos(ang + 0.45), yb - 7 * Math.sin(ang + 0.45)); ctx.fill();
+  }
+  // Soleil
+  const sg = ctx.createRadialGradient(X(0), Y(0), 0, X(0), Y(0), 12);
+  sg.addColorStop(0, "rgba(255,200,97,0.9)"); sg.addColorStop(1, "rgba(255,200,97,0)");
+  ctx.fillStyle = sg; ctx.beginPath(); ctx.arc(X(0), Y(0), 12, 0, 2 * Math.PI); ctx.fill();
+  ctx.fillStyle = css(COULEURS.ambre); ctx.beginPath(); ctx.arc(X(0), Y(0), 3.5, 0, 2 * Math.PI); ctx.fill();
+  // trajet : avant Jupiter (clair), après (ambre)
+  const jJ = jourDe(JD_PERI);
+  const trace = (j0, j1, couleur, larg) => {
+    ctx.strokeStyle = couleur; ctx.lineWidth = larg; ctx.beginPath();
+    for (let j = j0, i = 0; j <= j1 + 1e-9; j = Math.min(j1, j + 1), i++) { const o = v2(j, {}), [x, y] = P(o.x, o.y); if (i) ctx.lineTo(x, y); else ctx.moveTo(x, y); if (j === j1) break; }
+    ctx.stroke();
+  };
+  trace(0, jJ, "rgba(246,231,176,0.8)", 1.5);
+  trace(jJ, J_FIN_CARTE, css(COULEURS.ambre), 1.8);
+  // un point tous les deux mois : l'écart dit la vitesse
+  ctx.fillStyle = "#f6f9fd";
+  for (let j = 0; j <= J_FIN_CARTE; j += 61) { const o = v2(j, {}), [x, y] = P(o.x, o.y); ctx.beginPath(); ctx.arc(x, y, 1.6, 0, 2 * Math.PI); ctx.fill(); }
+  // planètes aux dates clés
+  const pose = (id, jd, txt, dx, dy, aligne) => {
+    const v = planete(PLANETES[id], jourDe(jd), new THREE.Vector3()), [x, y] = P(v.x, -v.z);
+    ctx.fillStyle = css(PLANETES[id].couleur); ctx.beginPath(); ctx.arc(x, y, id === "terre" ? 3 : 4, 0, 2 * Math.PI); ctx.fill();
+    ctx.font = "9.5px Arial"; ctx.fillStyle = "rgba(196,208,224,0.9)"; ctx.textAlign = aligne; ctx.textBaseline = "middle";
+    ctx.fillText(txt, x + dx, y + dy);
+    return [x, y];
+  };
+  pose("terre", 2443375.5, petit ? "Terre, 1977" : "Terre, 20 août 1977", 0, 12, "center");
+  const [xj, yj] = pose("jupiter", JD_PERI, petit ? "Jupiter, 1979" : "Jupiter, 9 juillet 1979", 0, -16, "center");
+  pose("saturne", 2444842.6424, petit ? "Saturne, 1981" : "Saturne, 26 août 1981", 0, 13, "center");
+  // cadre de la vue 3D autour de Jupiter
+  ctx.strokeStyle = css(COULEURS.accent); ctx.lineWidth = 1.2; ctx.strokeRect(xj - 9, yj - 9, 18, 18);
+  ctx.font = "bold 9px Arial"; ctx.fillStyle = css(COULEURS.accent); ctx.textAlign = "right"; ctx.textBaseline = "top";
+  ctx.fillText("VUE 3D", xj - 11, yj + 9);
+  ctx.strokeStyle = "rgba(255,255,255,0.12)"; ctx.strokeRect(0.5, 0.5, W - 1, H - 1);
+  ap2.legende.innerHTML = `<p>Vu du nord du Système solaire, tourné comme la vue 3D : le Soleil en bas, Jupiter qui file vers la gauche. La sonde ne cesse de s'éloigner du Soleil. Jupiter, plus rapide, la rattrape et la relance vers Saturne.</p>`
+    + `<p class="spec">Un point tous les deux mois : la sonde ralentit en montant vers Jupiter (points serrés), puis file vers Saturne (points espacés).</p>`;
+}
+
 // ---------- Boucle ----------
 const _o = {}, _p = new THREE.Vector3(), _v = new THREE.Vector3(), _w = new THREE.Vector3(), _q = new THREE.Vector3();
 let tPrec = 0;
@@ -583,7 +669,7 @@ S.onFrame(({ time }) => {
     const jx = jupiterX(t);
     jup.group.position.set(jx, 0, 0);
     globe.rotation.y = time * 0.25;
-    _p.set((_o.x + (sim.ref === "soleil" ? VJ * t : 0)) / RJ, 0, -_o.y / RJ);
+    _p.set(-(_o.x + (sim.ref === "soleil" ? VJ * t : 0)) / RJ, 0, -_o.y / RJ);
     sonde.group.position.copy(_p);
     const k = 0.011 * cam.distanceTo(_p) / 3.7;
     engin.scale.setScalar(k);
@@ -595,7 +681,7 @@ S.onFrame(({ time }) => {
     // flèches
     const ep = 0.0011 * cam.distanceTo(cadre.centre);
     const voir = S.state.fleches;
-    const vrel = _v.set(_o.vx, 0, -_o.vy).multiplyScalar(ECH_V), vj = _w.set(VJ * ECH_V, 0, 0);
+    const vrel = _v.set(-_o.vx, 0, -_o.vy).multiplyScalar(ECH_V), vj = _w.set(-VJ * ECH_V, 0, 0);
     fRel.visible = voir; fSol.visible = voir && sim.ref === "soleil"; fJupS.visible = fSol.visible; fJupP.visible = fSol.visible;
     if (voir) {
       fRel.poser(_p, vrel, ep); fRel.milieu.copy(_p).addScaledVector(vrel, 0.55);
@@ -644,6 +730,7 @@ S.onFrame(({ time }) => {
   }
   recaler();
   dessinerEncart();
+  if (!vueSysteme()) dessinerCarte();
 });
 
 reconstruire();
