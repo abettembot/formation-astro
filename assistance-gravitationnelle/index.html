@@ -212,7 +212,7 @@ function introProche() {
   return `
     <div class="eyebrow">L'effet de fronde</div>
     ${legende([
-      { couleur: COULEURS.etoile, texte: `<strong>Arrivée</strong> : loin de Jupiter, ${v2 ? "Voyager 2" : "la sonde"} file en ligne droite à ${kms(VINF)} par rapport à la planète.` },
+      { couleur: COULEURS.etoile, texte: `<strong>Arrivée</strong> : partie de la Terre, ${v2 ? "Voyager 2" : "la sonde"} s'éloigne du Soleil en tournant dans le même sens que les planètes. ${sim.cote === 1 ? "Elle avance moins vite que Jupiter, qui la rattrape par l'arrière" : "Elle avance plus vite que Jupiter, qu'elle rattrape par l'avant"}. Par rapport à Jupiter, elle arrive en ligne droite à ${kms(VINF)}.` },
       { couleur: COULEURS.ambre, texte: `<strong>Passage</strong> : attirée par Jupiter, elle accélère, la contourne par ${sim.cote === 1 ? "l'arrière" : "l'avant"} à ${nbFR(sim.rp, 1)} rayons du centre, puis ralentit en s'éloignant.` },
       { couleur: COULEURS.orange, texte: `<strong>Vu depuis Jupiter</strong> : elle repart à ${kms(VINF)}, exactement comme à l'arrivée. Seule sa direction a changé, de ${nbFR(b.dev)}°.` },
       { couleur: COULEURS.corail, texte: `<strong>Vu depuis le Soleil</strong> : on ajoute la vitesse de Jupiter (${kms(VJ)}). ${qui} passe de ${kms(b.vin)} à ${kms(b.vout)} : elle ${gain >= 0 ? `gagne ${kms(gain)}` : `perd ${kms(-gain)}`}.` },
@@ -327,8 +327,19 @@ const lblSol = S.label("", () => fSol.milieu, { partId: "vitesses", lumiere: tru
 const lblJup = S.label("", () => fJupP.milieu, { partId: "vitesses", lumiere: true, visible: () => fJupP.visible && proche.visible && S.state.fleches });
 
 // ---------- Direction du Soleil ----------
-const fSoleil = fleche(COULEURS.etoile, null, 0.6);
-const lblSoleil = S.label("Vers le Soleil · 797 millions de km", () => fSoleil.milieu, { lumiere: true, visible: () => proche.visible });
+// deux repères de direction : vers le Soleil (côté +z) et vers l'extérieur du Système solaire (côté −z)
+const _ray = new THREE.Raycaster(), PLAN0 = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), _ndc = new THREE.Vector2();
+function reperePlan(f, nx, ny, sens, longueur) {
+  _ray.setFromCamera(_ndc.set(nx, ny), S.camera);
+  const o = _ray.ray.intersectPlane(PLAN0, new THREE.Vector3());
+  if (!o) { f.visible = false; f.milieu.set(0, -1e6, 0); return; }
+  const d = S.camera.position.distanceTo(o), L = d * longueur;
+  f.poser(o, new THREE.Vector3(0, 0, sens * L), d * 0.0011);
+  f.milieu.copy(o).add(new THREE.Vector3(0, 0, sens * L * 1.35));
+}
+const fSoleil = fleche(COULEURS.etoile, null, 0.6), fDehors = fleche(COULEURS.etoile, null, 0.6);
+S.label("Vers le Soleil, à 797 millions de km", () => fSoleil.milieu, { lumiere: true, visible: () => proche.visible && fSoleil.visible });
+S.label("À l'opposé du Soleil", () => fDehors.milieu, { lumiere: true, visible: () => proche.visible && fDehors.visible });
 
 function reconstruire() {
   echantillonner();
@@ -599,10 +610,11 @@ S.onFrame(({ time }) => {
         lblJup.el.textContent = `Jupiter : ${kms(VJ)}`;
       }
     }
-    // direction du Soleil : flèche en haut du cadre, pointée vers lui
-    const L = cadre.taille * 0.12;
-    _q.copy(viseur()).add(_w.set(-cadre.taille * 0.17, 0, -cadre.taille * 0.44));
-    fSoleil.poser(_q, _w.set(0, 0, L), ep * 0.7); fSoleil.milieu.copy(_q).add(_w.set(0, 0, L * 1.25));
+    // repères de direction, posés à un endroit fixe de l'écran (zone libre) mais orientés dans l'espace :
+    // le Soleil du côté +z, l'extérieur du Système solaire du côté −z
+    const tel = innerWidth <= 760, xg = -1 + 2 * (document.getElementById("panel").offsetWidth + 20) / innerWidth + 0.22;
+    reperePlan(fSoleil, tel ? 0.12 : xg, tel ? 0.4 : -0.55, 1, tel ? 0.05 : 0.09);
+    reperePlan(fDehors, tel ? 0.4 : xg, tel ? 0.56 : 0.62, -1, tel ? 0.05 : 0.09);
     // éclairage : le Soleil, du côté +z
     S.lumieres.principale.position.set(0, 4, 100);
     S.lumieres.principale.intensity = 2.6;
