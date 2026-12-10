@@ -1,0 +1,885 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Rotation de champ</title>
+<meta name="description" content="Schéma 3D interactif : pourquoi une monture azimutale fait tourner l'image pendant les poses longues. Un Seestar S50 à Rouvroy, l'angle parallactique, la vitesse de rotation sur tout le ciel, les arcs d'étoiles au coin du capteur, la pose maximale, l'empilement et le mode équatorial.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, legende, halo, css, alea, gauss, axeX } from "../commun/schema.js";
+import { ETOILES } from "../commun/ciel.js";
+import { RoundedBoxGeometry } from "three/addons/geometries/RoundedBoxGeometry.js";
+
+// ---------- Échelle et repères ----------
+// 1 unité = 10 cm pour l'instrument. La sphère céleste (rayon 2,4 m) est symbolique : elle porte les directions
+// des astres, centrée sur l'axe optique du Seestar. Repère : Y vers le zénith, −Z vers le nord, +X vers l'est.
+const DEG = Math.PI / 180, HEURE = 15 * DEG;
+const LAT = 49 + 38 / 60 + 55 / 3600;   // Rouvroy, commune du club : 49° 38′ 55″ N
+const OMEGA = 15.041;                   // vitesse du ciel, en ° par heure (un tour en 23 h 56 min)
+const SID = 1.0027379;                  // heures sidérales par heure solaire : H avance de SID h par heure de montre
+const R = 24;                           // rayon de la sphère céleste
+const TH = 2.0;                         // tête du petit trépied à 20 cm du sol
+const YA = 2.05;                        // axe de hauteur au-dessus de la base
+const XT = -0.5;                        // axe optique, décalé du bras
+// vitesse du temps : secondes de ciel par seconde à l'écran (du temps réel à 1 h par seconde)
+const VITESSES = [1, 10, 60, 180, 600, 1800, 3600];
+const fmtVitesse = (x) => x === 1 ? "temps réel" : x < 60 ? `${x} s par s` : x < 3600 ? `${x / 60} min par s` : "1 h par s";
+
+// Seestar S50 : lunette 50/250 (f/5), capteur Sony IMX462 de 1080 × 1920 pixels de 2,9 µm, en hauteur
+const F_MM = 250, PIX_UM = 2.9, NX = 1080, NY = 1920;
+const ECH = 206265 * PIX_UM / 1000 / F_MM;   // 2,39″ par pixel
+const ECH_RAD = ECH / 206265;
+const R_COIN = Math.hypot(NX / 2, NY / 2);  // le coin est à 1 101 pixels du centre
+const POSES = [2, 5, 10, 20, 30, 60, 120, 300, 600];
+
+const Y = new THREE.Vector3(0, 1, 0);
+const qVrai = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), -(90 - LAT) * DEG);
+const POLE = Y.clone().applyQuaternion(qVrai);   // pôle céleste nord
+
+// couleurs : repère horizontal (zénith, cercle vertical) et repère équatorial (pôle, cercle horaire), comme dans « Coordonnées célestes »
+const C_HOR = COULEURS.froid, C_EQ = COULEURS.ambre, C_ANG = COULEURS.corail;
+
+// ---------- Mise en forme ----------
+const mod = (v, m) => ((v % m) + m) % m;
+const fmt = (v, n = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: n, maximumFractionDigits: n });
+const fmtSigne = (v, n = 0) => (v >= 0 ? "+" : "−") + fmt(Math.abs(v), n);
+const POINTS = ["nord", "nord-est", "est", "sud-est", "sud", "sud-ouest", "ouest", "nord-ouest"];
+const direction = (az) => POINTS[Math.round(mod(az, 360) / 45) % 8];
+function fmtDuree(s) {
+  if (s < 60) return `${fmt(s, s < 10 ? 1 : 0)} s`;
+  if (s < 3600) { const m = Math.floor(s / 60), r = Math.round(s % 60); return r ? `${m} min ${String(r).padStart(2, "0")} s` : `${m} min`; }
+  return "plus d'une heure";
+}
+const fmtPose = (s) => s < 60 ? `${s} s` : `${s / 60} min`;
+function fmtMeridien(v) {
+  const m = Math.round(Math.abs(v) * 60);
+  if (!m) return "maintenant";
+  const t = `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`;
+  return v < 0 ? `dans ${t}` : `il y a ${t}`;
+}
+
+// ---------- Les cibles (J2000 : AD en heures, déclinaison en °) ----------
+const autour = (c, dx, dy, mag) => ({ ad: c.ad + dx / 60 / Math.cos(c.dec * DEG) / 15, dec: c.dec + dy / 60, mag });
+const CIBLES = {
+  m42: { nom: "M42", long: "Nébuleuse d'Orion (M42)", ad: 5.5881, dec: -5.391, graine: 23,
+    texte: "La nébuleuse d'Orion reste basse au sud depuis nos latitudes : elle culmine à 35°. Loin du zénith, son champ tourne lentement, environ 12 °/h au méridien et moins avant ou après : les poses de 10 s du Seestar restent nettes jusque dans les coins. C'est une cible facile pour une monture azimutale.",
+    chiffres: "AD 5 h 35 min · δ −5° 23′ · culmine à 35,0° au sud · lever et coucher ≈ 5 h 34 avant et après le méridien",
+    etoiles: [{ ad: 5.5881, dec: -5.3897, mag: 5.1 }, { ad: 5.5906, dec: -5.4161, mag: 5.0 }, { ad: 5.5906, dec: -5.9099, mag: 2.8 },
+      { ad: 5.5897, dec: -4.8383, mag: 4.6 }, { ad: 5.5942, dec: -4.85, mag: 5.3 }, { ad: 5.5868, dec: -5.3867, mag: 6.7 }, { ad: 5.5875, dec: -5.3889, mag: 7.9 }] },
+  m13: { nom: "M13", long: "Amas d'Hercule (M13)", ad: 16.6948, dec: 36.4597, graine: 37,
+    texte: "Le grand amas globulaire d'Hercule passe à 13° du zénith. Au méridien, son champ tourne de près de 43 °/h, près de quatre fois plus vite que celui de M42 : une pose de 10 s y laisse déjà un arc de 2 px au coin de l'image. Il faudrait descendre à 4 s, ou photographier M13 loin du méridien.",
+    chiffres: "AD 16 h 42 min · δ +36° 28′ · culmine à 76,8° au sud · ne se couche presque pas (10 h de part et d'autre du méridien)",
+    etoiles: [] },
+  m51: { nom: "M51", long: "Galaxie du Tourbillon (M51)", ad: 13.4980, dec: 47.1953, graine: 51,
+    texte: "La galaxie du Tourbillon passe à 2,5° du zénith. Pendant ce passage, la base du Seestar tourne de plus de 130° en azimut en une heure, et le champ de plus de 200 °/h : même les poses de 10 s sont filées. Il suffit de l'éviter pendant l'heure et demie qui entoure son passage au méridien : à une heure du méridien, le champ ne tourne déjà plus que de 8 °/h.",
+    chiffres: "AD 13 h 30 min · δ +47° 12′ · culmine à 87,5° au sud · circumpolaire à Rouvroy",
+    etoiles: [] },
+};
+// étoiles de champ (faibles, placées au hasard, pour voir tourner l'image)
+for (const c of Object.values(CIBLES)) {
+  const r = alea(c.graine);
+  for (let i = 0; i < 130; i++) {
+    const a = r() * 2 * Math.PI, d = Math.sqrt(r()) * 62;
+    c.etoiles.push(autour(c, d * Math.cos(a), d * Math.sin(a), 8 + 4.6 * Math.pow(r(), 0.55)));
+  }
+}
+{ // M13 : des centaines d'étoiles serrées en boule ; M51 : le compagnon NGC 5195, à 4,5′ au nord
+  const r = alea(131), c = CIBLES.m13;
+  c.amas = Array.from({ length: 220 }, () => autour(c, gauss(r) * 1.6, gauss(r) * 1.6, 11.8 + 2.4 * r()));
+  CIBLES.m51.compagnon = autour(CIBLES.m51, 0.6, 4.5, 0);
+}
+
+// ---------- Mécanique du ciel ----------
+const sim = { cible: "m13", H: -1, eq: 0, eqCible: 0, Am: 160, hm: 50 };
+const cible = () => CIBLES[sim.cible];
+const tslDe = (H) => cible().ad + H;
+/** Direction (monde) d'un astre, au temps sidéral local tsl (heures). */
+function dirCiel(ad, dec, tsl, out = new THREE.Vector3()) {
+  const h = (tsl - ad) * HEURE, d = dec * DEG;
+  return out.set(-Math.cos(d) * Math.sin(h), Math.sin(d), Math.cos(d) * Math.cos(h)).applyQuaternion(qVrai);
+}
+const dirAzh = (A, h, out = new THREE.Vector3()) => out.set(Math.sin(A * DEG) * Math.cos(h * DEG), Math.sin(h * DEG), -Math.cos(A * DEG) * Math.cos(h * DEG));
+const azh = (v) => [mod(Math.atan2(v.x, -v.z) / DEG, 360), Math.asin(Math.max(-1, Math.min(1, v.y))) / DEG];
+const posCible = (H = sim.H) => azh(dirCiel(cible().ad, cible().dec, tslDe(H)));
+/** Angles des deux axes de la monture (inclinée ou non par la table équatoriale) pour viser la cible. */
+const posMonture = (H = sim.H) => azh(dirCiel(cible().ad, cible().dec, tslDe(H)).applyQuaternion(coin.quaternion.clone().invert()));
+
+/** Repère du capteur quand il vise la cible à l'angle horaire H : c (visée), u (haut de l'image), r (droite de l'image).
+ *  haut : axe de la base de la monture (le zénith en azimutal, le pôle en mode équatorial). */
+function repere(H, haut, B = { c: new THREE.Vector3(), u: new THREE.Vector3(), r: new THREE.Vector3() }) {
+  dirCiel(cible().ad, cible().dec, tslDe(H), B.c);
+  B.u.copy(haut).addScaledVector(B.c, -haut.dot(B.c));
+  if (B.u.lengthSq() < 1e-12) { B.u.set(0, 0, -1); B.u.addScaledVector(B.c, -B.u.dot(B.c)); } // au zénith exact : vers le nord
+  B.u.normalize();
+  B.r.crossVectors(B.c, B.u);
+  return B;
+}
+const _n = new THREE.Vector3();
+/** Angle du nord dans l'image (°), compté depuis le haut, dans le sens des aiguilles d'une montre. */
+function angleNord(B) {
+  _n.copy(POLE).addScaledVector(B.c, -POLE.dot(B.c));
+  return Math.atan2(_n.dot(B.r), _n.dot(B.u)) / DEG;
+}
+const ecartAngle = (a, b) => mod(b - a + 180, 360) - 180;
+const _B1 = repere(0, Y), _B2 = repere(0, Y);
+/** Vitesse de rotation du champ (°/h, positive dans le sens des aiguilles d'une montre), pour l'axe de base « haut ». */
+function vitesseRotation(H, haut) {
+  const d = 1 / 120;
+  return ecartAngle(angleNord(repere(H - d, haut, _B1)), angleNord(repere(H + d, haut, _B2))) / (2 * d) * SID;
+}
+/** Position (pixels du capteur, x vers la droite, y vers le haut) d'une direction s dans le repère B. */
+function pixel(s, B) { const z = s.dot(B.c); return z > 0.9 ? [s.dot(B.r) / z / ECH_RAD, s.dot(B.u) / z / ECH_RAD] : null; }
+
+// valeurs du moment, recalculées à chaque image
+const v = { A: 0, h: 0, q: 0, vit: 0, dq: 0, arc: 0, vAz: 0, vH: 0 };
+const axeBase = () => Y.clone().applyQuaternion(coin.quaternion);
+function calculer() {
+  [v.A, v.h] = posCible();
+  const haut = axeBase(), T = POSES[S.state.pose] / 3600 * SID;
+  v.q = angleNord(repere(sim.H, Y, _B1));                     // angle parallactique (repère azimutal)
+  v.vit = vitesseRotation(sim.H, haut);
+  v.dq = ecartAngle(angleNord(repere(sim.H - T, haut, _B1)), angleNord(repere(sim.H, haut, _B2)));
+  v.arc = R_COIN * Math.abs(v.dq) * DEG;
+  const d = 1 / 120, [A1, h1] = posMonture(sim.H - d), [A2, h2] = posMonture(sim.H + d);
+  v.vAz = ecartAngle(A1, A2) / (2 * d) / 60 * SID; v.vH = (h2 - h1) / (2 * d) / 60 * SID;   // °/min
+}
+const poseMax = () => Math.abs(v.vit) < 1e-6 ? Infinity : 1 / (R_COIN * Math.abs(v.vit) * DEG / 3600);
+const enEQ = () => sim.eqCible > 0.5;
+const verdict = (arc) => arc <= 1 ? { mot: "net", couleur: C_HOR } : arc <= 3 ? { mot: "allongé", couleur: COULEURS.ambre } : { mot: "filé en arc", couleur: C_ANG };
+
+// ---------- Valeurs en direct dans les fiches : <span data-live="clé"> ----------
+const LIVE = {
+  az: () => `${fmt(v.A, 1)}° (${direction(v.A)})`,
+  h: () => v.h >= 0 ? `${fmt(v.h, 1)}°` : "sous l'horizon",
+  q: () => `${fmtSigne(v.q, 1)}°`,
+  vit: () => Math.abs(v.vit) < 0.005 ? "0 °/h" : `${fmt(Math.abs(v.vit), Math.abs(v.vit) < 10 ? 1 : 0)} °/h ${v.vit > 0 ? "↻" : "↺"}`,
+  dq: () => `${fmt(Math.abs(v.dq), Math.abs(v.dq) < 1 ? 2 : 1)}°`,
+  arc: () => `${fmt(v.arc, v.arc < 10 ? 1 : 0)} px · ${verdict(v.arc).mot}`,
+  max: () => poseMax() === Infinity ? "sans limite" : fmtDuree(poseMax()),
+  vaz: () => `${fmt(Math.abs(v.vAz), Math.abs(v.vAz) < 1 ? 2 : 1)} °/min`,
+  vh: () => `${fmt(Math.abs(v.vH), 2)} °/min ${v.vH >= 0 ? "en montant" : "en descendant"}`,
+  pose: () => fmtPose(POSES[S.state.pose]),
+};
+const live = (k) => `<span data-live="${k}">${LIVE[k]()}</span>`;
+const ligneReleve = (couleur, nom, k) => `<dt><span class="sw" style="background:${css(couleur)}"></span>${nom}</dt><dd>${live(k)}</dd>`;
+
+// ---------- Réglages ----------
+let pilote = false;
+function choisirCible(id) {
+  sim.cible = id;
+  for (const k of Object.keys(CIBLES)) document.getElementById("r-" + k)?.setAttribute("aria-pressed", String(k === id));
+  construireCible();
+  S.refreshInfo();
+}
+function choisirMonture(eq) {
+  sim.eqCible = eq ? 1 : 0;
+  document.getElementById("r-az")?.setAttribute("aria-pressed", String(!eq));
+  document.getElementById("r-eq")?.setAttribute("aria-pressed", String(eq));
+  S.refreshInfo();
+}
+
+const S = createSchema({
+  surtitre: "Support de formation · Instruments",
+  titre: "Rotation de champ",
+  sousTitre: "Exemple : Seestar S50 · Rouvroy 49° 39′ N",
+  distanceMax: 120,
+  commandes: [
+    { type: "raccourcis", id: "cible", label: "Cible", boutons: [
+      { id: "m42", label: "M42 · bas", onClick: () => choisirCible("m42") },
+      { id: "m13", label: "M13 · haut", onClick: () => choisirCible("m13") },
+      { id: "m51", label: "M51 · zénith", onClick: () => choisirCible("m51") },
+    ] },
+    { type: "raccourcis", id: "monture", label: "Monture", boutons: [
+      { id: "az", label: "Azimutale", onClick: () => choisirMonture(false) },
+      { id: "eq", label: "Mode équatorial", onClick: () => choisirMonture(true) },
+    ] },
+    { type: "curseur", id: "heure", label: "Passage au méridien", min: -6, max: 6, pas: 1 / 12, valeur: sim.H, format: fmtMeridien,
+      onInput: (x) => { if (!pilote) sim.H = x; } },
+    { type: "curseur", id: "vitesse", label: "Vitesse du temps", min: 0, max: VITESSES.length - 1, pas: 1, valeur: 3, format: (i) => fmtVitesse(VITESSES[i]) },
+    { type: "curseur", id: "pose", label: "Durée de pose", min: 0, max: POSES.length - 1, pas: 1, valeur: 2, format: (i) => fmtPose(POSES[i]) },
+    { type: "bascule", id: "reperes", label: "Repères", actif: true },
+    { type: "bascule", id: "empilement", label: "Empilement 1 h", actif: false },
+  ],
+  vues: [
+    // de l'extérieur de la sphère, côté sud-ouest, cadrée entre l'instrument et l'objet visé
+    { id: "iso", label: "3/4", pos: () => milieuVue().add(new THREE.Vector3(-28, -1, 40)), cible: () => milieuVue() },
+    // l'observateur debout à côté du Seestar, qui regarde l'objet : on tourne la tête sans quitter sa place
+    { id: "yeux", label: "Par les yeux", fov: 80, immersif: true, pos: [2.5, 5, 4],
+      cible: () => new THREE.Vector3(2.5, 5, 4).addScaledVector(dirCible(), 10) },
+    // la caméra prend la place du capteur : même visée, même champ, même « haut » que l'image
+    { id: "capteur", label: "Par le capteur", fov: 1.7, exacte: true, suivre: true,
+      pos: () => centreOptique(), cible: () => centreOptique().addScaledVector(dirCible(), R), haut: () => hautImage() },
+    // de l'ouest, face au plan du méridien : nord à gauche, sud à droite
+    { id: "meridien", label: "Méridien", pos: [-46, 11, 0.01], cible: [0, 10, 0] },
+  ],
+  apercu: [{ titre: "Sur le capteur" }, { titre: "La rotation sur tout le ciel" }],
+  aide: "3/4, Méridien : glisser pour tourner autour, molette ou pincer pour zoomer · Par les yeux : glisser pour regarder autour · Par le capteur : le ciel tel que le voit le capteur, haut de l'image en haut de l'écran · Cliquer un élément ou une étiquette : l'expliquer",
+  intro: () => `
+    <div class="eyebrow">Pourquoi l'image tourne</div>
+    ${legende([
+      { couleur: C_HOR, texte: "Une monture azimutale tourne autour de la verticale (azimut) et de l'horizontale (hauteur). Le capteur garde son grand côté dans le <strong>cercle vertical</strong> : le haut de l'image regarde toujours le zénith." },
+      { couleur: C_EQ, texte: "Le ciel, lui, tourne autour du pôle céleste. Autour de l'objet, le nord est le long du <strong>cercle horaire</strong>, qui file vers le pôle." },
+      { couleur: C_ANG, texte: "L'angle entre les deux, l'<strong>angle parallactique</strong>, change au fil de la nuit. Dans l'image, le nord tourne : tout le champ pivote autour du centre, que la monture garde fixe." },
+      { couleur: COULEURS.orange, texte: "Pendant une pose, les étoiles tracent de petits arcs, d'autant plus longs qu'elles sont loin du centre. Au coin du capteur, un arc de plus d'un pixel se voit : la pose est trop longue." },
+    ])}
+    <div class="eyebrow">${cible().nom} en ce moment${enEQ() ? " · mode équatorial" : ""}</div>
+    <dl class="releve" aria-live="off">
+      ${ligneReleve(C_HOR, "Azimut", "az")}
+      ${ligneReleve(C_HOR, "Hauteur", "h")}
+      ${ligneReleve(C_ANG, "Angle parallactique", "q")}
+      ${ligneReleve(COULEURS.orange, "Rotation du champ", "vit")}
+      ${ligneReleve(COULEURS.orange, `Pendant la pose (${live("pose")})`, "dq")}
+      ${ligneReleve(COULEURS.orange, "Arc au coin du capteur", "arc")}
+      ${ligneReleve(COULEURS.etoile, "Pose max. due à la rotation", "max")}
+    </dl>
+    <p class="spec">Pose maximale : celle qui laisse un arc d'un pixel au coin du capteur. Vitesse = 15,04 °/h × cos(latitude) × cos(azimut) ÷ cos(hauteur). Elle est nulle plein est et plein ouest, maximale au méridien, énorme près du zénith.</p>
+    <p class="spec">Les remèdes : des poses courtes réalignées à l'empilement, une table équatoriale (bouton « Mode équatorial »), ou un dérotateur qui tourne le capteur, sur les grands télescopes.</p>`,
+});
+S.camera.far = 600;
+
+// ---------- Fond et éclairage ----------
+S.ciel.visible = false;                       // le ciel de fond aléatoire cède la place à la vraie carte
+S.scene.environmentIntensity = 0.35;
+S.lumieres.contre.intensity = 0.5;
+
+// ---------- Monture : trépied, table équatoriale (coin), base d'azimut, axe de hauteur ----------
+const coin = new THREE.Group(); coin.position.set(0, TH, 0); S.scene.add(coin);   // s'incline en mode équatorial
+const azGroup = new THREE.Group(); coin.add(azGroup);
+const altGroup = new THREE.Group(); altGroup.position.set(0, YA, 0); azGroup.add(altGroup);
+const centreOptique = () => altGroup.localToWorld(new THREE.Vector3(XT, 0, 0));
+const ouvert = (m) => { m.material.side = THREE.DoubleSide; return m; };
+
+const trepied = S.part("trepied", "Trépied", {
+  ancre: [1.5, 0.9, 0.6],
+  texte: "Le Seestar se pose sur un petit trépied photo. En mode azimutal, il suffit qu'il soit à peu près de niveau : ni boussole, ni mise en station. La monture trouve seule où elle vise en photographiant le ciel et en reconnaissant les étoiles.",
+  chiffres: "Mise de niveau seulement · pointage par reconnaissance des étoiles (plate solving)",
+});
+{
+  S.add(trepied, mesh(new THREE.CylinderGeometry(0.42, 0.5, 0.3, 32), M.noir(), 0, TH - 0.15, 0));
+  S.add(trepied, mesh(new THREE.CylinderGeometry(0.1, 0.1, TH - 0.8, 16), M.alu(), 0, (TH + 0.4) / 2, 0));
+  for (let k = 0; k < 3; k++) {
+    const a = (k * 120 + 60) * DEG, haut = new THREE.Vector3(Math.sin(a) * 0.35, TH - 0.25, -Math.cos(a) * 0.35);
+    const bas = new THREE.Vector3(Math.sin(a) * 1.7, 0.05, -Math.cos(a) * 1.7), d = bas.clone().sub(haut);
+    const jambe = S.add(trepied, mesh(new THREE.CylinderGeometry(0.08, 0.06, d.length(), 12), M.alu()));
+    jambe.position.copy(haut).addScaledVector(d, 0.5); jambe.quaternion.setFromUnitVectors(Y, d.normalize());
+    S.add(trepied, mesh(new THREE.SphereGeometry(0.1, 12, 8), M.caoutchouc(), bas.x, 0.06, bas.z));
+  }
+}
+
+const table = S.part("table", "Table équatoriale", {
+  ancre: [0, 0.4, 1.0],
+  texte: "Un coin incliné, glissé entre le trépied et le Seestar. Il penche l'axe d'azimut vers le nord jusqu'à le rendre parallèle à l'axe de la Terre : il vise alors le pôle céleste, à 49,6° au-dessus de l'horizon nord. Cet axe suit le ciel à lui seul, et le capteur tourne avec les étoiles : plus de rotation de champ. L'application du Seestar propose ce mode équatorial depuis 2025, avec une mise en station guidée.",
+  chiffres: "Axe incliné à la latitude : 49,6° au-dessus de l'horizon nord · poses unitaires possibles jusqu'à 60 s · rotation de champ nulle",
+});
+// la charnière est au bord nord du plateau ; le plateau se relève côté sud
+const plateau = new THREE.Group(), flancs = [];
+const L_COIN = 1.4, ALPHA = (90 - LAT) * DEG;
+{
+  S.add(table, mesh(new THREE.BoxGeometry(1.5, 0.12, 1.5), M.alu(), 0, TH + 0.06, 0));
+  plateau.add(mesh(new THREE.BoxGeometry(1.4, 0.1, L_COIN), M.peinture(), 0, 0.05, L_COIN / 2));
+  plateau.add(mesh(axeX(new THREE.CylinderGeometry(0.07, 0.07, 1.4, 16)), M.alu(), 0, 0, 0));
+  S.add(table, plateau);
+  for (const sx of [-1, 1]) { // flancs du coin, en triangle rectangle : la pente fait l'angle 90° − latitude
+    const s = new THREE.Shape(); s.moveTo(0, 0); s.lineTo(L_COIN * Math.cos(ALPHA), 0); s.lineTo(L_COIN * Math.cos(ALPHA), L_COIN * Math.sin(ALPHA)); s.closePath();
+    const g = new THREE.ExtrudeGeometry(s, { depth: 0.08, bevelEnabled: false }); g.rotateY(-Math.PI / 2);
+    flancs.push(S.add(table, mesh(g, M.alu(), sx * 0.66 + 0.04, TH + 0.12, -L_COIN / 2)));
+  }
+}
+
+const azimut = S.part("azimut", "Axe d'azimut", {
+  parent: azGroup, ancre: [0.9, 0.2, 0.7],
+  texte: "La base tourne autour d'un axe vertical : c'est l'azimut, la direction gauche-droite. Pour suivre un objet, son moteur tourne à une vitesse qui change sans cesse, très vite près du zénith. Mais rien ne fait tourner le capteur sur lui-même : c'est ce qui manque pour suivre aussi la rotation du ciel.",
+  chiffres: "Rotation sur 360° · moteur pas à pas",
+  extra: () => `<p class="spec" aria-live="off">Pour suivre ${cible().nom} en ce moment : ${live("vaz")} en azimut.</p>`,
+});
+S.add(azimut, mesh(new THREE.CylinderGeometry(0.78, 0.82, 0.3, 48), M.noir(), 0, 0.15, 0));
+S.add(azimut, mesh(new THREE.TorusGeometry(0.8, 0.025, 8, 64).rotateX(Math.PI / 2), M.alu(), 0, 0.3, 0));
+
+const bras = S.part("bras", "Bras et moteurs", {
+  parent: azGroup, ancre: [0.45, 2.6, 0],
+  texte: "Le corps du Seestar porte la batterie, l'ordinateur et les deux moteurs. Le bras tient la lunette d'un seul côté et la fait basculer en hauteur. Tout se commande depuis l'application du téléphone : pointage, suivi, poses, empilement.",
+  chiffres: "Masse ≈ 2,5 kg · batterie intégrée · Wi-Fi",
+});
+S.add(bras, mesh(new RoundedBoxGeometry(0.64, 2.4, 1.36, 4, 0.14), M.noir(), 0.42, 0.3 + 1.2, 0));
+S.add(bras, mesh(new THREE.BoxGeometry(0.02, 0.5, 0.06), new THREE.MeshBasicMaterial({ color: COULEURS.froid }), 0.745, 1.9, 0.45));
+
+const hauteur = S.part("hauteur", "Axe de hauteur", {
+  parent: altGroup, ancre: [0.15, 0.55, -0.2],
+  texte: "Un axe horizontal, en haut du bras, fait basculer la lunette de l'horizon vers le zénith. Combiné à l'azimut, il pointe partout. Mais la lunette ne fait que monter et descendre dans le cercle vertical : le grand côté du capteur reste dans ce cercle, tourné vers le zénith.",
+  chiffres: "Hauteur de 0° (horizon) à 90° (zénith)",
+  extra: () => `<p class="spec" aria-live="off">Pour suivre ${cible().nom} en ce moment : ${live("vh")}.</p>`,
+});
+S.add(hauteur, mesh(axeX(new THREE.CylinderGeometry(0.36, 0.36, 0.16, 40)), M.alu(), 0.05, 0, 0));
+
+const tube = S.part("tube", "Lunette 50/250", {
+  parent: altGroup, ancre: [XT, 0.55, -0.8],
+  texte: "Une petite lunette apochromatique, un triplet de 50 mm de diamètre et de 250 mm de focale. Elle ne sert pas à l'œil : le capteur est directement à son foyer. Sa courte focale donne un grand champ, mais ce n'est pas la focale qui fixe la rotation de champ : à angle tourné égal, l'arc en pixels ne dépend que du nombre de pixels du capteur.",
+  chiffres: "D = 50 mm · F = 250 mm · f/5 · triplet apochromatique",
+});
+S.add(tube, mesh(new RoundedBoxGeometry(0.74, 0.74, 2.3, 4, 0.12), M.peinture(), XT, 0, 0.22));
+S.add(tube, ouvert(mesh(new THREE.CylinderGeometry(0.3, 0.3, 0.12, 40, 1, true).rotateX(Math.PI / 2), M.noir(), XT, 0, -0.95)));
+S.add(tube, mesh(new THREE.CircleGeometry(0.25, 40).rotateY(Math.PI), M.lentille(), XT, 0, -0.9));
+
+const capteur = S.part("capteur", "Capteur", {
+  parent: altGroup, ancre: [XT, 0.42, 1.45],
+  texte: "Le capteur Sony IMX462 est fixé au fond de la lunette, son grand côté dans le sens de la hauteur. En monture azimutale, le haut de l'image regarde donc toujours le zénith. C'est là toute l'origine de la rotation de champ : le capteur garde sa position par rapport à l'horizon, pas par rapport aux étoiles.",
+  chiffres: "1 080 × 1 920 pixels de 2,9 µm · 2,39″ par pixel · champ 0,72° × 1,28° · coin à 1 101 pixels du centre",
+  extra: () => `<p class="spec">Au coin, l'arc vaut 1 101 px × l'angle tourné (en radians) : 1° de rotation donne 19 px. Ce chiffre ne dépend que du nombre de pixels : un capteur APS-C de 6 000 × 4 000 pixels, dont le coin est à 3 606 px du centre, est trois fois plus sensible à la rotation, quelle que soit la focale.</p>`,
+});
+S.add(capteur, mesh(new THREE.BoxGeometry(0.5, 0.62, 0.04), M.noir(), XT, 0, 1.39));
+S.add(capteur, mesh(new THREE.PlaneGeometry(0.17, 0.3), new THREE.MeshBasicMaterial({ color: C_HOR, transparent: true, opacity: 0.85 }), XT, 0, 1.415));
+
+// ---------- Sol et sphère céleste ----------
+const sphere = new THREE.Group(); S.scene.add(sphere);   // centrée sur l'axe optique, orientation fixe
+const voute = new THREE.Group(); sphere.add(voute);      // tourne avec les étoiles
+const U = { yc: { value: 0 }, sous: { value: 0.05 }, fin: { value: 0 }, echelle: { value: 1 } };
+const FONDU = "mix(sous, 1.0, smoothstep(-0.4, 0.4, w.y - yc))";
+function matLigne(couleur, opacite) {
+  return new THREE.ShaderMaterial({
+    uniforms: { couleur: { value: new THREE.Color(couleur) }, opacite: { value: opacite }, sous: U.sous, yc: U.yc },
+    vertexShader: `uniform float sous, yc; varying float vA;
+      void main() { vec4 w = modelMatrix * vec4(position, 1.0); vA = ${FONDU}; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: `uniform vec3 couleur; uniform float opacite; varying float vA;
+      void main() { float a = opacite * vA; if (a < 0.003) discard; gl_FragColor = vec4(couleur, a);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false,
+  });
+}
+const ligneDyn = (couleur, op, n) => {
+  const g = new THREE.BufferGeometry().setAttribute("position", new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  const l = new THREE.Line(g, matLigne(couleur, op)); l.frustumCulled = false; return l;
+};
+const poserLigne = (l, pts) => {
+  const a = l.geometry.attributes.position;
+  for (let i = 0; i < a.count; i++) { const p = pts[Math.min(i, pts.length - 1)]; a.setXYZ(i, p.x, p.y, p.z); }
+  a.needsUpdate = true;
+};
+
+const sol = S.part("horizon", "Horizon", {
+  etiquette: false,
+  texte: "Le plan horizontal qui passe par l'instrument. La hauteur d'un astre se compte depuis lui, l'azimut le long de lui à partir du nord. Une monture azimutale est construite sur ce repère : ses deux axes sont la verticale et une horizontale.",
+  chiffres: "Azimut : 0° nord, 90° est, 180° sud, 270° ouest · hauteur : 0° à l'horizon, 90° au zénith",
+});
+const matSol = M.sol(); matSol.transparent = true; matSol.opacity = 0.92;
+// le sol, plat autour de l'instrument, remonte doucement au loin jusqu'à l'horizon de l'instrument (à la hauteur de son axe)
+{
+  const yh = TH + YA, profil = [[0, 0], [R * 0.6, 0], [R * 0.8, yh * 0.25], [R * 0.92, yh * 0.65], [R * 0.999, yh]].map(([x, y]) => new THREE.Vector2(x, y));
+  const terrain = S.add(sol, mesh(new THREE.LatheGeometry(profil, 128), matSol));
+  terrain.material.side = THREE.DoubleSide; terrain.renderOrder = -2;
+}
+{
+  const pts = Array.from({ length: 129 }, (_, i) => new THREE.Vector3(Math.cos(i / 64 * Math.PI) * R, 0, Math.sin(i / 64 * Math.PI) * R));
+  sphere.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), matLigne(0xc4d0e0, 0.55)));
+  // méridien (nord, zénith, sud), discret
+  const m = Array.from({ length: 97 }, (_, i) => new THREE.Vector3(0, Math.sin(i / 96 * Math.PI) * R, -Math.cos(i / 96 * Math.PI) * R));
+  sphere.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(m), matLigne(0xc4d0e0, 0.2)));
+}
+const surSphere = (x) => sphere.localToWorld(x.clone());
+for (const [nom, A] of [["Nord", 0], ["Est", 90], ["Sud", 180], ["Ouest", 270]]) {
+  const p = dirAzh(A, 0).multiplyScalar(R + 0.8);
+  S.label(nom, () => surSphere(p), { partId: "horizon" });
+}
+
+// la vraie carte du ciel (étoiles jusqu'à la magnitude 5) et les étoiles faibles autour des cibles
+function teinteBV(bv) {
+  const P = [[-0.3, 0.62, 0.72, 1], [0, 0.8, 0.86, 1], [0.6, 1, 0.96, 0.88], [1.0, 1, 0.85, 0.65], [1.6, 1, 0.7, 0.45]];
+  let k = 0; while (k < P.length - 2 && bv > P[k + 1][0]) k++;
+  const [a, b] = [P[k], P[k + 1]], t = Math.min(1, Math.max(0, (bv - a[0]) / (b[0] - a[0])));
+  return new THREE.Color().setRGB(a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t, THREE.SRGBColorSpace);
+}
+const surVoute = (adH, dec, r = R * 0.99) => {
+  const h = -adH * HEURE, d = dec * DEG;
+  return new THREE.Vector3(-Math.cos(d) * Math.sin(h), Math.sin(d), Math.cos(d) * Math.cos(h)).multiplyScalar(r);
+};
+/** Nuage d'étoiles : faibles = visibles seulement quand on zoome (vue « Par le capteur »). */
+function nuage(liste, faibles) {
+  const n = liste.length, pos = new Float32Array(n * 3), col = new Float32Array(n * 3), mag = new Float32Array(n);
+  liste.forEach((e, i) => {
+    pos.set(surVoute(e.ad, e.dec).toArray(), i * 3);
+    const c = teinteBV(e.bv ?? 0.6); col.set([c.r, c.g, c.b], i * 3);
+    mag[i] = e.mag;
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("teinte", new THREE.BufferAttribute(col, 3));
+  g.setAttribute("mag", new THREE.BufferAttribute(mag, 1));
+  const p = new THREE.Points(g, new THREE.ShaderMaterial({
+    uniforms: U,
+    vertexShader: `attribute float mag; attribute vec3 teinte; uniform float sous, yc, fin, echelle; varying vec3 vC; varying float vA;
+      void main() {
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        vA = ${faibles ? "clamp(1.7 - 0.11 * mag, 0.45, 1.0) * fin" : "clamp(1.3 - 0.13 * mag, 0.35, 1.0)"} * ${FONDU};
+        vC = teinte;
+        gl_PointSize = ${faibles ? "max(2.6, 17.0 - 1.15 * mag)" : "max(2.4, 10.5 - 1.6 * mag)"} * echelle;
+        gl_Position = projectionMatrix * viewMatrix * w;
+      }`,
+    fragmentShader: `varying vec3 vC; varying float vA;
+      void main() {
+        float d = length(gl_PointCoord - 0.5) * 2.0; if (d > 1.0) discard;
+        float c = pow(1.0 - d, 1.6) + 0.6 * (1.0 - smoothstep(0.0, 0.35, d));
+        gl_FragColor = vec4(vC, min(1.0, c) * vA * 1.4);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  }));
+  p.frustumCulled = false;
+  voute.add(p);
+  return p;
+}
+nuage(ETOILES.map(([ad, dec, mag, bv]) => ({ ad: ad / 15, dec, mag, bv })), false);
+let nuageCible = null;
+const objets = new THREE.Group(); voute.add(objets);
+
+// ---------- L'objet visé ----------
+const pCible = S.part("cible", "Objet visé", {
+  etiquette: false, parent: voute,
+  extra: () => `<p class="spec">${cible().long}</p><p>${cible().texte}</p><p class="spec">${cible().chiffres}</p>
+    <p class="spec" aria-live="off">En ce moment : azimut ${live("az")} · hauteur ${live("h")}</p>`,
+});
+const anneau = halo(COULEURS.etoile, 1.4); sphere.add(anneau);
+const lblCible = S.label("", () => surSphere(dirCible().multiplyScalar(R).add(new THREE.Vector3(0, 1.0, 0))), { partId: "cible", visible: () => S.camera.fov > 10 });
+// trajet de la nuit : le cercle de déclinaison de la cible, fixe (il ne tourne pas avec les étoiles)
+const trajet = ligneDyn(C_EQ, 0.28, 241); sphere.add(trajet);
+function construireCible() {
+  const c = cible();
+  if (nuageCible) { voute.remove(nuageCible); nuageCible.geometry.dispose(); nuageCible.material.dispose(); }
+  nuageCible = nuage([...c.etoiles, ...(c.amas || [])].filter((e) => e.mag > 5), true);
+  objets.clear();
+  const tache = (adH, dec, couleur, taille, op) => { const s = halo(couleur, taille); s.material.opacity = op; s.position.copy(surVoute(adH, dec, R * 0.985)); objets.add(s); };
+  if (sim.cible === "m42") tache(c.ad, c.dec, C_ANG, R * 0.018, 0.55);
+  if (sim.cible === "m13") tache(c.ad, c.dec, 0xdfe6f0, R * 0.0045, 0.5);
+  if (sim.cible === "m51") { tache(c.ad, c.dec, 0xdfe6f0, R * 0.0028, 0.8); tache(c.compagnon.ad, c.compagnon.dec, 0xdfe6f0, R * 0.0012, 0.6); }
+  // cible cliquable : une petite sphère invisible
+  S.viderElement(pCible);
+  S.add(pCible, mesh(new THREE.SphereGeometry(0.6, 12, 8), new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }), ...surVoute(c.ad, c.dec).toArray()));
+  pCible.nom = c.long;
+  lblCible.el.textContent = c.nom;
+  const pts = Array.from({ length: 241 }, (_, i) => dirCiel(c.ad, c.dec, c.ad + (i / 240) * 24 - 12).multiplyScalar(R * 0.997));
+  poserLigne(trajet, pts);
+}
+const dirCible = () => dirCiel(cible().ad, cible().dec, tslDe(sim.H));
+const milieuVue = () => new THREE.Vector3(0, TH + YA, 0).addScaledVector(dirCible(), Math.max(0, posCible()[1]) > 0 ? 14 : 6);
+
+// ---------- Repères sur le ciel : cercle vertical, cercle horaire, angle parallactique, cadre du capteur ----------
+const reperes = new THREE.Group(); sphere.add(reperes);
+const N_ARC = 64;
+const lVert = ligneDyn(C_HOR, 0.75, N_ARC + 1), lHor = ligneDyn(C_EQ, 0.75, N_ARC + 1), lAng = ligneDyn(C_ANG, 0.95, 33);
+const lCadre = ligneDyn(0xeef3fa, 0.9, 5), lHautCadre = ligneDyn(0xeef3fa, 0.9, 3), lVisee = ligneDyn(C_EQ, 0.35, 2);
+reperes.add(lVert, lHor, lAng, lCadre, lHautCadre, lVisee);
+const zenith = new THREE.Vector3(0, R, 0);
+const marqueZ = halo(C_HOR, 1.0); marqueZ.position.copy(zenith); reperes.add(marqueZ);
+const marqueP = halo(C_EQ, 1.0); marqueP.position.copy(POLE).multiplyScalar(R); reperes.add(marqueP);
+
+S.part("verticale", "Cercle vertical", {
+  etiquette: false,
+  texte: "Le grand cercle qui monte de l'horizon au zénith en passant par l'objet. La monture azimutale fait glisser la lunette le long de lui (hauteur), puis le fait pivoter autour du zénith (azimut). Le grand côté du capteur reste dans ce cercle : le haut de l'image regarde le zénith.",
+  chiffres: "Il passe toujours par le zénith · il tourne autour de lui quand l'azimut change",
+});
+S.part("horaire", "Cercle horaire", {
+  etiquette: false,
+  texte: "Le grand cercle qui va du pôle céleste à l'objet. Il donne la direction du nord autour de l'objet. Attaché aux étoiles, il tourne avec elles autour du pôle, une fois par jour sidéral.",
+  chiffres: "Il passe toujours par le pôle céleste nord, à 49,6° au-dessus de l'horizon nord à Rouvroy",
+});
+S.part("parallactique", "Angle parallactique", {
+  etiquette: false,
+  texte: "L'angle, au niveau de l'objet, entre la direction du zénith et celle du pôle : c'est l'angle du nord dans l'image d'une monture azimutale. Il est nul au passage au méridien, au sud du zénith, et change tout au long de la nuit. La vitesse à laquelle il change est la vitesse de rotation du champ.",
+  chiffres: "Vitesse = 15,04 °/h × cos(latitude) × cos(azimut) ÷ cos(hauteur) · à Rouvroy : 9,74 °/h × cos A ÷ cos h",
+  extra: () => `<p class="spec" aria-live="off">${cible().nom} en ce moment : ${live("q")}, et il change de ${live("vit")}.</p>
+    <p class="spec">Le signe ↻ indique une rotation de l'image dans le sens des aiguilles d'une montre, ↺ dans l'autre sens. Le sens s'inverse entre le ciel au nord et le ciel au sud du zénith.</p>`,
+});
+const posVert = new THREE.Vector3(), posHor = new THREE.Vector3(), posAng = new THREE.Vector3(), posZ = zenith.clone().add(new THREE.Vector3(0, 1.0, 0)), posP = POLE.clone().multiplyScalar(R + 1.0);
+const enVueLarge = () => S.camera.fov > 10 && S.state.reperes && v.h > -2;
+S.label("Cercle vertical", () => surSphere(posVert), { partId: "verticale", visible: enVueLarge });
+S.label("Cercle horaire", () => surSphere(posHor), { partId: "horaire", visible: enVueLarge });
+const lblAng = S.label("", () => surSphere(posAng), { partId: "parallactique", visible: () => enVueLarge() && !enEQ() });
+S.label("Zénith", () => surSphere(posZ), { partId: "verticale", visible: enVueLarge });
+S.label("Pôle nord céleste", () => surSphere(posP), { partId: "horaire", visible: enVueLarge });
+
+const _c = new THREE.Vector3(), _t = new THREE.Vector3(), _B = repere(0, Y);
+function majReperes() {
+  const c = dirCible(), [A, h] = [v.A, v.h];
+  // cercle vertical : de l'horizon au zénith par l'objet
+  const pv = []; for (let i = 0; i <= N_ARC; i++) pv.push(dirAzh(A, 90 * i / N_ARC).multiplyScalar(R * 0.996));
+  poserLigne(lVert, pv);
+  posVert.copy(dirAzh(A, Math.max(4, h / 2))).multiplyScalar(R);
+  // cercle horaire : de 25° sous l'objet jusqu'au pôle
+  const d0 = Math.max(-90, cible().dec - 25), ph = [];
+  for (let i = 0; i <= N_ARC; i++) ph.push(dirCiel(cible().ad, d0 + (90 - d0) * i / N_ARC, tslDe(sim.H)).multiplyScalar(R * 0.996));
+  poserLigne(lHor, ph);
+  posHor.copy(dirCiel(cible().ad, (cible().dec + 90) / 2 + 4, tslDe(sim.H))).multiplyScalar(R);
+  // angle parallactique : petit arc autour de l'objet, du zénith vers le pôle
+  repere(sim.H, Y, _B);
+  const q = angleNord(_B) * DEG, rho = 7 * DEG, pa = [];
+  for (let i = 0; i <= 32; i++) {
+    const a = q * i / 32;
+    _t.copy(_B.u).multiplyScalar(Math.cos(a)).addScaledVector(_B.r, Math.sin(a));
+    pa.push(_c.copy(_B.c).multiplyScalar(Math.cos(rho)).addScaledVector(_t, Math.sin(rho)).multiplyScalar(R * 0.996).clone());
+  }
+  poserLigne(lAng, pa);
+  _t.copy(_B.u).multiplyScalar(Math.cos(q / 2)).addScaledVector(_B.r, Math.sin(q / 2));
+  posAng.copy(_B.c).multiplyScalar(Math.cos(rho * 1.9)).addScaledVector(_t, Math.sin(rho * 1.9)).multiplyScalar(R);
+  const t = `Angle parallactique ${fmtSigne(v.q, 0)}°`;
+  if (lblAng.el.textContent !== t) lblAng.el.textContent = t;
+  // cadre du capteur, à sa vraie taille (0,72° × 1,28°), orienté selon l'axe de base de la monture
+  repere(sim.H, axeBase(), _B);
+  const X = NX / 2 * ECH_RAD, Yh = NY / 2 * ECH_RAD;
+  const coinC = (sx, sy) => _c.copy(_B.c).addScaledVector(_B.r, sx * X).addScaledVector(_B.u, sy * Yh).normalize().multiplyScalar(R * 0.994).clone();
+  poserLigne(lCadre, [coinC(-1, -1), coinC(1, -1), coinC(1, 1), coinC(-1, 1), coinC(-1, -1)]);
+  // petit triangle sur le bord du haut : le haut de l'image
+  const pointe = (sx, sy) => _c.copy(_B.c).addScaledVector(_B.r, sx * X).addScaledVector(_B.u, sy * Yh).normalize().multiplyScalar(R * 0.994).clone();
+  poserLigne(lHautCadre, [pointe(-0.25, 1), pointe(0, 1.1), pointe(0.25, 1)]);
+  const o = new THREE.Vector3(); poserLigne(lVisee, [o, c.clone().multiplyScalar(R * 0.99)]);
+}
+const hautImage = () => repere(sim.H, axeBase(), _B).u.clone();
+
+// ---------- Encart 1 : sur le capteur (une pose, ou l'empilement d'une heure de poses) ----------
+function preparer(cv, ratio) {
+  const W = cv.clientWidth; if (!W) return null;
+  const H = Math.round(W * ratio), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  }
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  return { ctx, W, H };
+}
+const rgba = (hex, a) => `rgba(${(hex >> 16) & 255},${(hex >> 8) & 255},${hex & 255},${a})`;
+// une étoile (cœur plein et halo doux), dessinée une fois puis recopiée
+const imageEtoile = (() => {
+  const cv = document.createElement("canvas"); cv.width = cv.height = 32;
+  const g = cv.getContext("2d"), rg = g.createRadialGradient(16, 16, 0, 16, 16, 16);
+  rg.addColorStop(0, rgba(COULEURS.etoile, 1)); rg.addColorStop(0.42, rgba(COULEURS.etoile, 1)); rg.addColorStop(0.5, rgba(COULEURS.etoile, 0.35)); rg.addColorStop(1, rgba(COULEURS.etoile, 0));
+  g.fillStyle = rg; g.fillRect(0, 0, 32, 32);
+  return cv;
+})();
+const rayonEtoile = (mag, e) => Math.max(0.55, (12.8 - mag) * 0.32) * e;
+const _s = new THREE.Vector3(), _P = repere(0, Y);
+/** Dessine l'objet et les étoiles du champ sur le capteur, vu dans le repère B, avec les traînées de la pose (temps H0 → H1). */
+function dessinerChamp(ctx, cx, cy, k, e, B, H0, H1, haut, trainees) {
+  const c = cible(), tsl = tslDe(H1);
+  // l'objet lui-même : nébuleuse, amas ou galaxie
+  if (sim.cible === "m42") {
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, 760 * k);
+    g.addColorStop(0, rgba(C_ANG, 0.42)); g.addColorStop(0.45, rgba(C_ANG, 0.16)); g.addColorStop(1, rgba(C_ANG, 0));
+    ctx.fillStyle = g; ctx.fillRect(cx - 800 * k, cy - 800 * k, 1600 * k, 1600 * k);
+  } else {
+    const taches = sim.cible === "m13" ? [[c, 200, 0.5]] : [[c, 120, 0.55], [c.compagnon, 50, 0.4]];
+    for (const [o, ray, a] of taches) {
+      const p = pixel(dirCiel(o.ad, o.dec, tsl, _s), B); if (!p) continue;
+      const x = cx + p[0] * k, y = cy - p[1] * k, g = ctx.createRadialGradient(x, y, 0, x, y, ray * k);
+      g.addColorStop(0, `rgba(223,230,240,${a})`); g.addColorStop(1, "rgba(223,230,240,0)");
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, ray * k, 0, 2 * Math.PI); ctx.fill();
+    }
+  }
+  const liste = [...c.etoiles, ...(c.amas || [])];
+  if (trainees && H1 - H0 > 0) {
+    ctx.strokeStyle = rgba(C_EQ, 0.55); ctx.lineWidth = Math.max(0.8, 1.1 * e); ctx.lineCap = "round";
+    const n = 18;
+    const etapes = Array.from({ length: n + 1 }, (_, i) => { const Hi = H0 + (H1 - H0) * i / n; return { Hi, B: repere(Hi, haut, { c: new THREE.Vector3(), u: new THREE.Vector3(), r: new THREE.Vector3() }) }; });
+    for (const st of liste) {
+      if (st.mag > 12.5) continue;
+      ctx.beginPath(); let ouvert = false;
+      for (const { Hi, B: Bi } of etapes) {
+        const p = pixel(dirCiel(st.ad, st.dec, tslDe(Hi), _s), Bi);
+        if (!p) { ouvert = false; continue; }
+        const x = cx + p[0] * k, y = cy - p[1] * k;
+        if (ouvert) ctx.lineTo(x, y); else ctx.moveTo(x, y);
+        ouvert = true;
+      }
+      ctx.stroke();
+    }
+  }
+  for (const st of liste) {
+    const p = pixel(dirCiel(st.ad, st.dec, tsl, _s), B); if (!p) continue;
+    const r = rayonEtoile(st.mag, e) * 2.2;
+    ctx.drawImage(imageEtoile, cx + p[0] * k - r, cy - p[1] * k - r, 2 * r, 2 * r);
+  }
+}
+const rotHoraire = (x, y, a) => [x * Math.cos(a) + y * Math.sin(a), -x * Math.sin(a) + y * Math.cos(a)];
+const couverture = document.createElement("canvas"); couverture.width = 90; couverture.height = 160;
+const imgCouverture = couverture.getContext("2d").createImageData(90, 160);
+let texteCapteur = "";
+function dessinerCapteur() {
+  const ap = S.apercus[0], z = preparer(ap.canvas, 0.98);
+  if (!z) return;
+  const { ctx, W, H } = z, e = Math.max(0.72, W / 260);   // textes lisibles même dans le petit encart du téléphone
+  const top = 16 * e, Hs = H - top - 2, k = Hs / NY, Ws = NX * k, x0 = 1, y0 = top, cx = x0 + Ws / 2, cy = y0 + Hs / 2;
+  const haut = axeBase(), T = POSES[S.state.pose] / 3600 * SID, empile = S.state.empilement;
+  ctx.font = `bold ${9.5 * e}px Arial`; ctx.fillStyle = css(COULEURS.accent); ctx.textAlign = "left";
+  ctx.fillText(empile ? "1 H DE POSES EMPILÉES" : `UNE POSE · ${fmtPose(POSES[S.state.pose])}`, x0, 10 * e);
+  // le capteur
+  ctx.save(); ctx.beginPath(); ctx.rect(x0, y0, Ws, Hs); ctx.clip();
+  ctx.fillStyle = "#03060c"; ctx.fillRect(x0, y0, Ws, Hs);
+  const visible = v.h > 0;
+  const B = repere(sim.H, haut, _P);
+  let stats = null;
+  if (visible && empile) stats = dessinerEmpilement(ctx, x0, y0, Ws, Hs, k, e, haut, T);
+  if (visible) dessinerChamp(ctx, cx, cy, k, e, B, sim.H - T, sim.H, haut, !empile);
+  ctx.restore();
+  ctx.strokeStyle = rgba(C_HOR, 0.7); ctx.lineWidth = 1; ctx.strokeRect(x0 + 0.5, y0 + 0.5, Ws - 1, Hs - 1);
+  ctx.strokeStyle = "rgba(255,255,255,0.25)";
+  ctx.beginPath(); ctx.moveTo(cx - 5 * e, cy); ctx.lineTo(cx + 5 * e, cy); ctx.moveTo(cx, cy - 5 * e); ctx.lineTo(cx, cy + 5 * e); ctx.stroke();
+  ctx.font = `${10.5 * e}px Arial`; ctx.fillStyle = "#c4d0e0"; ctx.textAlign = "center";
+  ctx.fillText(sim.eq > 0.5 ? "↑ nord" : "↑ zénith", cx, y0 + 13 * e);
+  // colonne de droite : loupe sur le coin, ou bilan de l'empilement
+  const xr = x0 + Ws + 12 * e, L = Math.min(W - xr - 1, Hs * 0.6);
+  ctx.textAlign = "left";
+  if (!visible) {
+    ctx.fillStyle = "#c4d0e0"; ctx.font = `${11 * e}px Arial`;
+    ctx.fillText("Sous l'horizon", xr, y0 + 14 * e);
+  } else if (empile) {
+    const N = Math.round(3600 / POSES[S.state.pose]);
+    const lignes = [["Rotation en 1 h", `${fmt(stats.total, 0)}°`], ["Zone complète", `${fmt(stats.complet * 100, 0)} %`], ["Poses gardées", `${Math.round(stats.n / 13 * N)} sur ${N}`]];
+    lignes.forEach(([t, val], i) => {
+      ctx.fillStyle = "#8b9ab0"; ctx.font = `${10 * e}px Arial`; ctx.fillText(t, xr, y0 + (12 + i * 34) * e);
+      ctx.fillStyle = "#eef3fa"; ctx.font = `${15 * e}px Arial`; ctx.fillText(val, xr, y0 + (29 + i * 34) * e);
+    });
+    ctx.fillStyle = "#8b9ab0"; ctx.font = `${10 * e}px Arial`;
+    ctx.fillText("Coins sombres :", xr, y0 + 120 * e); ctx.fillText("moins de poses,", xr, y0 + 133 * e); ctx.fillText("plus de bruit", xr, y0 + 146 * e);
+  } else dessinerLoupe(ctx, xr, y0, L, e, Ws, Hs, x0);
+
+  const c = cible(), vd = verdict(v.arc);
+  const t = !visible ? `<h2>${c.nom}</h2><p>L'objet est sous l'horizon à cette heure.</p>`
+    : empile ? `<h2>${c.nom}</h2><p>Une heure de poses de ${fmtPose(POSES[S.state.pose])}, réalignées par rotation sur la dernière : les étoiles se superposent, mais les cadres ne coïncident plus. Le champ a tourné de <strong>${fmt(stats.total, 0)}°</strong> ; seuls <strong>${fmt(stats.complet * 100, 0)} %</strong> de l'image ont reçu toutes les poses.</p>`
+    : `<h2>${c.nom}</h2><p>Pendant la pose de ${fmtPose(POSES[S.state.pose])}, le champ tourne de <strong>${LIVE.dq()}</strong>. Au coin, l'étoile trace un arc de <strong>${fmt(v.arc, v.arc < 10 ? 1 : 0)} px</strong> : <span style="color:${css(vd.couleur)}">${vd.mot}</span>.</p>`;
+  if (t !== texteCapteur) { texteCapteur = t; ap.legende.innerHTML = t; }
+}
+/** Loupe sur le coin haut droit du capteur : la traînée d'une étoile, pixel par pixel. */
+function dessinerLoupe(ctx, xr, y0, L, e, Ws, Hs, x0) {
+  // étoile témoin : la plus proche du coin dont toute la traînée reste sur le capteur (arc centré sur la diagonale)
+  const a = v.dq * DEG, diag = Math.atan2(NY / 2, NX / 2), da = Math.abs(a) / 2;
+  const r = Math.min(R_COIN - 5, (NX / 2 - 3) / Math.cos(Math.max(0, diag - da)), (NY / 2 - 3) / Math.sin(Math.min(Math.PI / 2, diag + da)));
+  const pts = Array.from({ length: 41 }, (_, i) => { const t = diag + a / 2 - a * i / 40; return [r * Math.cos(t), r * Math.sin(t)]; });
+  const xs = pts.map((p) => p[0]), ys = pts.map((p) => p[1]);
+  const mx = (Math.min(...xs) + Math.max(...xs)) / 2, my = (Math.min(...ys) + Math.max(...ys)) / 2;
+  const etendue = Math.max(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  const V = [8, 16, 32, 64, 128, 256, 512, 1024].find((n) => n >= etendue * 1.25 + 6) || 1024;
+  const kl = L / V, X = (x) => xr + L / 2 + (x - mx) * kl, Yp = (y) => y0 + L / 2 - (y - my) * kl;
+  ctx.save(); ctx.beginPath(); ctx.rect(xr, y0, L, L); ctx.clip();
+  ctx.fillStyle = "#03060c"; ctx.fillRect(xr, y0, L, L);
+  // grille des pixels (ou d'un groupe de pixels quand la loupe s'élargit)
+  const pas = V <= 32 ? 1 : V / 16;
+  ctx.strokeStyle = "rgba(255,255,255,0.07)"; ctx.lineWidth = 1; ctx.beginPath();
+  for (let gx = Math.floor((mx - V) / pas) * pas; gx <= mx + V; gx += pas) { ctx.moveTo(X(gx), y0); ctx.lineTo(X(gx), y0 + L); }
+  for (let gy = Math.floor((my - V) / pas) * pas; gy <= my + V; gy += pas) { ctx.moveTo(xr, Yp(gy)); ctx.lineTo(xr + L, Yp(gy)); }
+  ctx.stroke();
+  // l'étoile (≈ 2 px de diamètre) étalée le long de son arc
+  ctx.globalCompositeOperation = "lighter";
+  const rs = Math.max(1.6, 1.1 * kl);
+  for (const [px, py] of pts) {
+    const g = ctx.createRadialGradient(X(px), Yp(py), 0, X(px), Yp(py), rs);
+    g.addColorStop(0, rgba(COULEURS.etoile, 0.16)); g.addColorStop(1, rgba(COULEURS.etoile, 0));
+    ctx.fillStyle = g; ctx.fillRect(X(px) - rs, Yp(py) - rs, 2 * rs, 2 * rs);
+  }
+  ctx.globalCompositeOperation = "source-over";
+  // bords du capteur : rien n'est enregistré au-delà
+  ctx.strokeStyle = rgba(C_HOR, 0.8); ctx.setLineDash([4, 3]); ctx.beginPath();
+  ctx.moveTo(X(-NX), Yp(NY / 2)); ctx.lineTo(X(NX / 2), Yp(NY / 2)); ctx.lineTo(X(NX / 2), Yp(-NY)); ctx.stroke(); ctx.setLineDash([]);
+  ctx.restore();
+  ctx.strokeStyle = "rgba(255,255,255,0.2)"; ctx.strokeRect(xr + 0.5, y0 + 0.5, L - 1, L - 1);
+  // lien entre le coin du capteur et la loupe
+  ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.beginPath(); ctx.moveTo(x0 + Ws - 2, y0 + 2); ctx.lineTo(xr, y0 + 4); ctx.stroke();
+  ctx.fillStyle = "#8b9ab0"; ctx.font = `${10 * e}px Arial`; ctx.textAlign = "left";
+  ctx.fillText("Coin, à la loupe", xr, y0 + L + 13 * e);
+  ctx.fillText(pas === 1 ? "1 case = 1 pixel" : `1 case = ${pas} pixels`, xr, y0 + L + 26 * e);
+  const vd = verdict(v.arc);
+  ctx.fillStyle = css(vd.couleur); ctx.font = `${14 * e}px Arial`;
+  ctx.fillText(`${fmt(v.arc, v.arc < 10 ? 1 : 0)} px`, xr, y0 + L + 45 * e);
+  ctx.font = `${11 * e}px Arial`; ctx.fillText(vd.mot, xr, y0 + L + 60 * e);
+}
+/** Empilement d'une heure de poses (une toutes les 5 min), réalignées par rotation sur la dernière. */
+function dessinerEmpilement(ctx, x0, y0, Ws, Hs, k, e, haut, T) {
+  const ref = angleNord(repere(sim.H, haut, _B1)), rots = [];
+  for (let i = 0; i <= 12; i++) {
+    const Hi = sim.H - (1 - i / 12) * SID;
+    if (posCible(Hi)[1] < 5) continue;                       // trop bas : pose écartée
+    rots.push(ecartAngle(ref, angleNord(repere(Hi, haut, _B2))) * DEG);
+  }
+  // fraction des poses qui couvrent chaque point de l'image finale
+  const cx2 = couverture.getContext("2d"), img = imgCouverture, cs = rots.map(Math.cos), sn = rots.map(Math.sin);
+  let complet = 0;
+  for (let j = 0; j < 160; j++) for (let i = 0; i < 90; i++) {
+    const x = (i + 0.5) / 90 * NX - NX / 2, y = NY / 2 - (j + 0.5) / 160 * NY;
+    let n = 0;
+    for (let k = 0; k < cs.length; k++) { const px = x * cs[k] + y * sn[k], py = -x * sn[k] + y * cs[k]; if (Math.abs(px) <= NX / 2 && Math.abs(py) <= NY / 2) n++; }
+    const f = rots.length ? n / rots.length : 0; if (f >= 1) complet++;
+    const o = (j * 90 + i) * 4, b = 0.08 + 0.92 * f * f;
+    img.data[o] = 26 * b; img.data[o + 1] = 40 * b; img.data[o + 2] = 72 * b; img.data[o + 3] = 255;
+  }
+  cx2.putImageData(img, 0, 0);
+  ctx.imageSmoothingEnabled = true; ctx.drawImage(couverture, x0, y0, Ws, Hs);
+  // contour de la première pose, tourné dans l'image finale
+  if (rots.length > 1) {
+    const a = -rots[0], cx = x0 + Ws / 2, cy = y0 + Hs / 2;
+    ctx.strokeStyle = rgba(C_EQ, 0.7); ctx.setLineDash([4, 3]); ctx.beginPath();
+    [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(([sx, sy], i) => {
+      const [px, py] = rotHoraire(sx * NX / 2, sy * NY / 2, a);
+      i ? ctx.lineTo(cx + px * k, cy - py * k) : ctx.moveTo(cx + px * k, cy - py * k);
+    });
+    ctx.closePath(); ctx.stroke(); ctx.setLineDash([]);
+  }
+  const total = rots.length > 1 ? Math.abs(rots[0]) / DEG : 0;
+  return { total, complet: complet / (90 * 160), n: rots.length };
+}
+
+// ---------- Encart 2 : la vitesse de rotation sur tout le ciel (zénith au centre, horizon au bord, est à gauche) ----------
+const vitesseAzh = (A, h) => OMEGA * Math.cos(LAT * DEG) * Math.cos(A * DEG) / Math.cos(h * DEG);   // °/h
+const PALIERS = [5, 10, 20, 50, 100];
+const fondCarte = (() => {
+  const n = 240, cv = document.createElement("canvas"); cv.width = cv.height = n;
+  const ctx = cv.getContext("2d"), img = ctx.createImageData(n, n);
+  const nuit = [14, 24, 48];
+  const teintes = [[0, 0], [C_EQ, 0.14], [C_EQ, 0.28], [COULEURS.orange, 0.42], [C_ANG, 0.6], [C_ANG, 0.85]].map(([hex, a]) => {
+    const h = hex || 0, rgb = [(h >> 16) & 255, (h >> 8) & 255, h & 255]; return [0, 1, 2].map((i) => nuit[i] * (1 - a) + rgb[i] * a);
+  });
+  for (let j = 0; j < n; j++) for (let i = 0; i < n; i++) {
+    const dx = (i + 0.5) / n * 2 - 1, dy = (j + 0.5) / n * 2 - 1, r = Math.hypot(dx, dy), o = (j * n + i) * 4;
+    if (r > 1) { img.data[o + 3] = 0; continue; }
+    const h = 90 * (1 - r), A = Math.atan2(-dx, -dy) / DEG;
+    const w = Math.abs(vitesseAzh(A, h)), b = PALIERS.filter((p) => w >= p).length;
+    img.data.set([...teintes[b], 255], o);
+  }
+  ctx.putImageData(img, 0, 0);
+  return cv;
+})();
+let texteCarte = "";
+function dessinerCarte() {
+  const ap = S.apercus[1], z = preparer(ap.canvas, 1);
+  if (!z) return;
+  const { ctx, W, H } = z, e = Math.max(0.72, W / 260), cx = W / 2, cy = H / 2, Rm = W / 2 - 16 * e;
+  const P = (A, h) => { const r = Rm * (90 - h) / 90; return [cx - Math.sin(A * DEG) * r, cy - Math.cos(A * DEG) * r]; };
+  ctx.drawImage(fondCarte, cx - Rm, cy - Rm, 2 * Rm, 2 * Rm);
+  // lignes d'égale vitesse
+  ctx.lineWidth = 1; ctx.font = `${9.5 * e}px Arial`; ctx.textAlign = "center";
+  const K = OMEGA * Math.cos(LAT * DEG);
+  for (const p of PALIERS) {
+    ctx.strokeStyle = "rgba(255,255,255,0.22)";
+    for (const signe of [1, -1]) {
+      ctx.beginPath(); let ouvert = false;
+      for (let i = 0; i <= 180; i++) {
+        const A = (signe > 0 ? -90 : 90) + i;                    // moitié nord (cos A > 0) ou sud
+        const ca = Math.abs(Math.cos(A * DEG)) * K / p;
+        if (ca > 1) { ouvert = false; continue; }
+        const [x, y] = P(A, Math.acos(ca) / DEG);
+        ouvert ? ctx.lineTo(x, y) : ctx.moveTo(x, y); ouvert = true;
+      }
+      ctx.stroke();
+    }
+    // étiquette côté sud
+    const hS = K / p <= Math.cos(25 * DEG) ? Math.acos(K / p) / DEG : 25, AS = K / p <= Math.cos(25 * DEG) ? 180 : 180 - Math.acos(Math.cos(25 * DEG) * p / K) / DEG;
+    const [lx, ly] = P(AS, hS);
+    ctx.fillStyle = "rgba(238,243,250,0.85)"; ctx.fillText(`${p}`, lx, ly + 3.5 * e);
+  }
+  // rotation nulle : le premier vertical, d'est en ouest par le zénith
+  ctx.strokeStyle = rgba(C_HOR, 0.9); ctx.setLineDash([5, 4]); ctx.beginPath(); ctx.moveTo(cx - Rm, cy); ctx.lineTo(cx + Rm, cy); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = css(C_HOR); ctx.textAlign = "left"; ctx.fillText("rotation nulle", cx - Rm + 4 * e, cy - 5 * e);
+  // pôle et zénith
+  const [px, py] = P(0, LAT);
+  ctx.fillStyle = css(C_EQ); ctx.beginPath(); ctx.arc(px, py, 2.5 * e, 0, 2 * Math.PI); ctx.fill();
+  ctx.textAlign = "center"; ctx.fillText("pôle", px, py - 5 * e);
+  ctx.strokeStyle = "rgba(255,255,255,0.5)"; ctx.beginPath(); ctx.moveTo(cx - 4 * e, cy + 0); ctx.lineTo(cx + 4 * e, cy); ctx.moveTo(cx, cy - 4 * e); ctx.lineTo(cx, cy + 4 * e); ctx.stroke();
+  // trajet de la cible pendant la nuit, et sa dernière heure
+  const trace = (H0, H1, style, largeur) => {
+    ctx.strokeStyle = style; ctx.lineWidth = largeur; ctx.beginPath(); let ouvert = false;
+    for (let i = 0; i <= 120; i++) {
+      const [A, h] = posCible(H0 + (H1 - H0) * i / 120);
+      if (h < 0) { ouvert = false; continue; }
+      const [x, y] = P(A, h); ouvert ? ctx.lineTo(x, y) : ctx.moveTo(x, y); ouvert = true;
+    }
+    ctx.stroke();
+  };
+  trace(-12, 12, rgba(C_EQ, 0.45), 1.2 * e);
+  if (S.state.empilement) trace(sim.H - SID, sim.H, rgba(C_EQ, 0.95), 3 * e);
+  if (v.h > 0) {
+    const [x, y] = P(v.A, v.h);
+    ctx.fillStyle = css(COULEURS.etoile); ctx.shadowColor = css(COULEURS.etoile); ctx.shadowBlur = 8;
+    ctx.beginPath(); ctx.arc(x, y, 4 * e, 0, 2 * Math.PI); ctx.fill(); ctx.shadowBlur = 0;
+    ctx.fillStyle = "#eef3fa"; ctx.textAlign = "left"; ctx.font = `bold ${10.5 * e}px Arial`; ctx.fillText(cible().nom, x + 6 * e, y - 4 * e);
+  }
+  // bord : horizon et points cardinaux
+  ctx.lineWidth = 1; ctx.strokeStyle = "rgba(255,255,255,0.35)"; ctx.beginPath(); ctx.arc(cx, cy, Rm, 0, 2 * Math.PI); ctx.stroke();
+  ctx.fillStyle = "#c4d0e0"; ctx.font = `${10 * e}px Arial`; ctx.textAlign = "center";
+  ctx.fillText("N", cx, cy - Rm - 4 * e); ctx.fillText("S", cx, cy + Rm + 12 * e);
+  ctx.fillText("E", cx - Rm - 8 * e, cy + 4 * e); ctx.fillText("O", cx + Rm + 8 * e, cy + 4 * e);
+  if (sim.eq > 0.5) {
+    ctx.fillStyle = "rgba(7,11,20,0.62)"; ctx.beginPath(); ctx.arc(cx, cy, Rm, 0, 2 * Math.PI); ctx.fill();
+    ctx.fillStyle = "#eef3fa"; ctx.font = `${12 * e}px Arial`; ctx.fillText("Mode équatorial :", cx, cy - 6 * e); ctx.fillText("aucune rotation, partout", cx, cy + 10 * e);
+  }
+  const t = `<p>Chiffres : vitesse de rotation du champ en °/h, pour une monture azimutale à Rouvroy. Nulle sur la ligne est-ouest qui passe par le zénith, elle grandit vers le méridien et explose près du zénith.</p>`;
+  if (t !== texteCarte) { texteCarte = t; ap.legende.innerHTML = t; }
+}
+
+// ---------- Animation ----------
+function recaler() {
+  const x = Math.round(sim.H * 12) / 12;
+  if (Math.abs(S.state.heure - x) > 1e-6) { pilote = true; S.regler("heure", x); pilote = false; }
+}
+let tPrec = 0, dernierLive = "";
+S.onFrame(({ dt, time }) => {
+  if (S.state.anim) {
+    sim.H += (time - tPrec) * VITESSES[S.state.vitesse] / 3600 * SID;
+    if (sim.H > 6) sim.H -= 12;
+    recaler();
+  }
+  tPrec = time;
+  // table équatoriale : le coin s'incline (ou se redresse) en douceur
+  if (sim.eq !== sim.eqCible) sim.eq = S.reduced ? sim.eqCible : sim.eqCible > sim.eq ? Math.min(sim.eqCible, sim.eq + dt * 0.8) : Math.max(sim.eqCible, sim.eq - dt * 0.8);
+  const inclin = -(90 - LAT) * DEG * (sim.eq < 0.5 ? 2 * sim.eq * sim.eq : 1 - 2 * (1 - sim.eq) ** 2);
+  const leve = Math.min(1, sim.eq * 4);            // le Seestar se pose d'abord sur la table, qui s'incline ensuite
+  coin.rotation.x = inclin;
+  coin.position.set(0, TH + 0.12 * leve, -L_COIN / 2 * leve);
+  azGroup.position.set(0, 0.1 * leve, L_COIN / 2 * leve);
+  plateau.position.copy(coin.position); plateau.rotation.x = inclin;
+  table.group.visible = sim.eq > 0.01;
+  for (const f of flancs) f.visible = sim.eq > 0.98;
+  coin.updateMatrixWorld(true);
+  // la monture vise la cible : en douceur quand l'écart est grand (changement de cible ou de mode), exactement sinon
+  const c = dirCible(), vl = c.clone().applyQuaternion(coin.quaternion.clone().invert()), [A, h] = azh(vl);
+  const eA = ecartAngle(sim.Am, A), eh = h - sim.hm;
+  if (Math.abs(eA) + Math.abs(eh) < 0.5 || S.reduced) { sim.Am = A; sim.hm = h; }
+  else { const f = 1 - Math.exp(-dt * 4); sim.Am = mod(sim.Am + eA * f, 360); sim.hm += eh * f; }
+  azGroup.rotation.y = -sim.Am * DEG;
+  altGroup.rotation.x = sim.hm * DEG;
+  azGroup.updateMatrixWorld(true);
+  // la sphère céleste est centrée sur l'axe optique ; les étoiles tournent autour du pôle
+  sphere.position.copy(centreOptique());
+  U.yc.value = sphere.position.y;
+  voute.quaternion.copy(qVrai).multiply(new THREE.Quaternion().setFromAxisAngle(Y, -tslDe(sim.H) * HEURE));
+  // étoiles faibles visibles seulement en vue « Par le capteur » ; l'instrument s'efface quand on regarde à sa place
+  const fov = S.camera.fov;
+  U.fin.value = Math.min(1, Math.max(0, (12 - fov) / 8));
+  U.echelle.value = Math.min(devicePixelRatio, 2) * 0.7;
+  const dedans = S.camera.position.distanceTo(sphere.position) < 1.2;
+  azGroup.visible = !dedans;
+  anneau.position.copy(c).multiplyScalar(R * 0.985);
+  anneau.material.opacity = 1 - U.fin.value;
+  calculer();
+  reperes.visible = S.state.reperes && v.h > -2;
+  lAng.visible = !enEQ();
+  majReperes();
+  dessinerCapteur();
+  dessinerCarte();
+  // valeurs en direct
+  for (const el of document.querySelectorAll("[data-live]")) { const t = LIVE[el.dataset.live](); if (el.textContent !== t) el.textContent = t; }
+  S.notice(v.h <= 0 ? `${cible().nom} est sous l'horizon à cette heure : avancez ou reculez le curseur « Passage au méridien ».`
+    : !enEQ() && v.h > 84 ? "Près du zénith : la base doit tourner très vite en azimut, et le champ aussi. Avec une monture azimutale, on évite ce « trou du zénith » : mieux vaut photographier l'objet plus tôt ou plus tard."
+    : null);
+});
+
+choisirMonture(false);
+choisirCible(sim.cible);
+S.start();
+</script>
+</body>
+</html>
