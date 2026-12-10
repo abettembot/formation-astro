@@ -1,0 +1,899 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Carte du ciel mobile</title>
+<meta name="description" content="Schéma 3D interactif de la carte du ciel mobile (planisphère) : régler la date et l'heure, orienter la carte, lire l'horizon et le zénith, avec le vrai ciel synchronisé.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, legende, halo, teinteBV, css } from "../commun/schema.js";
+import { ETOILES, TRACES, CONSTELLATIONS } from "../commun/ciel.js";
+
+// ---------- Échelle et repères ----------
+// Voûte : 1 unité = 1 m autour de l'observateur, sphère céleste symbolique de 10 m de rayon.
+// Repère local : sol = plan XZ, zénith = +Y, nord = −Z, sud = +Z, est = +X, ouest = −X.
+// Carte du ciel mobile : agrandie, 1 unité = 2 cm (carte réelle de 27 cm de diamètre).
+// Repère de la carte (vue de face, sud en bas) : x vers la droite (ouest), y vers le haut (nord), z vers le lecteur.
+// Projection équidistante centrée sur le pôle nord céleste : la distance au centre est proportionnelle à 90° − déclinaison.
+// Positions des étoiles J2000 ; la précession depuis 2000 (0,4°, moins de 2 minutes) est négligée, comme sur une carte imprimée.
+const DEG = Math.PI / 180;
+const mod = (v, m) => ((v % m) + m) % m;
+const R = 10, R_SOL = 11.5;
+const LAT = 49 + 38 / 60 + 55 / 3600;   // Rouvroy-les-Merles (Oise), commune du club : 49° 38′ 55″ N
+const LON = 2 + 21 / 60 + 31 / 3600;    // 2° 21′ 31″ E : l'heure solaire y a 9 min 26 s d'avance sur le temps universel
+const ANNEE = 2027, J2000 = Date.UTC(2000, 0, 1, 12);
+const ETE = [Date.UTC(ANNEE, 2, 28, 1), Date.UTC(ANNEE, 9, 31, 1)]; // heure d'été 2027 : du 28 mars au 31 octobre (1 h UTC)
+const JOUR_SIDERAL = 0.99726957;        // 23 h 56 min 4 s, en jours solaires
+const OEIL = new THREE.Vector3(0, 0.2, 0);
+
+// dimensions de la carte
+const RS = 5;              // bord du ciel imprimé (déclinaison −45°)
+const DEC_MIN = -45;
+const R_DISQUE = 6.3;      // bord du disque tournant (échelle des dates entre R_CACHE et R_DISQUE)
+const R_CACHE = 5.45;      // cache avant, percé de la fenêtre (le ciel imprimé continue dessous)
+const R_SUPPORT = 7.2;     // support arrière, échelle des heures entre R_DISQUE et R_SUPPORT
+const K = RS / (90 - DEC_MIN);
+const rho = (dec) => K * (90 - dec);
+/** Point du disque (repère du disque, qui tourne) pour une ascension droite et une déclinaison. */
+const surDisque = (ad, dec) => [-rho(dec) * Math.sin(ad * DEG), -rho(dec) * Math.cos(ad * DEG)];
+/** Point de la carte (repère fixe) pour une déclinaison et un angle horaire (compté vers l'ouest depuis le sud). */
+const surCarte = (dec, H) => [rho(dec) * Math.sin(H * DEG), -rho(dec) * Math.cos(H * DEG)];
+
+// ---------- Temps ----------
+// La « nuit » du jour j va de midi à midi le lendemain : heure solaire locale moyenne h de 12 à 36.
+const debutJour = (j) => Date.UTC(ANNEE, 0, 1 + j);
+const instant = (j, h) => debutJour(j) + (h - LON / 15) * 3600e3;
+const ete = (ms) => ms >= ETE[0] && ms < ETE[1];
+/** Heure légale (montre, en France) correspondant à l'heure solaire h de la nuit j. */
+const legaleDe = (j, h) => h - LON / 15 + (ete(instant(j, h)) ? 2 : 1);
+/** Heure solaire correspondant à l'heure légale hl de la nuit j. */
+function solaireDe(j, hl) {
+  const off = ete(debutJour(j) + (hl - 1) * 3600e3) ? 2 : 1;
+  return hl - off + LON / 15;
+}
+const joursJ2000 = (j, h) => (instant(j, h) - J2000) / 864e5;
+/** Ascension droite du Soleil moyen (degrés). */
+const adSoleilMoyen = (n) => mod(280.46061837 + 0.98564736629 * n, 360);
+/** Heure sidérale locale (degrés) : le Soleil moyen passe au méridien à 12 h solaire. */
+const tsl = (j, h) => mod(adSoleilMoyen(joursJ2000(j, h)) + 15 * (h - 12), 360);
+/** Vrai Soleil (formules de l'Almanach astronomique, précision ≈ 0,01°). */
+function soleil(n) {
+  const g = (357.529 + 0.98560028 * n) * DEG;
+  const lam = (280.459 + 0.98564736 * n + 1.915 * Math.sin(g) + 0.02 * Math.sin(2 * g)) * DEG;
+  const eps = (23.439 - 0.00000036 * n) * DEG;
+  return { dec: Math.asin(Math.sin(eps) * Math.sin(lam)) / DEG, ad: mod(Math.atan2(Math.cos(eps) * Math.sin(lam), Math.cos(lam)) / DEG, 360) };
+}
+function hauteur(dec, H) {
+  const p = LAT * DEG, d = dec * DEG;
+  return Math.asin(Math.sin(p) * Math.sin(d) + Math.cos(p) * Math.cos(d) * Math.cos(H * DEG)) / DEG;
+}
+function azimut(dec, H) {
+  const p = LAT * DEG, d = dec * DEG, h = H * DEG;
+  return mod(Math.atan2(-Math.cos(d) * Math.sin(h), Math.cos(p) * Math.sin(d) - Math.sin(p) * Math.cos(d) * Math.cos(h)) / DEG, 360);
+}
+/** Coordonnées équatoriales (déclinaison, angle horaire) d'une direction (azimut depuis le nord vers l'est, hauteur). */
+function equatoriales(A, h) {
+  const a = A * DEG, e = h * DEG, p = LAT * DEG;
+  const v = [Math.cos(a) * Math.cos(e), Math.sin(a) * Math.cos(e), Math.sin(e)];   // (nord, est, zénith)
+  const P = [Math.cos(p), 0, Math.sin(p)], Q = [-Math.sin(p), 0, Math.cos(p)];
+  const dot = (x, y) => x[0] * y[0] + x[1] * y[1] + x[2] * y[2];
+  return { dec: Math.asin(dot(v, P)) / DEG, H: Math.atan2(-v[1], dot(v, Q)) / DEG };
+}
+const horizonSurCarte = (A, h = 0) => { const q = equatoriales(A, h); return surCarte(q.dec, q.H); };
+/** Bord de la fenêtre : l'horizon, point par point (pour chaque angle horaire, la déclinaison de hauteur nulle). */
+const FENETRE = Array.from({ length: 360 }, (_, i) => {
+  const H = -180 + i;
+  return surCarte(Math.atan(-Math.cos(H * DEG) / Math.tan(LAT * DEG)) / DEG, H);
+});
+const ZENITH = surCarte(LAT, 0);
+/** Angle (repère du disque) de la graduation d'une date : la position du Soleil moyen à minuit, au cœur de la nuit. */
+const angleDate = (j) => -90 - adSoleilMoyen(joursJ2000(j, 24));
+/** Angle (repère fixe) de la graduation d'une heure solaire : minuit en haut, midi en bas. */
+const angleHeure = (h) => 15 * h + 90;
+
+// ---------- Mise en forme ----------
+const dateDe = (j) => new Date(debutJour(mod(Math.round(j), 365)));
+const fmtDate = (j, mois = "long") => dateDe(j).toLocaleDateString("fr-FR", { day: "numeric", month: mois, timeZone: "UTC" });
+const fmt = (v, n = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: n, maximumFractionDigits: n });
+const fmtHeure = (h) => { const m = Math.round(mod(h, 24) * 60) % 1440; return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`; };
+const fmtEcart = (h) => { const m = Math.round(Math.abs(h) * 60); return (h < 0 ? "−" : "+") + (m >= 60 ? `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}` : `${m} min`); };
+const POINTS = ["nord", "nord-est", "est", "sud-est", "sud", "sud-ouest", "ouest", "nord-ouest"];
+const direction = (az) => POINTS[Math.round(mod(az, 360) / 45) % 8];
+const versDirection = (az) => { const d = direction(az); return (/^[eo]/.test(d) ? "l'" : "le ") + d; };
+const DIRS = [
+  { id: "N", label: "Nord", az: 0, nom: "le nord" },
+  { id: "E", label: "Est", az: 90, nom: "l'est" },
+  { id: "S", label: "Sud", az: 180, nom: "le sud" },
+  { id: "O", label: "Ouest", az: 270, nom: "l'ouest" },
+];
+
+// ---------- État ----------
+// h : heure solaire locale (12 à 36) ; la commande « Heure » affiche l'heure légale ou l'heure solaire
+const sim = { j: 14, h: solaireDe(14, 22.75), mode: "legale", dir: "S" };
+let pilote = false, sale = true;
+const valeurAffichee = () => sim.mode === "legale" ? legaleDe(sim.j, sim.h) : sim.h;
+const depuisAffichee = (v) => sim.mode === "legale" ? solaireDe(sim.j, v) : v;
+const dirCourante = () => DIRS.find((d) => d.id === sim.dir);
+const versDir = (az) => new THREE.Vector3(Math.sin(az * DEG), 0, -Math.cos(az * DEG));
+function viseeVers(az, h) {
+  const a = az * DEG, e = h * DEG;
+  return new THREE.Vector3(Math.sin(a) * Math.cos(e), Math.sin(e), -Math.cos(a) * Math.cos(e)).multiplyScalar(R).add(OEIL);
+}
+
+// ---------- Emplacement de la carte dans la scène ----------
+const CARTE_POS = new THREE.Vector3(20.5, 7, -1);
+const CARTE_ROT = new THREE.Euler(-0.12, -0.32, 0, "YXZ");
+const CARTE_N = new THREE.Vector3(0, 0, 1).applyEuler(CARTE_ROT);
+
+const S = createSchema({
+  surtitre: "Support de formation · Ciel",
+  titre: "Carte du ciel mobile",
+  sousTitre: "Exemple : Rouvroy-les-Merles, 49° 39′ N",
+  distanceMax: 110,
+  commandes: [
+    { type: "curseur", id: "date", label: "Date", min: 0, max: 364, pas: 1, valeur: sim.j,
+      format: (v) => fmtDate(v, "short"),
+      onInput: (v) => { if (pilote) return; const a = valeurAffichee(); sim.j = v; sim.h = depuisAffichee(a); sale = true; recaler("heure", valeurAffichee(), true); } },
+    { type: "curseur", id: "heure", label: "Heure légale", min: 12, max: 36, pas: 1 / 12, valeur: legaleDe(sim.j, sim.h),
+      format: (v) => { if (Math.abs(v - valeurAffichee()) < 0.05) v = valeurAffichee();
+        return v < 24 ? fmtHeure(v) : `${fmtHeure(v)} · le ${fmtDate(sim.j + 1, "short").replace(/ .*/, "")}`; },
+      onInput: (v) => { if (!pilote) { sim.h = depuisAffichee(v); sale = true; } } },
+    { type: "raccourcis", id: "lue", label: "Heure affichée", boutons: [
+      { id: "legale", label: "Légale", onClick: () => changerMode("legale") },
+      { id: "solaire", label: "Solaire", onClick: () => changerMode("solaire") },
+    ] },
+    { type: "raccourcis", id: "dirs", label: "Je regarde vers", boutons: DIRS.map((d) => ({ id: "d" + d.id, label: d.label, onClick: () => regarderVers(d.id) })) },
+    { type: "raccourcis", id: "aller", label: "Régler sur", boutons: [
+      { id: "hiver", label: "15 janv., 22 h 45", onClick: () => allerA(14, 22.75, "legale") },
+      { id: "deuxsem", label: "Deux semaines après", onClick: deuxSemaines },
+      { id: "ete", label: "15 août, 22 h", onClick: () => allerA(226, 22, "legale") },
+      { id: "maintenant", label: "Maintenant", onClick: maintenant },
+    ] },
+    { type: "bascule", id: "constellations", label: "Constellations", actif: true },
+    { type: "bascule", id: "reperes", label: "Repères", actif: true },
+    { type: "bascule", id: "transparent", label: "Cache transparent", actif: false },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [8, 15, 47], cible: [10.5, 3.5, 0] },
+    { id: "carte", label: "Carte", pos: () => CARTE_POS.clone().addScaledVector(CARTE_N, 27), cible: CARTE_POS },
+    // par les yeux de l'observateur, tourné vers la direction choisie
+    { id: "yeux", label: "Par les yeux", fov: 95, immersif: true, pos: OEIL, cible: () => viseeVers(dirCourante().az, 30) },
+    // la tête renversée, le regard au zénith : la direction choisie est en bas de l'écran, comme sur la carte tenue au-dessus de soi
+    { id: "dessus", label: "Au-dessus de la tête", fov: 110, fovMax: 130, immersif: true, pos: OEIL, cible: () => OEIL.clone().add(new THREE.Vector3(0, R, 0)),
+      haut: () => versDir(dirCourante().az + 180) },
+  ],
+  apercu: { titre: "La carte en main" },
+  aide: "3/4 et Carte : glisser pour tourner autour, molette ou pincer pour zoomer · Par les yeux et Au-dessus de la tête : vous êtes l'observateur, glisser pour regarder autour, molette ou pincer pour élargir le champ · Cliquer un élément : l'expliquer",
+  intro: () => {
+    const hl = legaleDe(sim.j, sim.h), etet = ete(instant(sim.j, sim.h));
+    return `
+    <div class="eyebrow">Une carte qui tourne comme le ciel</div>
+    <p>Un disque d'étoiles tourne sous un cache percé d'une fenêtre. Réglée sur la date et l'heure, la fenêtre montre le ciel visible à cet instant : tout ce qui est dedans est au-dessus de l'horizon.</p>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Régler : amener la date du jour en face de l'heure d'observation, en heure solaire (heure de la montre moins 1 h en hiver, moins 2 h en été, plus 9 min ici pour la longitude)." },
+      { couleur: COULEURS.ambre, texte: "Orienter : trouver le nord (la Polaire ou une boussole), puis se tourner vers une direction. Tenir la carte au-dessus de la tête, ce point cardinal en bas, vers l'horizon qu'on a devant soi." },
+      { couleur: COULEURS.orange, texte: "Lire : le bord de la fenêtre est l'horizon ; le zénith est au milieu de la ligne nord-sud de la fenêtre. Le bas de la fenêtre montre ce qu'on voit devant soi, près de l'horizon." },
+      { couleur: COULEURS.corail, texte: "Prévoir : tourner le disque jusqu'à une autre date ou une autre heure pour savoir ce que montrera le ciel ce soir-là." },
+    ])}
+    <div class="eyebrow">Le ciel tourne, la carte aussi</div>
+    <p>Le ciel tourne autour de la Polaire, de l'est vers l'ouest. Pour avancer l'heure, on tourne donc le disque dans le sens inverse des aiguilles d'une montre. Chaque jour, les étoiles reviennent à la même place 3 min 56 s plus tôt : deux semaines plus tard, le même ciel arrive environ une heure plus tôt, un mois plus tard deux heures plus tôt.</p>
+    <p>Retrouver une constellation : partir d'une figure facile (Grande Ourse, Orion), la repérer sur la carte puis dans le ciel, et aller de proche en proche. Dans le ciel, les figures sont bien plus grandes que sur la carte : le poing, bras tendu, couvre environ 10°.</p>
+    <p class="spec">Réglage : ${fmtDate(dateMontre())}, ${fmtHeure(hl)} à la montre (heure ${etet ? "d'été, UTC + 2" : "d'hiver, UTC + 1"}) = ${fmtHeure(sim.h)} en heure solaire, soit ${fmtEcart(sim.h - hl)}.</p>
+    ${ceSoir()}`;
+  },
+});
+
+// ---------- Réglages pilotés par le script ----------
+const affiche = {};
+function recaler(id, v, force = false) {
+  const r = Math.round(v * 1000);
+  if (!force && affiche[id] === r) return;
+  affiche[id] = r; pilote = true; S.regler(id, v); pilote = false;
+}
+const libHeure = document.querySelector('label[for="c-heure"]');
+/** Garde le même instant, mais change de nuit si l'heure affichée sort de la plage du curseur (de midi à midi). */
+function normaliser() {
+  for (let i = 0; i < 3 && valeurAffichee() < 12; i++) { sim.j -= 1; sim.h += 24; }
+  for (let i = 0; i < 3 && valeurAffichee() >= 36; i++) { sim.j += 1; sim.h -= 24; }
+  sim.j = mod(sim.j, 365);
+}
+/** Date de la nuit vue par la montre (après minuit à la montre, c'est déjà le lendemain). */
+const dateMontre = () => sim.j + (legaleDe(sim.j, sim.h) >= 24 ? 1 : 0);
+function changerMode(m) {
+  sim.mode = m;
+  libHeure.textContent = m === "legale" ? "Heure légale" : "Heure solaire";
+  normaliser(); sale = true;
+  recaler("date", sim.j, true); recaler("heure", valeurAffichee(), true);
+}
+function allerA(j, hl, mode) {
+  sim.j = j; sim.mode = mode; libHeure.textContent = mode === "legale" ? "Heure légale" : "Heure solaire";
+  sim.h = solaireDe(j, hl); sale = true;
+  recaler("date", j, true); recaler("heure", valeurAffichee(), true);
+}
+function deuxSemaines() {
+  // même heure sidérale, 14 jours plus tard : 14 × 3 min 56 s = 55 min plus tôt
+  sim.j = mod(sim.j + 14, 365);
+  sim.h -= 14 * 24 * (1 - JOUR_SIDERAL);
+  if (valeurAffichee() < 12) { sim.h += 24 * JOUR_SIDERAL; } // trop tôt : on reprend la même position un jour sidéral plus tard
+  if (valeurAffichee() >= 36) { sim.h -= 24 * JOUR_SIDERAL; }
+  normaliser(); sale = true;
+  recaler("date", sim.j, true); recaler("heure", valeurAffichee(), true);
+}
+function maintenant() {
+  const now = new Date();
+  const ut = now.getUTCHours() + now.getUTCMinutes() / 60;
+  let j = Math.round((Date.UTC(ANNEE, now.getUTCMonth(), now.getUTCDate()) - debutJour(0)) / 864e5);
+  let h = ut + LON / 15;
+  if (h < 12) { h += 24; j -= 1; }
+  sim.j = mod(j, 365); sim.h = h; normaliser(); sale = true;
+  recaler("date", sim.j, true); recaler("heure", valeurAffichee(), true);
+}
+function regarderVers(id) {
+  sim.dir = id; sale = true;
+  // en vue immersive, on se tourne vers la nouvelle direction
+  if (parSesYeux()) S.vue(S.camera.getWorldDirection(new THREE.Vector3()).y > 0.8 ? "dessus" : "yeux");
+}
+const parSesYeux = () => S.camera.position.length() < 1.5;
+
+// ---------- Fond et éclairage ----------
+S.ciel.visible = false;
+S.scene.environmentIntensity = 0.25;
+S.lumieres.contre.intensity = 0;
+
+const U = { sous: { value: 0.15 }, nuit: { value: 1 }, echelle: { value: 1 } };
+const FONDU = "mix(sous, 1.0, smoothstep(-0.08, 0.08, w.y))";
+function matLigne(couleur, opacite) {
+  return new THREE.ShaderMaterial({
+    uniforms: { couleur: { value: new THREE.Color(couleur) }, opacite: { value: opacite }, sous: U.sous },
+    vertexShader: `uniform float sous; varying float vA;
+      void main() { vec4 w = modelMatrix * vec4(position, 1.0); vA = ${FONDU}; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: `uniform vec3 couleur; uniform float opacite; varying float vA;
+      void main() { float a = opacite * vA; if (a < 0.003) discard; gl_FragColor = vec4(couleur, a);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false,
+  });
+}
+const ligne = (pts, couleur, op) => new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), matLigne(couleur, op));
+const surVoute = (ad, dec, r = R) => new THREE.Vector3(Math.cos(dec * DEG) * Math.cos(ad * DEG), Math.sin(dec * DEG), -Math.cos(dec * DEG) * Math.sin(ad * DEG)).multiplyScalar(r);
+const versMonde = (g, v) => g.localToWorld(v.clone());
+
+// =====================================================================
+//  LA VOÛTE CÉLESTE DE L'OBSERVATEUR
+// =====================================================================
+const sphere = new THREE.Group(), voute = new THREE.Group();
+sphere.add(voute); S.scene.add(sphere);
+{
+  const p = LAT * DEG;
+  sphere.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(
+    new THREE.Vector3(0, Math.cos(p), Math.sin(p)), new THREE.Vector3(0, Math.sin(p), -Math.cos(p)), new THREE.Vector3(-1, 0, 0)));
+  sphere.updateMatrixWorld(true);
+}
+
+// sol et horizon (même couleur que le bord de la fenêtre de la carte)
+const sol = S.part("sol", "Horizon du lieu", {
+  etiquette: false,
+  texte: "Le sol cache la moitié du ciel. L'horizon, en ambre, est la limite entre ce qu'on voit et ce qu'on ne voit pas : c'est exactement le bord de la fenêtre de la carte. Sur la carte, les étoiles entrent dans la fenêtre par le bord est (elles se lèvent) et en sortent par le bord ouest (elles se couchent).",
+  chiffres: "Hauteur : 0° sur l'horizon, 90° au zénith · azimut (direction) : nord 0°, est 90°, sud 180°, ouest 270°",
+});
+const matSol = M.sol(); matSol.transparent = true;
+S.add(sol, mesh(new THREE.CircleGeometry(R_SOL, 96).rotateX(-Math.PI / 2), matSol)).renderOrder = -2;
+const cercleHorizon = ligne(Array.from({ length: 129 }, (_, i) => new THREE.Vector3(Math.cos(i / 64 * Math.PI) * R, 0.03, Math.sin(i / 64 * Math.PI) * R)), COULEURS.ambre, 0.9);
+S.scene.add(cercleHorizon);
+for (const [nom, x, z] of [["Nord", 0, -1], ["Est", 1, 0], ["Sud", 0, 1], ["Ouest", -1, 0]]) {
+  S.label(nom, () => new THREE.Vector3(x * (R + 0.5), 0.1, z * (R + 0.5)), { partId: "sol" });
+}
+
+// repères : méridien, hauteurs, zénith
+const reperesVoute = new THREE.Group(); S.scene.add(reperesVoute);
+{
+  const cercleH = (h) => Array.from({ length: 129 }, (_, i) => new THREE.Vector3(Math.cos(i / 64 * Math.PI) * R * Math.cos(h * DEG), R * Math.sin(h * DEG), Math.sin(i / 64 * Math.PI) * R * Math.cos(h * DEG)));
+  for (const h of [30, 60]) reperesVoute.add(ligne(cercleH(h), 0x8b9ab0, 0.2));
+  const meridien = []; for (let i = 0; i <= 64; i++) { const a = i / 64 * Math.PI; meridien.push(new THREE.Vector3(0, Math.sin(a) * R * 0.995, -Math.cos(a) * R * 0.995)); }
+  reperesVoute.add(ligne(meridien, 0xc4d0e0, 0.4));
+  // petite croix au zénith, comme sur la carte
+  const c = 0.45, y = R * 0.99;
+  reperesVoute.add(ligne([new THREE.Vector3(-c, y, 0), new THREE.Vector3(c, y, 0)], 0xc4d0e0, 0.9), ligne([new THREE.Vector3(0, y, -c), new THREE.Vector3(0, y, c)], 0xc4d0e0, 0.9));
+}
+const pZenithLieu = S.part("zenith-lieu", "Zénith du lieu", {
+  etiquette: false,
+  texte: "Le point du ciel juste au-dessus de la tête de l'observateur. Le méridien part de l'horizon nord, passe par le pôle céleste et le zénith, et rejoint l'horizon sud. Sur la carte, le zénith est marqué d'une croix au centre de la fenêtre et le méridien est la ligne nord-sud.",
+  chiffres: `Déclinaison du zénith = latitude du lieu : +${fmt(LAT, 1)}° · Véga passe à 11° du zénith`,
+});
+S.label("Zénith", () => new THREE.Vector3(0, R + 0.4, 0), { partId: "zenith-lieu", visible: () => S.state.reperes && !parSesYeux() });
+S.label("Zénith", () => new THREE.Vector3(0.6, R * 0.99, 0.6), { partId: "zenith-lieu", visible: () => S.state.reperes && parSesYeux() });
+
+// observateur
+const obs = S.part("observateur", "Observateur", {
+  etiquette: false,
+  texte: "Il est au centre de la voûte céleste, réglée à la même date et à la même heure que la carte. Pour comparer, il tient la carte au-dessus de sa tête, face imprimée vers le bas, le point cardinal qu'il regarde en bas de la carte. Les vues « Par les yeux » et « Au-dessus de la tête » vous mettent à sa place.",
+  chiffres: "Lampe rouge faible pour lire la carte · adaptation de l'œil à l'obscurité : 20 à 30 min",
+});
+{
+  const mat = () => M.peinture();
+  for (const s of [-1, 1]) {
+    S.add(obs, mesh(new THREE.CylinderGeometry(0.07, 0.06, 0.85, 12), mat(), s * 0.1, 0.43, 0));
+    const bras = S.add(obs, mesh(new THREE.CylinderGeometry(0.05, 0.045, 0.62, 12), mat(), s * 0.3, 1.75, 0));
+    bras.rotation.z = -s * 0.35;
+  }
+  S.add(obs, mesh(new THREE.CylinderGeometry(0.2, 0.17, 0.65, 16), mat(), 0, 1.17, 0));
+  S.add(obs, mesh(new THREE.SphereGeometry(0.14, 20, 14), mat(), 0, 1.65, 0));
+}
+// la petite carte qu'il tient au-dessus de sa tête (tournée vers la direction choisie)
+const petiteCarte = new THREE.Group(); petiteCarte.position.set(0, 2.15, 0); S.add(obs, petiteCarte);
+S.label("Observateur", () => new THREE.Vector3(0, 2.6, 0), { partId: "observateur", visible: () => !parSesYeux() });
+
+// étoiles
+{
+  const n = ETOILES.length, pos = new Float32Array(n * 3), col = new Float32Array(n * 3), mag = new Float32Array(n);
+  ETOILES.forEach(([ad, dec, m, bv], i) => {
+    pos.set(surVoute(ad, dec, R * 0.99).toArray(), i * 3);
+    const c = teinteBV(bv); col.set([c.r, c.g, c.b], i * 3);
+    mag[i] = m;
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("teinte", new THREE.BufferAttribute(col, 3));
+  g.setAttribute("mag", new THREE.BufferAttribute(mag, 1));
+  const etoiles = new THREE.Points(g, new THREE.ShaderMaterial({
+    uniforms: U,
+    vertexShader: `attribute float mag; attribute vec3 teinte; uniform float sous, nuit, echelle; varying vec3 vC; varying float vA;
+      void main() {
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        float a = clamp(1.3 - 0.16 * mag, 0.4, 1.0) * ${FONDU};
+        a *= clamp(nuit * 7.0 - (mag + 1.5), 0.0, 1.0);
+        vA = a; vC = teinte;
+        gl_PointSize = max(2.6, 11.0 - 1.7 * mag) * echelle;
+        gl_Position = projectionMatrix * viewMatrix * w;
+      }`,
+    fragmentShader: `varying vec3 vC; varying float vA;
+      void main() {
+        float d = length(gl_PointCoord - 0.5) * 2.0; if (d > 1.0) discard;
+        float c = pow(1.0 - d, 1.6) + 0.6 * (1.0 - smoothstep(0.0, 0.35, d));
+        gl_FragColor = vec4(vC, min(1.0, c) * vA * 1.4);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  }));
+  etoiles.frustumCulled = false;
+  voute.add(etoiles);
+}
+const constellations = new THREE.Group(); voute.add(constellations);
+{
+  const pts = [];
+  for (const t of TRACES) for (let i = 0; i + 3 < t.length; i += 2) pts.push(surVoute(t[i], t[i + 1], R * 0.992), surVoute(t[i + 2], t[i + 3], R * 0.992));
+  constellations.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), matLigne(0x8b9ab0, 0.5)));
+}
+function texteSprite(txt) {
+  const cv = document.createElement("canvas"), ctx = cv.getContext("2d"), H = 64;
+  ctx.font = `${H * 0.6}px Arial`;
+  cv.width = Math.ceil(ctx.measureText(txt).width) + 16; cv.height = H;
+  ctx.font = `${H * 0.6}px Arial`; ctx.fillStyle = "#c4d0e0"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(txt, cv.width / 2, H / 2);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, opacity: 0.75, depthWrite: false }));
+  s.scale.set(0.42 * cv.width / H, 0.42, 1);
+  return s;
+}
+const nomsVoute = CONSTELLATIONS.filter((c) => c[3] <= 2).map(([nom, ad, dec]) => {
+  const s = texteSprite(nom); s.position.copy(surVoute(ad, dec, R * 0.97)); constellations.add(s); return s;
+});
+const polaire = ETOILES.find((e) => e[4] === 11767);
+const posPolaire = surVoute(polaire[0], polaire[1], R);
+S.label("Polaire", () => versMonde(voute, posPolaire), { partId: "pole" });
+
+// Soleil (sur la voûte seulement : une carte du ciel ne le porte pas, il se déplace)
+const soleilG = new THREE.Group(); voute.add(soleilG);
+const disqueSoleil = mesh(new THREE.SphereGeometry(0.45, 32, 16), M.lumineux(0xffd98a, 0.999));
+const haloSoleil = halo(COULEURS.ambre, 3);
+soleilG.add(disqueSoleil, haloSoleil);
+const cielJour = new THREE.Mesh(new THREE.SphereGeometry(R + 0.4, 48, 24), M.lumineux(0x5d8fc4, 0.5));
+cielJour.material.side = THREE.BackSide; cielJour.renderOrder = -1;
+S.scene.add(cielJour);
+
+// =====================================================================
+//  LA CARTE DU CIEL MOBILE
+// =====================================================================
+const carte = new THREE.Group();
+carte.position.copy(CARTE_POS); carte.rotation.copy(CARTE_ROT);
+S.scene.add(carte);
+const orient = new THREE.Group(); carte.add(orient);          // tourne pour mettre la direction visée en bas
+const disque = new THREE.Group(); disque.position.z = 0.03; orient.add(disque); // tourne avec le ciel
+
+// ---------- Impression : dessins sur canvas, dans le repère de la carte ----------
+function toile(N, Rc, fond) {
+  const cv = document.createElement("canvas"); cv.width = cv.height = N;
+  const g = cv.getContext("2d"), s = N / (2 * Rc);
+  if (fond) { g.fillStyle = fond; g.fillRect(0, 0, N, N); }
+  g.setTransform(s, 0, 0, -s, N / 2, N / 2);   // unités de la carte, y vers le haut
+  return { cv, g, s, Rc };
+}
+/** Texte centré en (x, y), tourné de rot degrés (sens direct) ; taille en unités de la carte. */
+function texte(T, txt, x, y, rot, taille, couleur, graisse = "") {
+  const { g, s } = T;
+  g.save(); g.translate(x, y); g.rotate(rot * DEG); g.scale(1 / s, -1 / s);
+  g.font = `${graisse} ${taille * s}px Arial`; g.fillStyle = couleur; g.textAlign = "center"; g.textBaseline = "middle";
+  g.fillText(txt, 0, 0); g.restore();
+}
+/** Rotation qui met le haut d'un texte placé à l'angle a (degrés) vers le centre de la carte. */
+const versCentre = (x, y) => Math.atan2(y, x) / DEG + 90;
+const pol = (r, a) => [r * Math.cos(a * DEG), r * Math.sin(a * DEG)];
+function trait(T, pts, couleur, largeur, tirets) {
+  const g = T.g; g.beginPath(); g.moveTo(...pts[0]); for (const p of pts.slice(1)) g.lineTo(...p);
+  g.strokeStyle = couleur; g.lineWidth = largeur; g.setLineDash(tirets || []); g.stroke(); g.setLineDash([]);
+}
+const MOIS = ["janv.", "févr.", "mars", "avr.", "mai", "juin", "juil.", "août", "sept.", "oct.", "nov.", "déc."];
+const N_TOILE = innerWidth < 760 || matchMedia("(pointer: coarse)").matches ? 2048 : 3072;
+const NB_ETOILES = ETOILES.filter((e) => e[1] >= DEC_MIN).length;
+
+// disque tournant : ciel et échelle des dates
+const toileDisque = toile(N_TOILE, R_DISQUE);
+{
+  const T = toileDisque, g = T.g;
+  g.beginPath(); g.arc(0, 0, R_DISQUE, 0, 2 * Math.PI); g.fillStyle = "#26395e"; g.fill();
+  g.beginPath(); g.arc(0, 0, R_CACHE, 0, 2 * Math.PI); g.fillStyle = "#0c1630"; g.fill();
+  // grille : cercles de déclinaison et heures d'ascension droite
+  for (const d of [60, 30, -30]) { g.beginPath(); g.arc(0, 0, rho(d), 0, 2 * Math.PI); g.strokeStyle = "rgba(139,154,176,0.28)"; g.lineWidth = 0.008; g.stroke(); }
+  g.beginPath(); g.arc(0, 0, rho(0), 0, 2 * Math.PI); g.strokeStyle = "rgba(196,208,224,0.5)"; g.lineWidth = 0.012; g.stroke();
+  for (let a = 0; a < 24; a++) trait(T, [surDisque(a * 15, 80), surDisque(a * 15, DEC_MIN)], "rgba(139,154,176,0.16)", 0.006);
+  for (let a = 0; a < 24; a += 2) { const [x, y] = surDisque(a * 15, 2.5); texte(T, `${a} h`, x, y, versCentre(x, y), 0.11, "rgba(196,208,224,0.55)"); }
+  { const [x, y] = surDisque(52, -2.2); texte(T, "Équateur céleste", x, y, versCentre(x, y), 0.12, "rgba(196,208,224,0.6)"); }
+  // écliptique : la route du Soleil
+  const ecl = []; const eps = 23.44 * DEG;
+  for (let l = 0; l <= 360; l += 2) {
+    const L = l * DEG;
+    ecl.push(surDisque(mod(Math.atan2(Math.cos(eps) * Math.sin(L), Math.cos(L)) / DEG, 360), Math.asin(Math.sin(eps) * Math.sin(L)) / DEG));
+  }
+  trait(T, ecl, "rgba(255,200,97,0.55)", 0.014, [0.08, 0.06]);
+  { const [x, y] = surDisque(220, -16.5); texte(T, "Écliptique", x, y, versCentre(x, y), 0.12, "rgba(255,200,97,0.75)"); }
+  // tracés des constellations
+  g.beginPath();
+  for (const t of TRACES) for (let i = 0; i + 3 < t.length; i += 2) {
+    if (t[i + 1] < DEC_MIN || t[i + 3] < DEC_MIN) continue;
+    g.moveTo(...surDisque(t[i], t[i + 1])); g.lineTo(...surDisque(t[i + 2], t[i + 3]));
+  }
+  g.strokeStyle = "rgba(139,154,176,0.75)"; g.lineWidth = 0.011; g.stroke();
+  // étoiles : un point par étoile, d'autant plus gros qu'elle est brillante
+  for (const [ad, dec, m, bv] of ETOILES) {
+    if (dec < DEC_MIN) continue;
+    const [x, y] = surDisque(ad, dec), r = 0.011 + Math.max(0, 5 - m) * 0.0085;
+    const c = teinteBV(bv).lerp(new THREE.Color(1, 1, 1), 0.55);
+    g.beginPath(); g.arc(x, y, r, 0, 2 * Math.PI); g.fillStyle = "#" + c.getHexString(THREE.SRGBColorSpace); g.fill();
+  }
+  // noms des constellations
+  for (const [nom, ad, dec, rang] of CONSTELLATIONS) {
+    if (rang > 2 || dec < DEC_MIN + 6) continue;
+    const [x, y] = surDisque(ad, dec);
+    texte(T, rang === 1 ? nom.toUpperCase() : nom, x, y, versCentre(x, y), rang === 1 ? 0.15 : 0.12, rang === 1 ? "#e3eaf4" : "rgba(196,208,224,0.8)", rang === 1 ? "bold" : "");
+  }
+  // échelle des dates : un trait par jour, plus long tous les 5 jours et au 1er du mois
+  for (let j = 0; j < 365; j++) {
+    const d = dateDe(j).getUTCDate(), a = angleDate(j);
+    const l = d === 1 ? 0.34 : d % 5 === 0 ? 0.2 : 0.11;
+    trait(T, [pol(R_CACHE + 0.02, a), pol(R_CACHE + 0.02 + l, a)], d === 1 ? "#f6f9fd" : "rgba(246,249,253,0.75)", d === 1 ? 0.018 : 0.01);
+    if (d % 5 === 0 && d < 31) { const [x, y] = pol(R_CACHE + 0.33, a); texte(T, String(d), x, y, versCentre(x, y), 0.1, "rgba(246,249,253,0.75)"); }
+    if (d === 15) { const [x, y] = pol(R_CACHE + 0.62, a); texte(T, MOIS[dateDe(j).getUTCMonth()].toUpperCase(), x, y, versCentre(x, y), 0.2, "#f6f9fd", "bold"); }
+  }
+}
+// support arrière : échelle des heures solaires
+const toileSupport = toile(N_TOILE, R_SUPPORT);
+{
+  const T = toileSupport, g = T.g;
+  g.beginPath(); g.arc(0, 0, R_SUPPORT, 0, 2 * Math.PI); g.fillStyle = "#0b1222"; g.fill();
+  g.beginPath(); g.arc(0, 0, R_SUPPORT - 0.04, 0, 2 * Math.PI); g.strokeStyle = "rgba(255,255,255,0.18)"; g.lineWidth = 0.02; g.stroke();
+  for (let m = 0; m < 24 * 6; m++) {
+    const a = angleHeure(m / 6), l = m % 6 === 0 ? 0.3 : m % 3 === 0 ? 0.18 : 0.1;
+    trait(T, [pol(R_DISQUE + 0.03, a), pol(R_DISQUE + 0.03 + l, a)], m % 6 === 0 ? "#f6f9fd" : "rgba(246,249,253,0.7)", m % 6 === 0 ? 0.02 : 0.01);
+  }
+  for (let h = 0; h < 24; h++) { const [x, y] = pol(R_DISQUE + 0.55, angleHeure(h)); texte(T, `${h} h`, x, y, versCentre(x, y), 0.21, "#f6f9fd", "bold"); }
+  for (const [a, t] of [[angleHeure(0.5), "HEURE SOLAIRE"], [angleHeure(12.5), "HEURE SOLAIRE"]]) {
+    const [x, y] = pol(R_DISQUE + 0.55, a); texte(T, t, x, y, versCentre(x, y), 0.09, "rgba(196,208,224,0.7)");
+  }
+}
+// cache avant : fenêtre de l'horizon et points cardinaux
+const toileCache = toile(N_TOILE, R_CACHE);
+{
+  const T = toileCache, g = T.g;
+  g.beginPath(); g.arc(0, 0, R_CACHE, 0, 2 * Math.PI); g.fillStyle = "#121d33"; g.fill();
+  g.beginPath(); g.arc(0, 0, R_CACHE - 0.03, 0, 2 * Math.PI); g.strokeStyle = "rgba(255,255,255,0.2)"; g.lineWidth = 0.015; g.stroke();
+  const [zx, zy] = ZENITH;
+  const noms = [["NORD", 0, true], ["NE", 45], ["EST", 90, true], ["SE", 135], ["SUD", 180, true], ["SO", 225], ["OUEST", 270, true], ["NO", 315]];
+  for (const [nom, A, grand] of noms) {
+    const [x, y] = horizonSurCarte(A, -5);
+    texte(T, nom, x, y, Math.atan2(zy - y, zx - x) / DEG - 90, grand ? 0.22 : 0.15, grand ? "#ffc861" : "rgba(255,200,97,0.8)", "bold");
+  }
+  // titre, dans la partie nord du cache (au-dessus de l'horizon nord de la fenêtre)
+  const yN = horizonSurCarte(0)[1];
+  texte(T, "CARTE DU CIEL MOBILE", 0, yN + 1.05, 0, 0.21, "#f6f9fd");
+  texte(T, "Latitude 49° 39′ N · Rouvroy-les-Merles", 0, yN + 0.75, 0, 0.13, "rgba(196,208,224,0.85)");
+  texte(T, "Tenir la carte au-dessus de la tête, le point cardinal visé en bas", 0, yN + 0.5, 0, 0.1, "rgba(196,208,224,0.7)");
+  // la fenêtre est découpée (utile pour l'encart, qui superpose les dessins)
+  g.globalCompositeOperation = "destination-out";
+  g.beginPath(); FENETRE.forEach(([x, y], i) => i ? g.lineTo(x, y) : g.moveTo(x, y)); g.closePath(); g.fill();
+  g.globalCompositeOperation = "source-over";
+}
+// film transparent de la fenêtre : croix du zénith et méridien
+const toileFilm = toile(1024, R_CACHE);
+{
+  const T = toileFilm, [zx, zy] = ZENITH, c = 0.16;
+  const yN = horizonSurCarte(0)[1], yS = horizonSurCarte(180)[1];
+  trait(T, [[0, yN], [0, yS]], "rgba(196,208,224,0.45)", 0.012, [0.06, 0.05]);
+  trait(T, [[zx - c, zy], [zx + c, zy]], "#e3eaf4", 0.025); trait(T, [[zx, zy - c], [zx, zy + c]], "#e3eaf4", 0.025);
+  texte(T, "Zénith", zx + 0.42, zy + 0.13, 0, 0.13, "#e3eaf4");
+  texte(T, "Méridien", 0.2, yS + 0.55, 90, 0.11, "rgba(196,208,224,0.75)");
+}
+function textureDe(T) {
+  const t = new THREE.CanvasTexture(T.cv); t.colorSpace = THREE.SRGBColorSpace;
+  t.anisotropy = S.renderer.capabilities.getMaxAnisotropy(); return t;
+}
+/** UV d'une géométrie plane d'après la position (x, y), pour une texture qui couvre le carré de demi-côté Rc. */
+function uvPlan(geo, Rc) {
+  const p = geo.attributes.position, uv = geo.attributes.uv;
+  for (let i = 0; i < p.count; i++) uv.setXY(i, (p.getX(i) / Rc + 1) / 2, (p.getY(i) / Rc + 1) / 2);
+  uv.needsUpdate = true; return geo;
+}
+const imprime = (T) => { const m = M.lumineux(0xffffff); m.map = textureDe(T); return m; };
+const tranche = (r, e, z) => { const g = new THREE.CylinderGeometry(r, r, e, 128, 1, true).rotateX(Math.PI / 2); g.translate(0, 0, z); return g; };
+
+// ---------- Les éléments de la carte ----------
+const pHeures = S.part("heures", "Échelle des heures", {
+  parent: orient, ancre: [...pol(R_SUPPORT - 0.1, 335), 0.1],
+  texte: "Elle est fixe, imprimée sur le support. Elle donne l'heure solaire du lieu : il est midi quand le Soleil passe plein sud (à un quart d'heure près selon la saison). Ce n'est pas l'heure de la montre : en France, on retranche 1 h en hiver et 2 h en été, puis on corrige la longitude du lieu (4 minutes par degré).",
+  chiffres: "24 h = 360° · 1 h = 15° · minuit en haut, midi en bas · à Rouvroy (2° 21′ E) : heure solaire = heure légale −51 min en hiver, −1 h 51 en été",
+  extra: () => conversion(),
+});
+const matSupport = imprime(toileSupport);
+S.add(pHeures, mesh(uvPlan(new THREE.RingGeometry(R_DISQUE - 0.05, R_SUPPORT, 192, 1), R_SUPPORT), matSupport));
+S.add(pHeures, mesh(tranche(R_SUPPORT, 0.06, -0.03), M.noir()));
+S.add(pHeures, mesh(new THREE.CircleGeometry(R_SUPPORT, 96).rotateY(Math.PI).translate(0, 0, -0.06), M.noir()));
+
+const pDates = S.part("dates", "Échelle des dates", {
+  parent: disque, etiquette: false,
+  texte: "Les 365 jours de l'année, sur le bord du disque : ils tournent avec les étoiles. Pour régler la carte, on amène la date du jour en face de l'heure d'observation. D'un jour à l'autre, il faut tourner le disque de près de 1°, soit 4 minutes sur l'échelle des heures.",
+  chiffres: "360° en 365,25 jours · 0,986° par jour · un mois ≈ 30° ≈ 2 h",
+  extra: () => `<p class="spec">Réglage actuel : la nuit du ${fmtDate(sim.j)} au ${fmtDate(sim.j + 1)}, la date en face de ${fmtHeure(sim.h)} (heure solaire).</p>`,
+});
+const matDisque = imprime(toileDisque);
+S.add(pDates, mesh(uvPlan(new THREE.RingGeometry(R_CACHE, R_DISQUE, 192, 1), R_DISQUE), matDisque));
+S.add(pDates, mesh(tranche(R_DISQUE, 0.03, -0.015), M.noir()));
+// étiquettes fixes (dans le repère du cache) pour les éléments qui tournent
+const surCarteVisible = () => !parSesYeux();
+const ancreDates = new THREE.Vector3(...pol(R_DISQUE - 0.15, 215), 0.1), ancreDisque = new THREE.Vector3(-2.3, -3.4, 0.1);
+S.label("Échelle des dates", () => orient.localToWorld(ancreDates.clone()), { partId: "dates", visible: surCarteVisible });
+S.label("Disque des étoiles", () => orient.localToWorld(ancreDisque.clone()), { partId: "disque", visible: () => vueCarte() });
+
+const pDisque = S.part("disque", "Disque des étoiles", {
+  parent: disque, etiquette: false,
+  texte: "Il porte la carte du ciel visible depuis nos latitudes, centrée sur le pôle nord céleste. Il tourne autour de ce centre comme le ciel tourne autour de la Polaire, dans le sens inverse des aiguilles d'une montre. La déclinaison est la « latitude » d'une étoile sur le ciel : +90° au pôle, 0° sur l'équateur céleste. Plus on s'éloigne du centre, plus les constellations sont étirées en largeur : le Scorpion y paraît deux à trois fois plus large que dans le ciel.",
+  chiffres: `${fmt(NB_ETOILES)} étoiles jusqu'à la magnitude 5 · déclinaisons de +90° à −45° · étirement est-ouest ×1,1 près du zénith, ×1,6 sur l'équateur céleste, ×3 à l'horizon sud`,
+});
+S.add(pDisque, mesh(uvPlan(new THREE.CircleGeometry(R_CACHE, 160), R_DISQUE), matDisque));
+
+const pCache = S.part("cache", "Cache", {
+  parent: orient, ancre: [...pol(R_CACHE - 0.6, 62), 0.1],
+  texte: "Le cache est fixe : il représente l'horizon du lieu. Il masque tout ce qui est sous l'horizon et ne laisse voir, par sa fenêtre, que le ciel visible à l'instant réglé. Une carte n'est juste que pour une latitude : celle-ci est découpée pour Rouvroy, à 49° 39′ N, et sert sans erreur gênante dans tout le nord de la France.",
+  chiffres: "Découpe pour 49° 39′ N · étoiles toujours au-dessus de l'horizon (circumpolaires) au-delà de +40,4° de déclinaison, jamais visibles en deçà de −40,4°",
+});
+const formeFenetre = new THREE.Shape(FENETRE.map(([x, y]) => new THREE.Vector2(x, y)));
+const formeCache = new THREE.Shape(); formeCache.absarc(0, 0, R_CACHE, 0, 2 * Math.PI, false);
+formeCache.holes.push(new THREE.Path(FENETRE.map(([x, y]) => new THREE.Vector2(x, y))));
+const matCache = imprime(toileCache);
+const cacheFace = S.add(pCache, mesh(uvPlan(new THREE.ShapeGeometry(formeCache, 6), R_CACHE), matCache, 0, 0, 0.06));
+const cacheTranche = S.add(pCache, mesh(tranche(R_CACHE, 0.03, 0.045), M.noir()));
+
+const pHorizon = S.part("horizon", "Horizon", {
+  parent: orient, ancre: [...horizonSurCarte(235), 0.1],
+  texte: "Le bord de la fenêtre, c'est l'horizon du lieu. Les points cardinaux sont écrits tout autour. Le sud en bas, l'est est à gauche : la carte se lit par-dessous, tenue au-dessus de la tête, à l'inverse d'une carte routière qu'on regarde d'en haut. Le bord nord de la fenêtre passe près du rivet central, le bord sud près du bord de la carte.",
+  chiffres: "Est et ouest sur l'équateur céleste · nord sous la Polaire, à +40,4° de déclinaison · sud à −40,4°",
+});
+{
+  const pts = FENETRE.map(([x, y]) => new THREE.Vector3(x, y, 0.065));
+  S.add(pHorizon, mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, true), 360, 0.03, 6, true), M.lumineux(COULEURS.ambre)));
+}
+
+const pZenith = S.part("zenith", "Zénith et méridien", {
+  parent: orient, ancre: [ZENITH[0] - 0.2, ZENITH[1], 0.1],
+  texte: "Le zénith, juste au-dessus de la tête, est au centre de la fenêtre : sur la ligne nord-sud, à mi-chemin entre les deux bords. Le méridien relie le nord, le pôle, le zénith et le sud. Une étoile qui le franchit du côté sud est au plus haut de sa course : elle culmine, c'est le meilleur moment pour l'observer.",
+  chiffres: `Zénith : déclinaison +${fmt(LAT, 1)}° = latitude du lieu · à ${fmt(90 - LAT, 1)}° du pôle`,
+});
+const matFilm = M.lumineux(0xffffff, 0.999); matFilm.map = textureDe(toileFilm);
+// le film n'est pas cliquable (on clique à travers, sur les étoiles) : seule la croix du zénith l'est
+const film = mesh(uvPlan(new THREE.ShapeGeometry(formeFenetre, 6), R_CACHE), matFilm, 0, 0, 0.07);
+orient.add(film);
+const cibleZenith = S.add(pZenith, mesh(new THREE.CircleGeometry(0.22, 16), new THREE.MeshBasicMaterial({ visible: false }), ZENITH[0], ZENITH[1], 0.075));
+
+const pPole = S.part("pole", "Pôle nord céleste et Polaire", {
+  parent: orient, etiquette: false,
+  texte: "Le disque tourne autour d'un rivet placé au pôle nord céleste, à 0,7° de la Polaire. C'est le seul point du ciel qui ne bouge pas. Il n'est pas au centre de la fenêtre : il est au-dessus de l'horizon nord à une hauteur égale à la latitude, plus près du zénith que de l'horizon, comme dans le vrai ciel.",
+  chiffres: `Polaire : magnitude 2,0, déclinaison +89,3° · hauteur du pôle à Rouvroy : ${fmt(LAT, 1)}°`,
+});
+S.add(pPole, mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.08, 24).rotateX(Math.PI / 2).translate(0, 0, 0.09), M.alu()));
+S.add(pPole, mesh(new THREE.CylinderGeometry(0.06, 0.06, 0.04, 16).rotateX(Math.PI / 2).translate(0, 0, 0.14), M.alu()));
+// la même carte, en réduction, dans les mains de l'observateur (face vers le bas, la direction visée en bas)
+const miniOrient = new THREE.Group(), miniDisque = new THREE.Group();
+{
+  const mini = new THREE.Group(); mini.rotation.x = Math.PI / 2; mini.scale.setScalar(0.45 / R_SUPPORT);
+  petiteCarte.add(mini); mini.add(miniOrient); miniOrient.add(miniDisque);
+  miniOrient.add(mesh(new THREE.CircleGeometry(R_SUPPORT, 48).translate(0, 0, -0.2), M.noir()));
+  miniOrient.add(mesh(uvPlan(new THREE.RingGeometry(R_DISQUE - 0.05, R_SUPPORT, 96, 1), R_SUPPORT), matSupport));
+  miniDisque.add(mesh(uvPlan(new THREE.CircleGeometry(R_DISQUE, 96), R_DISQUE), matDisque, 0, 0, 0.05));
+  miniOrient.add(mesh(uvPlan(new THREE.ShapeGeometry(formeCache, 4), R_CACHE), matCache, 0, 0, 0.1));
+  S.add(obs, petiteCarte);   // une fois construite : ses pièces ouvrent la fiche de l'observateur
+}
+S.label("Pôle céleste",() => orient.localToWorld(new THREE.Vector3(0.15, 0.3, 0.1)), { partId: "pole", visible: () => vueCarte() });
+
+const pEcliptique = S.part("ecliptique", "Écliptique", {
+  parent: disque, etiquette: false,
+  texte: "La route du Soleil parmi les étoiles en un an. La Lune et les planètes restent tout près d'elle. Elles ne sont pas imprimées sur la carte, car elles se déplacent : un astre brillant proche de cette ligne et absent de la carte est sans doute une planète.",
+  chiffres: "Inclinée de 23,4° sur l'équateur céleste · traverse les 12 constellations du zodiaque et Ophiuchus (le Serpentaire)",
+});
+const posEcl = new THREE.Vector3(...surDisque(220, -16.5), 0.02);
+S.label("Écliptique", () => disque.localToWorld(posEcl.clone()), { partId: "ecliptique", visible: () => !parSesYeux() && (S.state.transparent || visibleSurCarte(posEcl)) });
+
+// index de lecture (heure solaire réglée) et correction de l'heure légale
+const index = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(R_CACHE + 0.05, 0, 0.1), new THREE.Vector3(R_SUPPORT + 0.25, 0, 0.1)]),
+  new THREE.LineBasicMaterial({ color: COULEURS.etoile, transparent: true, opacity: 0.95 }));
+orient.add(index);
+const arcLegal = new THREE.Line(new THREE.BufferGeometry().setAttribute("position", new THREE.BufferAttribute(new Float32Array(26 * 3), 3)),
+  new THREE.LineBasicMaterial({ color: COULEURS.corail }));
+arcLegal.frustumCulled = false;
+orient.add(arcLegal);
+let posArc = new THREE.Vector3();
+const lblArc = S.label("", () => orient.localToWorld(posArc.clone()), { lumiere: true, visible: () => sim.mode === "legale" && !parSesYeux() });
+function majArc() {
+  if (sim.mode !== "legale") return;
+  const hl = legaleDe(sim.j, sim.h), a0 = angleHeure(sim.h), a1 = angleHeure(hl), r = R_SUPPORT + 0.18;
+  const pos = arcLegal.geometry.attributes.position;
+  for (let i = 0; i <= 24; i++) pos.setXYZ(i, ...pol(r, a0 + (a1 - a0) * i / 24), 0.1);
+  pos.setXYZ(25, ...pol(R_SUPPORT - 0.1, a1), 0.1);
+  pos.needsUpdate = true;
+  posArc.set(...pol(r + 0.45, (a0 + a1) / 2), 0.1);
+  lblArc.el.textContent = `Montre ${fmtHeure(hl)}, solaire ${fmtEcart(sim.h - hl)}`;
+}
+
+// surlignage des éléments imprimés et de l'horizon (matériaux sans éclairage, donc sans « emissive ») : teinte bleue légère
+const ACCENT = new THREE.Color(COULEURS.accent);
+const SURLIGNABLES = [
+  [["heures"], matSupport, 0xffffff], [["cache"], matCache, 0xffffff], [["disque", "dates"], matDisque, 0xffffff],
+  [["horizon"], pHorizon.group.children[0].material, COULEURS.ambre],
+];
+
+/** Un point du disque (repère du disque) est-il dans la fenêtre, donc au-dessus de l'horizon ? */
+function visibleSurCarte(v) {
+  const r = Math.hypot(v.x, v.y); if (r < 1e-6) return true;
+  const ad = mod(Math.atan2(-v.x, -v.y) / DEG, 360), dec = 90 - r / K;
+  return hauteur(dec, etat.T - ad) > 0;
+}
+
+// =====================================================================
+//  ASTÉRISMES REPÈRES : sur la carte et dans le ciel
+// =====================================================================
+const ASTERISMES = [
+  { id: "grande-ourse", nom: "Grande Ourse", traits: [[54061, 53910, 58001, 59774, 54061], [59774, 62956, 65378, 67301]],
+    texte: "La « casserole » de sept étoiles, le repère le plus connu du ciel boréal. Elle est circumpolaire chez nous : on la voit toute l'année, haute les soirs de printemps, basse sur l'horizon nord les soirs d'automne. Les deux étoiles du bout de la casserole, Merak et Dubhe, montrent la Polaire à cinq fois leur écart.",
+    chiffres: "7 étoiles de magnitude 1,8 à 3,3 · déclinaison +49° à +62°" },
+  { id: "cassiopee", nom: "Cassiopée", traits: [[746, 3179, 4427, 6686, 8886]],
+    texte: "Le « W » de l'autre côté de la Polaire, face à la Grande Ourse. Circumpolaire aussi : quand la Grande Ourse est basse, Cassiopée est haute, et inversement. Elle aide à trouver le nord quand la casserole est basse ou cachée par un arbre.",
+    chiffres: "5 étoiles de magnitude 2,2 à 3,4 · déclinaison +57° à +64°" },
+  { id: "orion", nom: "Orion", traits: [[27989, 25336, 25930, 24436, 27366, 26727, 27989], [25930, 26311, 26727]],
+    texte: "Le chasseur des nuits d'hiver, avec les trois étoiles alignées du Baudrier, Bételgeuse la rouge et Rigel la bleue. À cheval sur l'équateur céleste, il se lève presque plein est et se couche presque plein ouest. Mi-janvier, il passe plein sud vers 22 h 45 à la montre ; deux semaines plus tard, vers 21 h 50.",
+    chiffres: "Bételgeuse magnitude 0,5 · Rigel 0,1 · déclinaison −10° à +7°" },
+  { id: "lion", nom: "Lion", traits: [[47908, 48455, 50335, 50583, 49583, 49669], [50583, 54872, 57632, 54879, 49669]],
+    texte: "La constellation des soirées de printemps, reconnaissable à sa « faucille », un point d'interrogation à l'envers qui se termine par Régulus. Régulus est presque sur l'écliptique : la Lune et les planètes passent souvent près d'elle.",
+    chiffres: "Régulus magnitude 1,4 · déclinaison +12° à +26°" },
+  { id: "triangle-ete", nom: "Triangle d'été", traits: [[91262, 102098, 97649, 91262]],
+    texte: "Trois étoiles brillantes de trois constellations : Véga de la Lyre, Deneb du Cygne et Altaïr de l'Aigle. Très haut les soirs d'été, il reste visible en début de soirée jusqu'en novembre. Véga passe à 11° du zénith.",
+    chiffres: "Véga magnitude 0,0 · Altaïr 0,8 · Deneb 1,3 · déclinaison +9° à +45°" },
+  { id: "scorpion", nom: "Scorpion", traits: [[78820, 78401, 78265], [78401, 80112, 80763, 81266, 82396, 82514, 82729, 84143, 86228, 87073, 86670, 85927]],
+    texte: "La constellation des soirs d'été, qui rase l'horizon sud, avec Antarès, son étoile rouge. Près du bord de la fenêtre, la carte l'étire beaucoup en largeur : dans le ciel, il est bien plus ramassé. Le bas de la courbe de sa queue, vers −43° de déclinaison, ne se lève jamais à Rouvroy ; le dard, Shaula, monte à peine à 3°.",
+    chiffres: "Antarès magnitude 1,1 · culmine à 14° de hauteur seulement · déclinaison −20° à −43°" },
+];
+const etoileHip = (h) => ETOILES.find((e) => e[4] === h);
+const surlignes = [];
+for (const a of ASTERISMES) {
+  // centre : moyenne des directions des étoiles
+  const v = new THREE.Vector3(), membres = [...new Set(a.traits.flat())].map(etoileHip);
+  for (const [ad, dec] of membres) v.add(surVoute(ad, dec, 1));
+  v.normalize();
+  a.centre = { dec: Math.asin(v.y) / DEG, ad: mod(Math.atan2(-v.z, v.x) / DEG, 360) };
+  const p = S.part(a.id, a.nom, { parent: voute, etiquette: false, texte: a.texte, chiffres: a.chiffres, extra: () => ficheAsterisme(a) });
+  // cibles invisibles, pour cliquer les étoiles dans le ciel et sur la carte
+  const invisible = () => new THREE.MeshBasicMaterial({ visible: false });   // cible de clic, jamais dessinée
+  for (const [ad, dec] of membres) {
+    S.add(p, mesh(new THREE.SphereGeometry(0.3, 10, 8), invisible())).position.copy(surVoute(ad, dec, R * 0.99));
+  }
+  const pc = S.part(a.id + "-carte", a.nom, { parent: disque, etiquette: false, texte: a.texte, chiffres: a.chiffres, extra: () => ficheAsterisme(a) });
+  for (const [ad, dec] of membres) S.add(pc, mesh(new THREE.CircleGeometry(0.12, 12), invisible(), ...surDisque(ad, dec), 0.012));
+  // tracés surlignés (sélection), sur la voûte et sur le disque
+  const ptsV = [], ptsC = [];
+  for (const t of a.traits) for (let i = 0; i + 1 < t.length; i++) {
+    const [e1, e2] = [etoileHip(t[i]), etoileHip(t[i + 1])];
+    ptsV.push(surVoute(e1[0], e1[1], R * 0.985), surVoute(e2[0], e2[1], R * 0.985));
+    ptsC.push(new THREE.Vector3(...surDisque(e1[0], e1[1]), 0.015), new THREE.Vector3(...surDisque(e2[0], e2[1]), 0.015));
+  }
+  const lv = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(ptsV), matLigne(COULEURS.accent, 1));
+  const lc = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(ptsC), new THREE.LineBasicMaterial({ color: COULEURS.accent }));
+  voute.add(lv); disque.add(lc);
+  a.pts2d = ptsC;
+  surlignes.push([a, lv, lc]);
+  const posV = surVoute(a.centre.ad, a.centre.dec, R * 0.96);
+  S.label(a.nom, () => versMonde(voute, posV), { partId: a.id, visible: () => versMonde(voute, posV).y > 0.4 });
+  const posC = new THREE.Vector3(...surDisque(a.centre.ad, a.centre.dec), 0.1);
+  S.label(a.nom, () => disque.localToWorld(posC.clone()), { partId: a.id + "-carte", visible: () => vueCarte() && (S.state.transparent || visibleSurCarte(posC)) });
+}
+const selectionne = (a) => [a.id, a.id + "-carte"].some((id) => id === S.state.selected || id === S.state.hovered);
+function ficheAsterisme(a) {
+  const { ad, dec } = a.centre;
+  const H = etat.T - ad, h = hauteur(dec, H), az = azimut(dec, H);
+  const hl = legaleDe(sim.j, sim.h);
+  const ici = h > 0 ? `à ${fmt(h)}° de hauteur, vers ${versDirection(az)}` : `sous l'horizon (${fmt(-h)}° plus bas), hors de la fenêtre`;
+  // quand passe-t-il plein sud à 22 h à la montre ?
+  let best = 0, ecart = 1e9;
+  for (let j = 0; j < 365; j++) { const e = Math.abs(mod(tsl(j, solaireDe(j, 22)) - ad + 180, 360) - 180); if (e < ecart) { ecart = e; best = j; } }
+  const circ = dec > 90 - LAT;
+  return `<p class="spec">Le ${fmtDate(dateMontre())} à ${fmtHeure(hl)} : ${ici}.</p>
+    <p class="spec">${circ ? "Toujours au-dessus de l'horizon à Rouvroy. Au plus haut, au-dessus de la Polaire," : "Plein sud, au plus haut,"} à 22 h à la montre vers le ${fmtDate(best)}.</p>`;
+}
+function ceSoir() {
+  const d = dirCourante();
+  const vus = CONSTELLATIONS.filter((c) => c[3] <= 2).map(([nom, ad, dec]) => ({ nom, h: hauteur(dec, etat.T - ad), az: azimut(dec, etat.T - ad) }))
+    .filter((c) => c.h > 10 && Math.abs(mod(c.az - d.az + 180, 360) - 180) < 50)
+    .sort((a, b) => a.h - b.h).slice(0, 6).map((c) => c.nom);
+  if (!vus.length) return "";
+  return `<p class="spec">Vers ${d.nom}, du bas vers le haut : ${vus.join(", ")}.</p>`;
+}
+const vueCarte = () => !parSesYeux() && S.camera.position.distanceTo(CARTE_POS) < 40;
+// en vue 3/4, seules les grandes parties de la carte sont nommées ; les détails apparaissent en vue Carte
+pZenith.etiquette.visible = () => vueCarte() && S.state.reperes;
+
+// =====================================================================
+//  ENCART : LA CARTE EN MAIN (vues par les yeux)
+// =====================================================================
+function preparer(cv) {
+  const W = cv.clientWidth; if (!W) return null;
+  const H = W, dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr)) { cv.width = cv.height = Math.round(W * dpr); cv.style.height = H + "px"; }
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H); ctx.imageSmoothingQuality = "high";
+  return { ctx, W };
+}
+// copies réduites des dessins de la carte (l'encart ne fait que 400 px de large)
+const reduite = (T, N = 1024) => {
+  const cv = document.createElement("canvas"); cv.width = cv.height = N;
+  cv.getContext("2d").drawImage(T.cv, 0, 0, N, N); return { cv, Rc: T.Rc };
+};
+const petites = { support: reduite(toileSupport), disque: reduite(toileDisque), cache: reduite(toileCache), film: toileFilm };
+let legendeEncart = "", cleEncart = "";
+function dessinerEncart() {
+  const ap = S.apercu;
+  ap.el.style.display = parSesYeux() ? "" : "none";
+  if (!parSesYeux()) { cleEncart = ""; return; }
+  const o = orient.rotation.z / DEG, d = disque.rotation.z / DEG;
+  // on ne redessine que si quelque chose a changé
+  const cle = [o.toFixed(2), d.toFixed(2), S.state.transparent, S.state.reperes, S.state.selected, S.state.hovered, ap.canvas.clientWidth].join("|");
+  if (cle === cleEncart) return;
+  cleEncart = cle;
+  const z = preparer(ap.canvas); if (!z) return;
+  const { ctx, W } = z, k = W / 2 / (R_SUPPORT + 0.05);
+  const pose = (T, rot, alpha = 1) => {
+    ctx.save(); ctx.translate(W / 2, W / 2); ctx.rotate(-rot * DEG); ctx.globalAlpha = alpha;
+    ctx.drawImage(T.cv, -T.Rc * k, -T.Rc * k, 2 * T.Rc * k, 2 * T.Rc * k); ctx.restore();
+  };
+  pose(petites.support, o); pose(petites.disque, o + d);
+  // tracé surligné, sous le cache
+  for (const [a] of surlignes) if (selectionne(a)) {
+    ctx.save(); ctx.translate(W / 2, W / 2); ctx.rotate(-(o + d) * DEG); ctx.scale(k, -k);
+    ctx.beginPath(); for (let i = 0; i < a.pts2d.length; i += 2) { ctx.moveTo(a.pts2d[i].x, a.pts2d[i].y); ctx.lineTo(a.pts2d[i + 1].x, a.pts2d[i + 1].y); }
+    ctx.strokeStyle = css(COULEURS.accent); ctx.lineWidth = 2.5 / k; ctx.stroke(); ctx.restore();
+  }
+  pose(petites.cache, o, S.state.transparent ? 0.3 : 1);
+  if (S.state.reperes) pose(petites.film, o);
+  // bord de la fenêtre : l'horizon
+  ctx.save(); ctx.translate(W / 2, W / 2); ctx.rotate(-o * DEG); ctx.scale(k, -k);
+  ctx.beginPath(); FENETRE.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y)); ctx.closePath();
+  ctx.strokeStyle = css(COULEURS.ambre); ctx.lineWidth = 2 / k; ctx.stroke(); ctx.restore();
+  const dir = dirCourante();
+  const t = `<h2>Vers ${dir.nom}</h2><p>Carte tenue au-dessus de la tête, ${dir.nom.replace(/^l'|^le /, "")} en bas. Le bas de la fenêtre est l'horizon devant vous.</p>`;
+  if (t !== legendeEncart) { legendeEncart = t; ap.legende.innerHTML = t; }
+}
+
+// =====================================================================
+//  ANIMATION
+// =====================================================================
+const etat = { T: tsl(sim.j, sim.h) };
+const conversion = () => {
+  const hl = legaleDe(sim.j, sim.h), e = ete(instant(sim.j, sim.h));
+  return `<p class="spec">Le ${fmtDate(dateMontre())} : ${fmtHeure(hl)} à la montre (heure ${e ? "d'été" : "d'hiver"}) − ${e ? 2 : 1} h + 9 min pour la longitude = ${fmtHeure(sim.h)} en heure solaire.</p>`;
+};
+const VITESSE = 1 / 12;  // heures simulées par seconde : 5 minutes par seconde
+const _v = new THREE.Vector3();
+let tPrec = 0, clePrec = "", majPrec = 0, rotOrient = 0;
+S.onFrame(({ dt, time }) => {
+  const dtt = time - tPrec; tPrec = time;
+  if (dtt > 0 && dtt < 0.5) {
+    sim.h += dtt * VITESSE; sale = true;
+    if (valeurAffichee() >= 36) { normaliser(); recaler("date", sim.j, true); }
+  }
+  if (sale) recaler("heure", valeurAffichee());
+  const T = etat.T = tsl(sim.j, sim.h);
+
+  // la carte se tourne toujours vers la caméra : on voit sa face imprimée de n'importe quel point de vue
+  carte.lookAt(S.camera.position);
+  // le ciel et le disque tournent ensemble
+  voute.rotation.y = -T * DEG;
+  disque.rotation.z = T * DEG;
+  // orienter la carte : la direction visée en bas (rotation la plus courte, en douceur)
+  const [hx, hy] = horizonSurCarte(dirCourante().az);
+  const cible = mod(-90 - Math.atan2(hy, hx) / DEG - rotOrient + 180, 360) - 180;
+  rotOrient += S.reduced ? cible : cible * Math.min(1, dt * 6);
+  orient.rotation.z = miniOrient.rotation.z = rotOrient * DEG;
+  miniDisque.rotation.z = T * DEG;
+  petiteCarte.rotation.set(0, -dirCourante().az * DEG, 0);
+  index.rotation.z = angleHeure(sim.h) * DEG;
+  arcLegal.visible = sim.mode === "legale";
+  if (sale) majArc();
+
+  // Soleil, jour et nuit (vue par les yeux)
+  const n = joursJ2000(sim.j, sim.h), sj = soleil(n);
+  soleilG.position.copy(surVoute(sj.ad, sj.dec, R * 0.97));
+  sphere.updateMatrixWorld(true);
+  const hSol = hauteur(sj.dec, T - sj.ad), yeux = parSesYeux();
+  U.nuit.value = yeux ? Math.min(1, Math.max(0, -hSol / 12)) : 1;
+  U.sous.value = yeux ? 0 : 0.15;
+  U.echelle.value = S.renderer.getPixelRatio() * Math.min(1, Math.max(0.55, 18 / S.camera.position.length()));
+  matSol.opacity = yeux ? 1 : 0.88; matSol.depthWrite = yeux;
+  const jour = Math.min(1, Math.max(0, (hSol + 6) / 10));
+  cielJour.visible = yeux && jour > 0; cielJour.material.opacity = 0.55 * jour;
+  S.lumieres.ambiance.intensity = 0.25 + 0.4 * jour;
+  S.lumieres.principale.intensity = 0.6 + 1.6 * jour;
+  S.notice(yeux && hSol > -6 ? (hSol > 0 ? "Il fait jour : les étoiles sont toujours là, mais la lumière du Soleil les cache. La carte les montre quand même." : "Crépuscule : seules les étoiles les plus brillantes apparaissent.") : null);
+  const soleilCache = soleilG.getWorldPosition(_v).y < 0;
+  disqueSoleil.material.opacity = soleilCache ? 0.35 : 1;
+  haloSoleil.material.opacity = soleilCache ? 0.2 : 1;
+
+  // affichages
+  carte.visible = !yeux;
+  obs.group.visible = !yeux;
+  constellations.visible = S.state.constellations;
+  if (constellations.visible) for (const s of nomsVoute) s.visible = s.getWorldPosition(_v).y > 0.3;
+  reperesVoute.visible = S.state.reperes;
+  film.visible = cibleZenith.visible = S.state.reperes;
+  const transp = S.state.transparent;
+  if (matCache.transparent !== transp) { matCache.transparent = transp; matCache.depthWrite = !transp; matCache.needsUpdate = true; }
+  matCache.opacity = transp ? 0.3 : 1;
+  cacheTranche.visible = !transp;
+  cacheFace.raycast = transp ? () => {} : THREE.Mesh.prototype.raycast;
+  for (const [a, lv, lc] of surlignes) lv.visible = lc.visible = selectionne(a);
+  // surlignage des éléments imprimés (matériaux sans éclairage) : teinte bleue légère
+  for (const [ids, m, base] of SURLIGNABLES) {
+    const on = ids.includes(S.state.selected) ? 0.35 : ids.includes(S.state.hovered) ? 0.18 : 0;
+    m.color.setHex(base).lerp(ACCENT, on);
+  }
+
+  // raccourcis actifs
+  for (const d of DIRS) document.getElementById("r-d" + d.id).setAttribute("aria-pressed", String(d.id === sim.dir));
+  document.getElementById("r-legale").setAttribute("aria-pressed", String(sim.mode === "legale"));
+  document.getElementById("r-solaire").setAttribute("aria-pressed", String(sim.mode === "solaire"));
+
+  dessinerEncart();
+
+  // fiche : mise à jour quand le réglage change (au quart d'heure près, au plus quatre fois par seconde)
+  const cle = `${sim.j}|${Math.round(sim.h * 4)}|${sim.mode}|${sim.dir}`;
+  if (cle !== clePrec && performance.now() - majPrec > 250) { clePrec = cle; majPrec = performance.now(); S.refreshInfo(); }
+  sale = false;
+});
+
+S.start();
+</script>
+</body>
+</html>

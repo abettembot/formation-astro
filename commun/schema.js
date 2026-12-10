@@ -28,6 +28,13 @@ export const COULEURS = {
   froid: 0x8fd3cf,
 };
 export const css = (hex) => "#" + hex.toString(16).padStart(6, "0");
+/** Couleur d'une étoile d'après son indice B-V (bleutée vers -0,3, blanche vers 0,3, orangée au-delà de 1,5). */
+export function teinteBV(bv) {
+  const P = [[-0.3, 0.62, 0.72, 1], [0, 0.8, 0.86, 1], [0.6, 1, 0.96, 0.88], [1.0, 1, 0.85, 0.65], [1.6, 1, 0.7, 0.45]];
+  let k = 0; while (k < P.length - 2 && bv > P[k + 1][0]) k++;
+  const [a, b] = [P[k], P[k + 1]], t = Math.min(1, Math.max(0, (bv - a[0]) / (b[0] - a[0])));
+  return new THREE.Color().setRGB(a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t, a[3] + (b[3] - a[3]) * t, THREE.SRGBColorSpace);
+}
 
 // ---------- Matériaux standard (fabriques : un matériau neuf par appel) ----------
 export const materiaux = {
