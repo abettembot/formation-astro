@@ -1,0 +1,836 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Ondes gravitationnelles</title>
+<meta name="description" content="Schéma 3D interactif des ondes gravitationnelles : fusion de deux trous noirs (GW150914) ou de deux étoiles à neutrons (GW170817), vagues d'espace-temps, interféromètre LIGO et vrai signal enregistré.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, halo, faisceau, legende, axeX, axeZ } from "../commun/schema.js";
+import { GW150914_L1 } from "./gw150914.js";
+
+// ---------- Échelles ----------
+// Deux scènes, chacune à sa propre échelle :
+//  - « le couple » : 1 unité = 100 km pour GW150914 (trous noirs), 1 unité = 10 km pour GW170817 (étoiles à neutrons) ;
+//  - « sur Terre » : 1 unité = 100 m (bras de 4 km = 40 unités). Tubes, miroirs et bâtiments y sont dessinés bien trop gros.
+// Le temps t est compté depuis la fusion (maximum de l'onde), sur l'horloge du détecteur : les deux scènes
+// le partagent. Près du couple, les durées réelles sont 1 + z fois plus courtes (9 % pour GW150914, 1 % pour
+// GW170817), écart invisible ici. L'animation est ralentie (curseur « Ralenti »).
+//
+// Modèle du signal : spirale du premier ordre post-newtonien (fréquence et phase exactes pour la masse de chirp),
+// raccordée au maximum de l'onde à la vibration du trou noir final (fréquence et amortissement calculés pour sa
+// masse et sa rotation). Fréquences et temps dans le repère du détecteur (décalés vers le rouge de 1 + z) ;
+// écarts et vitesses dans le repère de la source. Le vrai signal de Livingston (GWOSC) est tracé dans l'encart.
+const TSOL = 4.925491e-6;   // G M☉ / c³ (s)
+const RSOL = 1.476625;      // G M☉ / c² (km)
+const GMSOL = 1.32712e11;   // G M☉ (km³/s²)
+const C_KM = 299792.458;    // vitesse de la lumière (km/s)
+const PROTON = 1.68e-15;    // diamètre du proton (m) : rayon de charge 0,84 fm
+const L_BRAS = 4000;        // bras de LIGO (m)
+
+const fmt = (v, d = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: d, maximumFractionDigits: d });
+const EXP = { "-": "⁻", 0: "⁰", 1: "¹", 2: "²", 3: "³", 4: "⁴", 5: "⁵", 6: "⁶", 7: "⁷", 8: "⁸", 9: "⁹" };
+const sup = (n) => String(n).split("").map((c) => EXP[c]).join("");
+/** Notation scientifique : 2,0 × 10⁻¹⁸ */
+function sci(x, d = 1) {
+  if (!x) return "0";
+  let e = Math.floor(Math.log10(Math.abs(x))), m = x / 10 ** e;
+  if (Math.abs(+m.toFixed(d)) >= 10) { m /= 10; e += 1; }
+  return `${fmt(m, d)} × 10${sup(e)}`;
+}
+const fmtT = (t) => (t < -5e-7 ? "−" : "+") + fmt(Math.abs(t), 3) + " s";
+const arrondi2 = (x) => { const p = 10 ** (Math.floor(Math.log10(x)) - 1); return Math.round(x / p) * p; };
+
+// ---------- Les deux événements ----------
+const EV = {
+  gw150914: {
+    id: "gw150914", trou: true,
+    sousTitre: "Exemple : GW150914 · 14 septembre 2015",
+    z: 0.09, m1: 36, m2: 29, mf: 62, af: 0.67,
+    unite: 100,                     // km par unité de dessin
+    fPic: 165, tauF: 0.0015,        // fréquence au maximum de l'onde (Hz), passage à la vibration finale (s)
+    hPic: 1.0e-21,                  // déformation au maximum, mesurée sur Terre
+    tMin: -0.16, tMax: 0.04, ralenti: 2, fMaxGraphe: 300, unH: 1e-21,
+    son: { debut: -0.25, fin: 0.03, fois: 3 },
+  },
+  gw170817: {
+    id: "gw170817", trou: false,
+    sousTitre: "Exemple : GW170817 · 17 août 2017",
+    z: 0.0098, m1: 1.46, m2: 1.27, rEtoile: 12,
+    unite: 10,
+    fPic: 1500, tauF: 0.0005, tauA: 0.0006, // contact des deux étoiles ; la suite n'a pas été mesurée
+    hPic: 4e-22,                    // estimation au contact (non mesuré)
+    tMin: -1.0, tMax: 0.02, ralenti: Math.log10(20), fMaxGraphe: 1600, unH: 1e-22,
+    son: { debut: -8, fin: 0.002, fois: 1 },
+  },
+};
+for (const e of Object.values(EV)) {
+  e.M = e.m1 + e.m2;
+  e.Mc = (e.m1 * e.m2) ** 0.6 / e.M ** 0.2;           // masse de chirp (source)
+  e.Tc = e.Mc * (1 + e.z) * TSOL;                     // G Mc / c³ dans le repère du détecteur (s)
+  e.delta = (5 / 256) * (Math.PI * e.fPic) ** (-8 / 3) * e.Tc ** (-5 / 3); // la spirale atteint fPic à t = 0
+  if (e.trou) {
+    // vibration du trou noir final (mode l = m = 2, ajustement de Berti, Cardoso et Will 2006)
+    const Mt = e.mf * (1 + e.z) * TSOL;
+    e.fFin = (1.5251 - 1.1568 * (1 - e.af) ** 0.1292) / (2 * Math.PI * Mt);
+    const Q = 0.7 + 1.4187 * (1 - e.af) ** -0.4990;
+    e.tauA = Q / (Math.PI * e.fFin);
+    e.rCorps = [2 * RSOL * e.m1, 2 * RSOL * e.m2];      // rayons de Schwarzschild (km)
+    e.rFinal = (1 + Math.sqrt(1 - e.af * e.af)) * RSOL * e.mf; // horizon du trou noir en rotation (km)
+  } else {
+    e.fFin = e.fPic;
+    e.rCorps = [e.rEtoile, e.rEtoile];
+    e.rFinal = 15;
+  }
+}
+let ev = EV.gw150914;
+
+/** Fréquence de l'onde (Hz) reçue au temps t (s) après le maximum. */
+function freq(t, e = ev) {
+  if (t < 0) return (1 / Math.PI) * (5 / (256 * (e.delta - t))) ** 0.375 * e.Tc ** -0.625;
+  return e.fFin - (e.fFin - e.fPic) * Math.exp(-t / e.tauF);
+}
+/** Phase de l'onde (rad), nulle au maximum. */
+function phase(t, e = ev) {
+  if (t < 0) return -2 * ((e.delta - t) / (5 * e.Tc)) ** 0.625 + 2 * (e.delta / (5 * e.Tc)) ** 0.625;
+  return 2 * Math.PI * (e.fFin * t - (e.fFin - e.fPic) * e.tauF * (1 - Math.exp(-t / e.tauF)));
+}
+/** Amplitude de la déformation h sur Terre. */
+function amplitude(t, e = ev) {
+  if (t < 0) return e.hPic * (freq(t, e) / e.fPic) ** (2 / 3);
+  return e.hPic * Math.exp(-t / e.tauA);
+}
+const hDe = (t, e = ev) => amplitude(t, e) * Math.cos(phase(t, e));
+/** Écart entre les deux corps (km, repère de la source), d'après la loi de Kepler. */
+function ecart(t, e = ev) {
+  const w = Math.PI * freq(Math.min(t, 0), e) * (1 + e.z); // vitesse angulaire de l'orbite (moitié de celle de l'onde)
+  return Math.cbrt(GMSOL * e.M / (w * w));
+}
+const vitesse = (t, e = ev) => Math.PI * freq(Math.min(t, 0), e) * (1 + e.z) * ecart(t, e) / C_KM; // vitesse relative / c
+const DUREE_FUSION = () => (ev.trou ? 0.0015 : 0.0006); // le couple devient un seul corps (s)
+
+// ---------- État ----------
+const sim = { t: EV.gw150914.tMin, scene: "couple", attente: 0 };
+let encartSale = true;
+
+const SUP_AMP = (v) => (v === 0 ? "aucune" : "×10" + sup(v));
+const S = createSchema({
+  surtitre: "Support de formation · Gravitation",
+  titre: "Ondes gravitationnelles",
+  sousTitre: EV.gw150914.sousTitre,
+  distanceMin: 3,
+  distanceMax: 110,
+  apercu: { titre: "Le signal reçu sur Terre" },
+  commandes: [
+    { type: "raccourcis", id: "evenement", label: "Événement", boutons: [
+      { id: "e-gw150914", label: "Deux trous noirs (2015)", onClick: () => choisirEvenement("gw150914") },
+      { id: "e-gw170817", label: "Deux étoiles à neutrons (2017)", onClick: () => choisirEvenement("gw170817") },
+    ] },
+    { type: "curseur", id: "temps", label: "Temps depuis la fusion", min: 0, max: 1000, pas: 1, valeur: 0,
+      format: (v) => fmtT(ev.tMin + v / 1000 * (ev.tMax - ev.tMin)),
+      onInput: (v) => { sim.t = ev.tMin + v / 1000 * (ev.tMax - ev.tMin); sim.attente = 0; encartSale = true; } },
+    { type: "curseur", id: "ralenti", label: "Ralenti", min: 0, max: 3, pas: 0.05, valeur: 2,
+      format: (v) => "×" + fmt(arrondi2(10 ** v), 0) },
+    { type: "curseur", id: "amplif", label: "Amplification sur Terre", min: 0, max: 21, pas: 1, valeur: 20,
+      format: SUP_AMP },
+    { type: "raccourcis", id: "son", label: "Écouter le signal", boutons: [
+      { id: "s-vrai", label: "Vrai son", onClick: () => jouer(1) },
+      { id: "s-aigu", label: "Plus aigu ×4", onClick: () => jouer(4) },
+    ] },
+    { type: "bascule", id: "ondes", label: "Ondes", actif: true },
+    { type: "bascule", id: "traces", label: "Trajectoires", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [15, 11, 21], cible: [0, -0.5, 0] },
+    { id: "dessus", label: "Dessus", pos: [0, 58, 0.01], cible: [0, 0, 0] },
+    { id: "terre", label: "Interféromètre", pos: [-38, 54, 38], cible: [13, 0, -13] },
+    { id: "bras", label: "Bras de près", pos: [36.6, 3.4, 4.4], cible: [40.4, 0.5, -0.1], exacte: true },
+  ],
+  intro: () => (sim.scene === "terre" ? introTerre() : ev.trou ? introTrous() : introEtoiles()),
+});
+
+// ---------- Fiches de vue d'ensemble ----------
+const introTrous = () => `
+  <div class="eyebrow">De la fusion au détecteur</div>
+  ${legende([
+    { couleur: COULEURS.etoile, texte: "Deux trous noirs de 36 et 29 masses solaires tournent l'un autour de l'autre. Ils perdent de l'énergie en ondes gravitationnelles et se rapprochent depuis des millions, peut-être des milliards d'années." },
+    { couleur: COULEURS.ambre, texte: "Dans les 0,2 dernières secondes, leur écart passe d'environ 900 à 300 km et ils tournent jusqu'à 75 fois par seconde. L'onde, deux fois plus rapide, monte de 35 à 150 Hz : c'est le « chirp »." },
+    { couleur: COULEURS.orange, texte: "Ils fusionnent en un trou noir de 62 masses solaires. L'équivalent de 3 masses solaires part en ondes : pendant un instant, plus de puissance que toutes les étoiles de l'Univers observable." },
+    { couleur: COULEURS.corail, texte: "1,3 milliard d'années plus tard, le 14 septembre 2015, l'onde traverse la Terre. Les bras de 4 km de LIGO s'allongent et raccourcissent d'un millième de la taille d'un proton (vue « Interféromètre »)." },
+  ])}
+  <p>Prédites par Einstein en 1916, les ondes gravitationnelles ont d'abord été vues de façon indirecte : le pulsar binaire de Hulse et Taylor (1974) se rapproche comme prévu, à 0,2 % près. La première détection directe, cent ans après la prédiction, a valu le prix Nobel 2017 à Rainer Weiss, Barry Barish et Kip Thorne. Mi-2026, le catalogue compte 390 événements confirmés.</p>
+  <p class="spec">Temps ralenti 100 fois au départ. La nappe exagère énormément la hauteur des vagues ; les boutons « Écouter le signal » le jouent à sa vraie vitesse.</p>`;
+const introEtoiles = () => `
+  <div class="eyebrow">Ondes et lumière ensemble</div>
+  ${legende([
+    { couleur: COULEURS.etoile, texte: "Deux étoiles à neutrons de 1,46 et 1,27 masse solaire, des boules de 24 km de diamètre, tournent l'une autour de l'autre dans la galaxie NGC 4993, à 130 millions d'années-lumière." },
+    { couleur: COULEURS.ambre, texte: "Plus légères que des trous noirs, elles se rapprochent plus lentement : leur signal reste dans l'oreille des détecteurs 100 secondes, de 24 Hz à quelques centaines de hertz : plusieurs milliers de cycles. Le contact, vers 1 500 Hz, est calculé." },
+    { couleur: COULEURS.orange, texte: "Elles se touchent et se déchirent. De la matière est éjectée (la kilonova) et deux jets partent le long de l'axe de rotation." },
+    { couleur: COULEURS.corail, texte: "Le 17 août 2017, 1,7 s après les ondes, le satellite Fermi capte un sursaut gamma venu de la même région. Onze heures plus tard, des télescopes trouvent la kilonova dans NGC 4993." },
+  ])}
+  <p>Parties presque en même temps, ondes et lumière arrivent à 1,7 s d'écart après 130 millions d'années de voyage : les ondes gravitationnelles vont à la vitesse de la lumière, à un millionième de milliardième près. Environ 70 observatoires ont suivi l'événement, des rayons gamma aux ondes radio.</p>
+  <p class="spec">Temps ralenti 20 fois au départ, sur la dernière seconde seulement. Kilonova et jets sont schématiques : ils s'étendent en réalité bien au-delà de la scène.</p>`;
+const introTerre = () => `
+  <div class="eyebrow">L'interféromètre LIGO</div>
+  ${legende([
+    { couleur: COULEURS.etoile, texte: "Le laser envoie un faisceau infrarouge vers la séparatrice, une lame qui laisse passer la moitié de la lumière et réfléchit l'autre moitié." },
+    { couleur: COULEURS.ambre, texte: "Un faisceau part dans chaque bras de 4 km. Il le parcourt environ 280 fois, renvoyé entre deux miroirs suspendus, puis revient vers la séparatrice." },
+    { couleur: COULEURS.orange, texte: "Les deux faisceaux sont réglés pour s'annuler en se recombinant : au repos, presque aucune lumière n'arrive au photodétecteur." },
+    { couleur: COULEURS.corail, texte: "Quand l'onde passe, un bras s'allonge pendant que l'autre raccourcit. Les faisceaux ne s'annulent plus tout à fait : la lumière qui fuit reproduit la forme de l'onde." },
+  ])}
+  <p>Deux LIGO, à Hanford (État de Washington) et à Livingston (Louisiane), sont à 3 002 km l'un de l'autre : GW150914 a atteint Livingston 6,9 ms avant Hanford. Avec Virgo, près de Pise (bras de 3 km, en réseau avec LIGO depuis 2017), et KAGRA au Japon (3 km, sous une montagne), le réseau situe la source dans le ciel.</p>
+  <p class="spec">Amplification ${SUP_AMP(S.state.amplif)} : les déplacements des miroirs et des billes sont exagérés. Sans amplification, on ne voit rien : c'est la réalité, et c'est ce que les détecteurs mesurent.</p>`;
+
+// ---------- Scènes ----------
+const scenes = { couple: new THREE.Group(), terre: new THREE.Group() };
+for (const g of Object.values(scenes)) S.scene.add(g);
+const matLigne = (couleur, op) => new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: op, depthWrite: false });
+const ligne = (pts, mat) => new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), mat);
+const enCouple = () => sim.scene === "couple";
+const enTerre = () => sim.scene === "terre";
+
+// =====================================================================
+// Scène 1 : le couple et ses ondes
+// =====================================================================
+const PLAN = new THREE.Vector3();
+/** Position (unités) des deux corps au temps t. */
+function positions(t, out1, out2) {
+  const s = Math.min(1, Math.max(0, t / DUREE_FUSION()));
+  const a = (t < 0 ? ecart(t) : ecart(0) * (1 - s) ** 2) / ev.unite;
+  const phi = phase(t) / 2;
+  const c = Math.cos(phi), sn = Math.sin(phi);
+  out1.set(-a * ev.m2 / ev.M * c, 0, a * ev.m2 / ev.M * sn);
+  out2.set(a * ev.m1 / ev.M * c, 0, -a * ev.m1 / ev.M * sn);
+}
+
+// ---------- Les deux corps et le corps final ----------
+const corps = [
+  S.part("corps1", "", { parent: scenes.couple, etiquette: false }),
+  S.part("corps2", "", { parent: scenes.couple, etiquette: false }),
+];
+const final = S.part("final", "", { parent: scenes.couple, etiquette: false });
+const corpsMesh = [null, null], corpsHalo = [null, null];
+let finalMesh = null, finalHalo = null;
+const lblCorps = corps.map((p, i) => S.label("", () => corpsMesh[i].position.clone().add(new THREE.Vector3(0, corpsMesh[i].scale.y * ev.rCorps[i] / ev.unite + 0.35, 0)),
+  { partId: p.id, visible: () => enCouple() && sim.t < DUREE_FUSION() * 0.6 }));
+const lblFinal = S.label("", () => new THREE.Vector3(0, ev.rFinal / ev.unite + 0.45, 0), { partId: "final", visible: () => enCouple() && sim.t >= DUREE_FUSION() * 0.6 });
+
+const TEXTES = {
+  trou: [
+    { nom: "Trou noir de 36 masses solaires",
+      texte: "Le plus lourd des deux, sans doute né comme son compagnon de l'effondrement d'une étoile très massive. Il n'émet aucune lumière et aucun gaz n'a été détecté autour : seules les ondes gravitationnelles ont révélé ce couple, invisible pour tous les télescopes.",
+      chiffres: "36 masses solaires · horizon de 106 km de rayon · jusqu'à 0,25 fois la vitesse de la lumière autour du centre du couple" },
+    { nom: "Trou noir de 29 masses solaires",
+      texte: "Le plus léger, donc celui qui décrit le plus grand cercle autour du centre de masse du couple. Comme un patineur qui tire sa partenaire, chacun tourne autour du point d'équilibre, plus près du plus lourd.",
+      chiffres: "29 masses solaires · horizon de 86 km de rayon · jusqu'à 0,31 fois la vitesse de la lumière" },
+    { nom: "Trou noir final",
+      texte: "La fusion donne un seul trou noir de 62 masses solaires, qui tourne sur lui-même. Déformé au moment de la fusion, il vibre quelques millisecondes puis s'arrondit, comme une cloche qui sonne puis se tait : c'est la fin du signal, vers 250 Hz.",
+      chiffres: "62 masses solaires · rotation à 67 % du maximum possible · horizon ≈ 160 km de rayon · 36 + 29 = 65 : les 3 masses solaires manquantes sont parties en ondes" },
+  ],
+  etoile: [
+    { nom: "Étoile à neutrons de 1,46 masse solaire",
+      texte: "Le cœur effondré d'une étoile massive qui a explosé en supernova : plus que la masse du Soleil dans une boule de 24 km de diamètre, faite presque uniquement de neutrons. Un dé à coudre de cette matière pèserait des centaines de millions de tonnes.",
+      chiffres: "1,46 masse solaire · rayon ≈ 12 km · jusqu'à 0,2 fois la vitesse de la lumière au contact" },
+    { nom: "Étoile à neutrons de 1,27 masse solaire",
+      texte: "Sa compagne, un peu plus légère. Juste avant le contact, chacune est étirée par les marées de l'autre : cette déformation modifie très légèrement la fin du signal, ce qui renseigne sur la taille des étoiles à neutrons.",
+      chiffres: "1,27 masse solaire · rayon ≈ 12 km · ensemble : 2,73 masses solaires" },
+    { nom: "Après la fusion",
+      texte: "Les deux étoiles se déchirent en se touchant. Le cœur, trop lourd pour rester une étoile à neutrons, s'est sans doute effondré en trou noir en moins d'une seconde. La fin du signal, au-delà de 1 000 Hz, était trop faible pour être mesurée.",
+      chiffres: "≈ 2,7 masses solaires au centre · trou noir probable · signal suivi pendant 100 s avant la fusion" },
+  ],
+};
+const groupeCorps = new THREE.Group(); scenes.couple.add(groupeCorps);
+function construireCorps() {
+  const tx = ev.trou ? TEXTES.trou : TEXTES.etoile;
+  [...corps, final].forEach((p, i) => { S.viderElement(p); Object.assign(p, tx[i]); });
+  lblCorps.forEach((L, i) => { L.el.textContent = tx[i].nom; });
+  lblFinal.el.textContent = tx[2].nom;
+  for (let i = 0; i < 2; i++) {
+    const r = ev.rCorps[i] / ev.unite;
+    corpsMesh[i] = S.add(corps[i], mesh(new THREE.SphereGeometry(r, 48, 24), ev.trou ? M.vide() : M.lumineux(0xdfe8ff)));
+    corpsHalo[i] = halo(ev.trou ? 0x9fb0cc : 0xcfe0ff, r * (ev.trou ? 3.2 : 4.5));
+    corpsHalo[i].material.opacity = ev.trou ? 0.55 : 0.8;
+    corpsMesh[i].add(corpsHalo[i]);
+  }
+  const rf = ev.rFinal / ev.unite;
+  finalMesh = S.add(final, mesh(new THREE.SphereGeometry(rf, 64, 32), ev.trou ? M.vide() : M.lumineux(0xfff1d6)));
+  finalHalo = halo(ev.trou ? 0x9fb0cc : COULEURS.ambre, rf * (ev.trou ? 3.2 : 6));
+  finalHalo.material.opacity = ev.trou ? 0.55 : 0.9;
+  finalMesh.add(finalHalo);
+}
+
+// ---------- Écart entre les corps ----------
+const ligneEcart = ligne([new THREE.Vector3(), new THREE.Vector3()], new THREE.LineDashedMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.6, dashSize: 0.25, gapSize: 0.2, depthWrite: false }));
+scenes.couple.add(ligneEcart);
+const posEcart = new THREE.Vector3();
+const lblEcart = S.label("", () => posEcart, { lumiere: true, visible: () => enCouple() && sim.t < 0 && S.state.traces });
+
+// ---------- Trajectoires ----------
+const NTRACE = 200;
+const traces = [COULEURS.ambre, COULEURS.etoile].map((coul) => {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(NTRACE * 3), 3));
+  const col = new Float32Array(NTRACE * 3), c = new THREE.Color(coul);
+  for (let k = 0; k < NTRACE; k++) { const f = (1 - k / NTRACE) ** 1.5; col.set([c.r * f, c.g * f, c.b * f], k * 3); }
+  g.setAttribute("color", new THREE.BufferAttribute(col, 3));
+  const l = new THREE.Line(g, new THREE.LineBasicMaterial({ vertexColors: true, transparent: true, opacity: 0.9, depthWrite: false, blending: THREE.AdditiveBlending }));
+  l.frustumCulled = false;
+  scenes.couple.add(l);
+  return l;
+});
+const P1 = new THREE.Vector3(), P2 = new THREE.Vector3();
+function majTraces(t) {
+  // une tour et demie en arrière, à la fréquence du moment
+  const pas = 1.5 / (freq(Math.min(t, 0)) / 2) / NTRACE;
+  const a0 = traces[0].geometry.attributes.position, a1 = traces[1].geometry.attributes.position;
+  for (let k = 0; k < NTRACE; k++) {
+    positions(Math.min(t - k * pas, 0), P1, P2);
+    a0.setXYZ(k, P1.x, 0.02, P1.z); a1.setXYZ(k, P2.x, 0.02, P2.z);
+  }
+  a0.needsUpdate = a1.needsUpdate = true;
+}
+
+// ---------- Nappe des ondes ----------
+// Hauteur proportionnelle à h+ dans le plan de l'orbite : amplitude (en 1/r) et phase de l'onde émise au temps
+// retardé t − r/c. Deux crêtes par tour : la phase de l'onde vaut deux fois l'angle de l'orbite.
+const RN = 45, NR = 120, NA = 180, R_REF = 6, H_VAGUE = 2.2;
+const ondes = S.part("ondes", "Ondes gravitationnelles", { parent: scenes.couple, ancre: [-RN * 0.62, 0.6, RN * 0.48] });
+const nappeGeo = new THREE.BufferGeometry();
+const nappePos = new Float32Array((NR + 1) * NA * 3), nappeCol = new Float32Array((NR + 1) * NA * 3);
+const COS2 = new Float32Array(NA), SIN2 = new Float32Array(NA);
+for (let j = 0; j < NA; j++) { const th = j / NA * 2 * Math.PI; COS2[j] = Math.cos(2 * th); SIN2[j] = Math.sin(2 * th); }
+const rayonAnneau = (i) => 0.5 + (RN - 0.5) * i / NR;
+for (let i = 0; i <= NR; i++) for (let j = 0; j < NA; j++) {
+  const th = j / NA * 2 * Math.PI, r = rayonAnneau(i);
+  nappePos.set([r * Math.cos(th), 0, -r * Math.sin(th)], (i * NA + j) * 3);
+}
+nappeGeo.setAttribute("position", new THREE.BufferAttribute(nappePos, 3));
+nappeGeo.setAttribute("color", new THREE.BufferAttribute(nappeCol, 3));
+{
+  const idx = [];
+  for (let i = 0; i < NR; i++) for (let j = 0; j < NA; j++) {
+    const a = i * NA + j, b = i * NA + (j + 1) % NA, c = (i + 1) * NA + j, d = (i + 1) * NA + (j + 1) % NA;
+    idx.push(a, c, b, b, c, d);
+  }
+  nappeGeo.setIndex(idx);
+}
+const matNappe = M.lumineux(0xffffff, 0.5); matNappe.vertexColors = true;
+const nappe = new THREE.Mesh(nappeGeo, matNappe);
+nappe.frustumCulled = false;
+ondes.group.add(nappe);
+{ // cible de clic simple (disque invisible) : la nappe de 43 000 triangles n'est pas testée à chaque mouvement de souris
+  const cible = M.vide(); cible.colorWrite = false; cible.depthWrite = false;
+  S.add(ondes, mesh(new THREE.CircleGeometry(RN, 64).rotateX(-Math.PI / 2), cible));
+}
+// grille : cercles et rayons, sur les mêmes sommets
+const grilleGeo = new THREE.BufferGeometry();
+grilleGeo.setAttribute("position", nappeGeo.attributes.position);
+{
+  const idx = [];
+  for (let i = 4; i <= NR; i += 4) for (let j = 0; j < NA; j++) idx.push(i * NA + j, i * NA + (j + 1) % NA);
+  for (let j = 0; j < NA; j += 6) for (let i = 0; i < NR; i++) idx.push(i * NA + j, (i + 1) * NA + j);
+  grilleGeo.setIndex(idx);
+}
+const grille = new THREE.LineSegments(grilleGeo, matLigne(0x9fb0cc, 0.28));
+grille.frustumCulled = false;
+ondes.group.add(grille);
+const C_FOND = new THREE.Color(0x0e1830), C_CRETE = new THREE.Color(COULEURS.ambre), C_CREUX = new THREE.Color(0x03050a);
+const PH = new Float32Array(NR + 1), AM = new Float32Array(NR + 1);
+function majNappe(t) {
+  for (let i = 0; i <= NR; i++) {
+    const r = rayonAnneau(i), tr = t - r * ev.unite / C_KM;
+    const interieur = Math.min(1, Math.max(0, (r - 2.5) / 3.5));
+    AM[i] = amplitude(tr) / ev.hPic * Math.min(1, R_REF / r) * interieur * interieur * (3 - 2 * interieur);
+    PH[i] = phase(tr);
+  }
+  for (let i = 0; i <= NR; i++) {
+    const cp = Math.cos(PH[i]), sp = Math.sin(PH[i]), a = AM[i];
+    const bord = Math.min(1, (RN - rayonAnneau(i)) / 6);
+    for (let j = 0; j < NA; j++) {
+      const v = a * (cp * COS2[j] + sp * SIN2[j]), k = (i * NA + j) * 3;
+      nappePos[k + 1] = H_VAGUE * v - 0.05;
+      const w = Math.min(0.75, Math.abs(v) * 1.1);
+      const cible = v > 0 ? C_CRETE : C_CREUX;
+      nappeCol[k] = (C_FOND.r + (cible.r - C_FOND.r) * w) * bord;
+      nappeCol[k + 1] = (C_FOND.g + (cible.g - C_FOND.g) * w) * bord;
+      nappeCol[k + 2] = (C_FOND.b + (cible.b - C_FOND.b) * w) * bord;
+    }
+  }
+  nappeGeo.attributes.position.needsUpdate = true;
+  nappeGeo.attributes.color.needsUpdate = true;
+}
+const TEXTE_ONDES = {
+  trou: { texte: "En tournant, le couple agite l'espace-temps : des ondes partent dans toutes les directions à la vitesse de la lumière, deux crêtes par tour. Plus le couple accélère, plus les vagues sont serrées et hautes ; elles faiblissent en s'éloignant. La nappe montre leur force dans le plan de l'orbite, mais en réalité l'onde ne soulève rien : elle étire puis comprime l'espace en travers de sa direction (vue « Interféromètre »).",
+    chiffres: "Vitesse de la lumière · longueur d'onde de 8 600 km (35 Hz) à 1 200 km (250 Hz) · 3 masses solaires rayonnées, surtout dans les derniers centièmes de seconde, soit 5 × 10⁴⁷ J · puissance au maximum 3,6 × 10⁴⁹ W" },
+  etoile: { texte: "Les mêmes vagues d'espace-temps, mais bien plus faibles : les étoiles à neutrons sont 25 fois plus légères que les trous noirs de 2015. Leur rapprochement est donc plus lent, et le signal reste audible bien plus longtemps. La nappe ne montre que la dernière seconde, la plus rapide.",
+    chiffres: "Plusieurs milliers de cycles en 100 s · de 24 Hz au contact, vers 1 500 Hz (calculé) · longueur d'onde de 12 500 km (24 Hz) à 200 km (1 500 Hz)" },
+};
+
+// ---------- Kilonova et jets (étoiles à neutrons) ----------
+const kilonova = S.part("kilonova", "Kilonova", { parent: scenes.couple, etiquette: false,
+  texte: "Environ 5 centièmes de masse solaire de matière sont éjectés à 10 à 30 % de la vitesse de la lumière. Dans cette matière riche en neutrons se forment les éléments lourds : or, platine, uranium. Leur radioactivité la fait briller quelques jours : c'est la kilonova, trouvée 11 heures après dans NGC 4993.",
+  chiffres: "≈ 0,05 masse solaire éjectée · plusieurs fois la masse de la Terre en or et en platine (estimation) · visible une à deux semaines" });
+const matKilo = M.lumineux(COULEURS.orange, 0.25); matKilo.blending = THREE.AdditiveBlending;
+const coqueKilo = S.add(kilonova, mesh(new THREE.SphereGeometry(1, 48, 24), matKilo));
+coqueKilo.raycast = () => {}; // la coque entoure le corps final : la kilonova se choisit par son étiquette
+const haloKilo = halo(COULEURS.corail, 2.6); kilonova.group.add(haloKilo);
+const jets = S.part("jets", "Jets", { parent: scenes.couple, etiquette: false,
+  texte: "Deux jets de matière partent le long de l'axe de rotation, à une vitesse proche de celle de la lumière. L'un d'eux, vu un peu de côté depuis la Terre, a produit le sursaut gamma capté par le satellite Fermi 1,7 s après les ondes gravitationnelles.",
+  chiffres: "Sursaut gamma GRB 170817A · durée ≈ 2 s · arrivé 1,7 s après les ondes, au bout de 130 millions d'années" });
+const coneJet = [1, -1].map((s) => {
+  const g = new THREE.ConeGeometry(1, 1, 32, 1, true).translate(0, -0.5, 0);
+  if (s > 0) g.rotateX(Math.PI);
+  const m = M.lumineux(COULEURS.etoile, 0.35); m.blending = THREE.AdditiveBlending;
+  return S.add(jets, new THREE.Mesh(g, m));
+});
+const lblKilo = S.label("Kilonova", () => new THREE.Vector3(coqueKilo.scale.x * 0.57, coqueKilo.scale.x * 0.2, -coqueKilo.scale.x * 0.41), { partId: "kilonova", visible: () => enCouple() && !ev.trou && sim.t > 0.002 });
+const lblJets = S.label("Jet (sursaut gamma)", () => new THREE.Vector3(0.6, coneJet[0].scale.y * 0.22, 0), { partId: "jets", visible: () => enCouple() && !ev.trou && sim.t > 0.002 });
+
+// =====================================================================
+// Scène 2 : l'interféromètre sur Terre (1 unité = 100 m)
+// =====================================================================
+const HF = 0.45;                                   // hauteur du faisceau
+const LB = 40, ITM = 3;                            // bras de 4 km, miroirs d'entrée à 300 m (dessin)
+const PT = {
+  laser: new THREE.Vector3(-5, HF, 0), bs: new THREE.Vector3(0, HF, 0), pd: new THREE.Vector3(0, HF, 4.2),
+};
+const terre = scenes.terre;
+// décor : sol, bâtiments sans toit
+{
+  const sol = mesh(new THREE.CircleGeometry(78, 96).rotateX(-Math.PI / 2), M.sol(), 0, 0, 0);
+  terre.add(sol);
+  const murs = (x0, x1, z0, z1, h = 0.9, e = 0.12) => {
+    const g = new THREE.Group(), m = M.peinture();
+    g.add(mesh(new THREE.BoxGeometry(x1 - x0, h, e), m, (x0 + x1) / 2, h / 2, z0));
+    g.add(mesh(new THREE.BoxGeometry(x1 - x0, h, e), m, (x0 + x1) / 2, h / 2, z1));
+    g.add(mesh(new THREE.BoxGeometry(e, h, z1 - z0), m, x0, h / 2, (z0 + z1) / 2));
+    g.add(mesh(new THREE.BoxGeometry(e, h, z1 - z0), m, x1, h / 2, (z0 + z1) / 2));
+    terre.add(g);
+  };
+  murs(-7, 4.4, -4.4, 6);                 // station centrale (laser, séparatrice, photodétecteur)
+  murs(LB - 2, LB + 3.4, -2, 2, 0.6);     // station du bout du bras X
+  murs(-2, 2, -LB - 3.4, -LB + 2, 0.6);   // station du bout du bras Y
+}
+
+// ---------- Laser ----------
+const laser = S.part("laser", "Laser", { parent: terre, ancre: [-5, 1.5, 0],
+  texte: "Un laser infrarouge d'une très grande stabilité, invisible à l'œil (dessiné en rouge). Des miroirs de recyclage renvoient vers l'instrument la lumière qui en ressort : la puissance qui circule dans chaque bras atteint des centaines de kilowatts. Plus il y a de lumière, plus la mesure est précise.",
+  chiffres: "Longueur d'onde 1 064 nm (infrarouge) · quelques dizaines de watts en entrée · des centaines de kW dans les bras" });
+S.add(laser, mesh(new THREE.BoxGeometry(1.8, 0.55, 0.7), M.peinture(), -6.1, HF, 0));
+S.add(laser, mesh(axeX(new THREE.CylinderGeometry(0.16, 0.16, 0.4, 24)), M.noir(), -5.05, HF, 0));
+
+// ---------- Séparatrice ----------
+const separatrice = S.part("separatrice", "Séparatrice", { parent: terre, ancre: [0, 1.4, 0],
+  texte: "Une lame semi-réfléchissante inclinée à 45° : elle laisse passer la moitié de la lumière et réfléchit l'autre moitié. Elle envoie ainsi un faisceau dans chaque bras, puis recombine les deux faisceaux à leur retour.",
+  chiffres: "50 % transmis · 50 % réfléchi · disque de silice de 37 cm de diamètre, suspendu lui aussi" });
+{
+  const g = new THREE.CylinderGeometry(0.42, 0.42, 0.08, 40).rotateZ(Math.PI / 2).rotateY(Math.PI / 4);
+  S.add(separatrice, mesh(g, M.verre(), 0, HF, 0));
+}
+
+// ---------- Bras ----------
+const bras = S.part("bras", "Bras de 4 km", { parent: terre, ancre: [0, 1.2, -LB * 0.55],
+  texte: "Deux tubes perpendiculaires, vidés de leur air, gardent les faisceaux à l'abri. Chaque faisceau le parcourt environ 280 fois, renvoyé entre deux miroirs : c'est comme un bras de 1 120 km. Les tubes sont droits alors que la Terre est ronde : au bout des 4 km, le faisceau passe 1,25 m plus haut qu'une ligne qui suivrait la courbure du sol.",
+  chiffres: "Tube de 1,2 m de diamètre, dessiné 50 fois trop gros · pression ≈ 10⁻⁷ Pa, mille milliards de fois moins que l'air · 4 km (LIGO), 3 km (Virgo, KAGRA)" });
+{
+  const tube = (horiz) => {
+    const L = LB - 1.2;
+    // demi-tube ouvert vers le haut (moitié basse du cylindre, une fois couché)
+    let g = new THREE.CylinderGeometry(0.3, 0.3, L, 32, 1, true, horiz ? 0 : -Math.PI / 2, Math.PI);
+    g = horiz ? axeX(g) : axeZ(g);
+    const m = S.add(bras, mesh(g, M.alu(), horiz ? 1.2 + L / 2 : 0, HF, horiz ? 0 : -(1.2 + L / 2)));
+    m.material.side = THREE.DoubleSide;
+    for (let k = 0; k <= 8; k++) { // supports
+      const d = 1.2 + (L * k) / 8;
+      S.add(bras, mesh(new THREE.BoxGeometry(0.5, HF - 0.25, 0.5), M.peinture(), horiz ? d : 0, (HF - 0.25) / 2, horiz ? 0 : -d));
+    }
+  };
+  tube(true); tube(false);
+}
+
+// ---------- Miroirs suspendus ----------
+const miroirs = S.part("miroirs", "Miroirs suspendus", { parent: terre, etiquette: false,
+  texte: "Aux deux bouts de chaque bras, un bloc de silice ultrapure poli comme un miroir. Chacun pend au bout d'un quadruple pendule qui l'isole des vibrations du sol : il flotte presque librement, et l'onde peut le déplacer. Le schéma les dessine plus de 100 fois trop gros.",
+  chiffres: "40 kg · 34 cm de diamètre · 20 cm d'épaisseur · déplacement mesuré : quelques 10⁻¹⁸ m" });
+function blocMiroir(axe) {
+  const g = new THREE.Group();
+  const corpsG = axe === "x" ? axeX(new THREE.CylinderGeometry(0.34, 0.34, 0.22, 40)) : axeZ(new THREE.CylinderGeometry(0.34, 0.34, 0.22, 40));
+  S.add(miroirs, g);
+  g.add(mesh(corpsG, M.verre()));
+  const face = mesh(axe === "x" ? axeX(new THREE.CylinderGeometry(0.33, 0.33, 0.02, 40)) : axeZ(new THREE.CylinderGeometry(0.33, 0.33, 0.02, 40)), M.miroir());
+  g.add(face);
+  // le groupe a été ajouté par S.add ; ses enfants doivent aussi être cliquables
+  g.traverse((o) => { if (o.isMesh) { o.userData.partId = "miroirs"; miroirs.materials.add(o.material); } });
+  return g;
+}
+const portique = (x, z, axe) => { // portique fixe au sol, qui tient les fils
+  const g = new THREE.Group(), m = M.noir();
+  for (const s of [-1, 1]) g.add(mesh(new THREE.BoxGeometry(0.1, 1.75, 0.1), m, axe === "x" ? x : x + s * 0.6, 0.875, axe === "x" ? z + s * 0.6 : z));
+  g.add(mesh(axe === "x" ? new THREE.BoxGeometry(0.12, 0.1, 1.3) : new THREE.BoxGeometry(1.3, 0.1, 0.12), m, x, 1.75, z));
+  terre.add(g);
+};
+const MIR = { ix: blocMiroir("x"), ex: blocMiroir("x"), iy: blocMiroir("z"), ey: blocMiroir("z") };
+portique(ITM, 0, "x"); portique(LB, 0, "x"); portique(0, -ITM, "z"); portique(0, -LB, "z");
+// fils de suspension : du portique, fixe, jusqu'au miroir, qui se déplace avec l'onde
+const FILS = [["ix", ITM, "x"], ["ex", LB, "x"], ["iy", -ITM, "z"], ["ey", -LB, "z"]].map(([cle, d, axe]) => {
+  const l = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(Array.from({ length: 4 }, () => new THREE.Vector3())), matLigne(0xb9c0ca, 0.9));
+  terre.add(l);
+  return { l, cle, d, axe };
+});
+function majFils() {
+  for (const { l, cle, d, axe } of FILS) {
+    const p = MIR[cle].position, a = l.geometry.attributes.position;
+    for (let k = 0; k < 2; k++) {
+      const s = k ? 0.3 : -0.3;
+      if (axe === "x") { a.setXYZ(2 * k, d, 1.7, s); a.setXYZ(2 * k + 1, p.x, HF + 0.3, s); }
+      else { a.setXYZ(2 * k, s, 1.7, d); a.setXYZ(2 * k + 1, s, HF + 0.3, p.z); }
+    }
+    a.needsUpdate = true;
+  }
+}
+// deux étiquettes : celle du bras X sert à la vue « Bras de près », celle du bras Y à la vue d'ensemble
+S.label("Miroirs suspendus", () => MIR.ex.position.clone().add(new THREE.Vector3(0, 2.15, 0)), { partId: "miroirs", visible: enTerre });
+S.label("Miroirs suspendus", () => MIR.ey.position.clone().add(new THREE.Vector3(0, 2.15, 0)), { partId: "miroirs", visible: enTerre });
+// repère de la position au repos du miroir du bout du bras X
+const repere = ligne([new THREE.Vector3(LB, 0.02, -1.2), new THREE.Vector3(LB, 0.02, 1.2)], matLigne(0xf6f9fd, 0.7));
+terre.add(repere);
+S.label("Position au repos", () => new THREE.Vector3(LB, 0.05, 1.25), { lumiere: true, visible: () => enTerre() && S.state.amplif >= 18 });
+const lblDeplacement = S.label("", () => MIR.ex.position.clone().add(new THREE.Vector3(0, -0.55, 0.9)), { lumiere: true, visible: enTerre });
+
+// ---------- Photodétecteur ----------
+const photo = S.part("photo", "Photodétecteur", { parent: terre, ancre: [0, 1.4, PT.pd.z + 0.4],
+  texte: "Les deux faisceaux qui reviennent sont réglés pour s'annuler : au repos, presque aucune lumière ne sort de ce côté (frange noire). Quand un bras s'allonge et l'autre raccourcit, ils ne s'annulent plus tout à fait : la lumière qui fuit suit la forme de l'onde. C'est ce signal qui est enregistré.",
+  chiffres: "Mesure des changements de longueur de 10⁻¹⁹ m · GW150914 : rapport signal sur bruit de 24" });
+S.add(photo, mesh(new THREE.BoxGeometry(0.6, 0.6, 0.5), M.noir(), 0, HF, PT.pd.z + 0.25));
+const haloPD = halo(COULEURS.laser, 1.8); haloPD.position.copy(PT.pd); terre.add(haloPD);
+const lignePD = ligne([PT.bs, PT.pd], matLigne(COULEURS.laser, 0)); terre.add(lignePD);
+
+// ---------- Faisceaux ----------
+const fx = faisceau(0.55, 0.5, 40);
+terre.add(fx.group);
+const pEX = new THREE.Vector3(), pEY = new THREE.Vector3(), pIX = new THREE.Vector3(), pIY = new THREE.Vector3();
+function poserFaisceaux() {
+  const R = COULEURS.laser;
+  fx.poser([
+    { pts: [PT.laser, PT.bs, pIX, pEX, pIX, pEX, PT.bs], cols: [R, R, R, R, R, R] },
+    { pts: [PT.laser, PT.bs, pIY, pEY, pIY, pEY, PT.bs], cols: [R, R, R, R, R, R] },
+  ]);
+}
+
+// ---------- Particules libres ----------
+const NB = 24;
+const particules = S.part("particules", "Particules libres", { parent: terre, ancre: [LB * 0.707, 1.6, -LB * 0.707],
+  texte: "Un cercle de billes qui flottent librement, comme les miroirs. Une onde arrivant du ciel étire le cercle dans une direction et l'écrase dans l'autre, puis l'inverse, au rythme de l'onde. Les miroirs du bout des bras sont deux de ces billes : quand l'onde est orientée comme les bras, l'un s'allonge pendant que l'autre raccourcit.",
+  chiffres: "Étirement relatif ± h/2 · h ≈ 10⁻²¹ pour GW150914 : ± 2 × 10⁻¹⁸ m sur 4 km" });
+const billes = [];
+for (let k = 0; k < NB; k++) {
+  if (k % (NB / 4) === 0 && k < NB / 2) { billes.push(null); continue; } // les deux miroirs du bout des bras tiennent ces places
+  const b = S.add(particules, mesh(new THREE.SphereGeometry(0.42, 20, 10), M.lumineux(COULEURS.etoile)));
+  b.add(halo(COULEURS.etoile, 1.8));
+  billes.push(b);
+}
+const cercleRepos = ligne(Array.from({ length: 129 }, (_, i) => new THREE.Vector3(LB * Math.cos(i / 64 * Math.PI), 0.04, LB * Math.sin(i / 64 * Math.PI))), new THREE.LineDashedMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.45, dashSize: 1, gapSize: 0.8, depthWrite: false }));
+cercleRepos.computeLineDistances();
+terre.add(cercleRepos);
+const ellipse = ligne(Array.from({ length: 129 }, () => new THREE.Vector3()), matLigne(COULEURS.etoile, 0.55));
+terre.add(ellipse);
+
+// ---------- Onde qui arrive ----------
+const onde = S.part("onde", "Onde qui arrive", { parent: terre, etiquette: false,
+  texte: "Venue d'une galaxie lointaine, l'onde traverse la Terre entière, et nous avec, sans que personne ne la sente. Le détecteur est le plus sensible à une onde qui arrive de face, par le dessus ou par le dessous. Les fronts d'onde sont dessinés ici beaucoup plus serrés qu'en réalité.",
+  chiffres: "Vitesse de la lumière · traverse la Terre en 43 ms · fronts espacés de 1 200 à 8 600 km pour GW150914" });
+const fronts = [0, 1, 2].map(() => {
+  const m = M.lumineux(COULEURS.ambre, 0.05); m.blending = THREE.AdditiveBlending;
+  const p = mesh(new THREE.PlaneGeometry(64, 64).rotateX(-Math.PI / 2), m); // non cliquable : laisse viser l'instrument
+  onde.group.add(p);
+  const bord = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints([[-32, -32], [32, -32], [32, 32], [-32, 32]].map(([x, z]) => new THREE.Vector3(x, 0, z))), matLigne(COULEURS.ambre, 0.4));
+  p.add(bord);
+  return p;
+});
+{
+  const m = M.lumineux(COULEURS.ambre, 0.8);
+  S.add(onde, mesh(new THREE.CylinderGeometry(0.18, 0.18, 7, 12), m, 12, 19.5, -12));
+  S.add(onde, mesh(new THREE.ConeGeometry(0.6, 1.6, 20).rotateX(Math.PI), m, 12, 15.2, -12));
+}
+S.label("Onde qui arrive du ciel", () => new THREE.Vector3(12, 23.4, -12), { partId: "onde", visible: enTerre });
+
+// ---------- Mise à jour de la scène Terre ----------
+function majTerre(t) {
+  const h = hDe(t);
+  const amp = S.state.amplif === 0 ? 0 : 10 ** S.state.amplif;
+  const eps = Math.max(-0.6, Math.min(0.6, h * amp));      // déformation dessinée
+  const kx = 1 + eps / 2, kz = 1 - eps / 2;
+  pIX.set(ITM * kx, HF, 0); pEX.set(LB * kx, HF, 0);
+  pIY.set(0, HF, -ITM * kz); pEY.set(0, HF, -LB * kz);
+  MIR.ix.position.set(pIX.x, HF, 0); MIR.ex.position.set(pEX.x, HF, 0);
+  MIR.iy.position.set(0, HF, pIY.z); MIR.ey.position.set(0, HF, pEY.z);
+  majFils();
+  poserFaisceaux();
+  for (let k = 0; k < NB; k++) {
+    const a = k / NB * 2 * Math.PI;
+    billes[k]?.position.set(LB * Math.cos(a) * kx, HF, -LB * Math.sin(a) * kz);
+  }
+  const ep = ellipse.geometry.attributes.position;
+  for (let i = 0; i <= 128; i++) { const a = i / 64 * Math.PI; ep.setXYZ(i, LB * Math.cos(a) * kx, 0.06, -LB * Math.sin(a) * kz); }
+  ep.needsUpdate = true;
+  // lumière qui fuit vers le photodétecteur (frange noire au repos)
+  const s = Math.min(1, Math.abs(h) / ev.hPic);
+  haloPD.material.opacity = s;
+  haloPD.scale.setScalar(0.6 + 1.6 * s);
+  lignePD.material.opacity = 0.9 * s;
+  const dL = Math.abs(h) * L_BRAS / 2;
+  lblDeplacement.el.textContent = amplitude(t) < 0.01 * ev.hPic ? "Déplacement réel : 0 m" : `Déplacement réel : ${h >= 0 ? "+" : "−"}${sci(dL)} m`;
+}
+/** Ce qui bouge même quand le temps du signal est arrêté : lumière dans les bras, fronts d'onde. */
+function animerTerre(time) {
+  fx.photons.visible = S.state.anim || S.reduced;
+  fx.animer(time * 2.5, 4);
+  fronts.forEach((p, k) => {
+    const u = ((S.reduced ? 0.15 : time * 0.12) + k / 3) % 1;
+    p.position.set(0, 24 - 23 * u, 0);
+    const op = Math.sin(Math.PI * u);
+    p.material.opacity = 0.03 * op;
+    p.children[0].material.opacity = 0.45 * op;
+  });
+}
+
+// =====================================================================
+// Changement d'événement et de scène
+// =====================================================================
+const sousTitre = document.querySelector("#panel header p");
+function choisirEvenement(id) {
+  ev = EV[id];
+  sousTitre.textContent = ev.sousTitre;
+  for (const k of Object.keys(EV)) document.getElementById("r-e-" + k).setAttribute("aria-pressed", String(k === id));
+  construireCorps();
+  Object.assign(ondes, ev.trou ? TEXTE_ONDES.trou : TEXTE_ONDES.etoile);
+  kilonova.group.visible = jets.group.visible = !ev.trou;
+  S.regler("ralenti", ev.ralenti);
+  sim.t = ev.tMin; sim.attente = 0;
+  encartSale = true;
+  arreterSon();
+  if (ev.trou && ["kilonova", "jets"].includes(S.state.selected)) S.select(null);
+  else S.refreshInfo();
+}
+function choisirScene(sc) {
+  sim.scene = sc;
+  scenes.couple.visible = sc === "couple";
+  scenes.terre.visible = sc === "terre";
+  S.activerCommande("amplif", sc === "terre");
+  S.activerCommande("ondes", sc === "couple");
+  S.activerCommande("traces", sc === "couple");
+  if (["corps1", "corps2", "final", "ondes", "kilonova", "jets"].includes(S.state.selected) === (sc === "terre")) S.select(null);
+  else S.refreshInfo();
+}
+const SCENE_VUE = { iso: "couple", dessus: "couple", terre: "terre", bras: "terre" };
+document.querySelectorAll("#panel [data-view]").forEach((b) => b.addEventListener("click", () => choisirScene(SCENE_VUE[b.dataset.view])));
+document.getElementById("c-amplif").addEventListener("input", () => { if (enTerre() && !S.state.selected) S.refreshInfo(); });
+
+// =====================================================================
+// Son : le signal joué à sa vraie vitesse
+// =====================================================================
+let audio = null, son = null;
+function arreterSon() { try { son?.stop(); } catch {} son = null; }
+function jouer(k) {
+  arreterSon();
+  audio ??= new AudioContext();
+  audio.resume();
+  const e = ev, sr = audio.sampleRate, { debut, fin, fois } = e.son;
+  const n1 = Math.ceil((fin - debut) * sr), pause = Math.round(0.45 * sr), n = fois * n1 + (fois - 1) * pause;
+  const buf = audio.createBuffer(1, n, sr), d = buf.getChannelData(0);
+  const fondu = Math.round(0.008 * sr);
+  for (let i = 0; i < n1; i++) {
+    const t = debut + i / sr;
+    let env = Math.min(1, amplitude(t, e) / e.hPic) ** 0.8;
+    env *= Math.min(1, i / fondu, (n1 - i) / fondu);
+    d[i] = 0.6 * env * Math.sin(k * phase(t, e));
+  }
+  for (let r = 1; r < fois; r++) d.copyWithin(r * (n1 + pause), 0, n1);
+  son = audio.createBufferSource(); son.buffer = buf;
+  son.connect(audio.destination); son.start();
+}
+
+// =====================================================================
+// Encart : le signal
+// =====================================================================
+const ENCRE = "#c4d0e0", FILET = "rgba(255,255,255,0.12)", DOUX = "rgba(196,208,224,0.55)", AMBRE = "#ffc861";
+function preparer(cv, ratio) {
+  const W = cv.clientWidth; if (!W) return null;
+  const H = Math.round(W * ratio), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) {
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px";
+  }
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  return { ctx, W, H };
+}
+const police = (W) => (W < 280 ? "9px Arial" : "10.5px Arial");
+function dessinerEncart() {
+  const ap = S.apercu, z = preparer(ap.canvas, ap.canvas.clientWidth < 200 ? 1.1 : 0.78); if (!z) return;
+  const { ctx, W, H } = z, e = ev, t = sim.t, petit = W < 280;
+  const x0 = e.trou ? 26 : 34, x1 = W - 8, X = (u) => x0 + (u - e.tMin) / (e.tMax - e.tMin) * (x1 - x0);
+  const hy0 = 16, hh = Math.round(H * 0.46), hyc = hy0 + hh / 2;     // graphe de h
+  const fy0 = hy0 + hh + 18, fh = Math.max(24, H - fy0 - 20);         // graphe de la fréquence
+  ctx.font = police(W); ctx.textBaseline = "middle";
+  // cadres et zéro
+  ctx.strokeStyle = FILET; ctx.lineWidth = 1;
+  ctx.strokeRect(x0 - 0.5, hy0 - 0.5, x1 - x0 + 1, hh + 1);
+  ctx.strokeRect(x0 - 0.5, fy0 - 0.5, x1 - x0 + 1, fh + 1);
+  ctx.beginPath(); ctx.moveTo(x0, hyc); ctx.lineTo(x1, hyc); ctx.stroke();
+  const hMax = e.trou ? 1.4 : 4.8, Y = (v) => hyc - v / hMax * (hh / 2);
+  // h(t)
+  const trait = (f, coul, larg, jusque) => {
+    ctx.strokeStyle = coul; ctx.lineWidth = larg; ctx.beginPath();
+    let premier = true;
+    for (let px = x0; px <= x1; px += 0.5) {
+      const u = e.tMin + (px - x0) / (x1 - x0) * (e.tMax - e.tMin);
+      if (jusque !== undefined && u > jusque) break;
+      const v = f(u); if (v === null) { premier = true; continue; }
+      premier ? ctx.moveTo(px, Y(v)) : ctx.lineTo(px, Y(v)); premier = false;
+    }
+    ctx.stroke();
+  };
+  if (e.trou) {
+    const D = GW150914_L1, lire = (tab) => (u) => { const i = (u - D.t0) / D.dt, i0 = Math.floor(i); if (i0 < 0 || i0 >= tab.length - 1) return null; return tab[i0] + (tab[i0 + 1] - tab[i0]) * (i - i0); };
+    const mes = lire(D.mesure), cal = lire(D.calcul);
+    trait(mes, "rgba(196,208,224,0.28)", 1); trait(cal, "rgba(255,200,97,0.3)", 1.4);
+    trait(mes, "rgba(196,208,224,0.9)", 1, t); trait(cal, AMBRE, 1.6, t);
+    ctx.textAlign = "left"; ctx.fillStyle = ENCRE; ctx.fillText(petit ? "mesuré" : "mesuré à Livingston (filtré)", x0 + 4, hy0 + 8);
+    ctx.fillStyle = AMBRE; ctx.fillText(petit ? "calculé" : "calculé (relativité générale)", x0 + 4, hy0 + 21);
+  } else {
+    // signal très serré : un trait vertical par pixel, de −A à +A (un à quelques cycles chacun)
+    for (let px = x0; px <= x1; px += 1) {
+      const u = e.tMin + (px - x0) / (x1 - x0) * (e.tMax - e.tMin);
+      const a = amplitude(u) / e.unH;
+      ctx.strokeStyle = u <= t ? "rgba(255,200,97,0.85)" : "rgba(255,200,97,0.22)";
+      ctx.beginPath(); ctx.moveTo(px + 0.5, Y(a)); ctx.lineTo(px + 0.5, Y(-a)); ctx.stroke();
+    }
+    ctx.textAlign = "left"; ctx.fillStyle = AMBRE; ctx.fillText(petit ? "calculé" : "calculé : chaque trait vertical = un à quelques cycles", x0 + 4, hy0 + 8);
+  }
+  ctx.save(); ctx.translate(9, hyc); ctx.rotate(-Math.PI / 2); ctx.textAlign = "center"; ctx.fillStyle = DOUX;
+  ctx.fillText(`h (10${sup(Math.round(Math.log10(e.unH)))})`, 0, 0); ctx.restore();
+  // fréquence
+  const F = (f) => fy0 + fh - f / e.fMaxGraphe * fh;
+  ctx.strokeStyle = FILET; ctx.fillStyle = DOUX; ctx.textAlign = "right";
+  const pasF = e.trou ? 100 : 500;
+  for (let f = pasF; f < e.fMaxGraphe; f += pasF) {
+    ctx.beginPath(); ctx.moveTo(x0, F(f)); ctx.lineTo(x1, F(f)); ctx.stroke();
+    if (!petit || f + pasF >= e.fMaxGraphe) ctx.fillText(fmt(f, 0), x0 - 3, F(f));
+  }
+  const tFin = e.trou ? 3 * e.tauA : 0;
+  ctx.strokeStyle = "rgba(255,154,74,0.3)"; ctx.lineWidth = 1.4; ctx.beginPath();
+  for (let px = x0, i = 0; px <= x1; px += 1, i++) { const u = e.tMin + (px - x0) / (x1 - x0) * (e.tMax - e.tMin); if (u > tFin) break; i ? ctx.lineTo(px, F(freq(u))) : ctx.moveTo(px, F(freq(u))); }
+  ctx.stroke();
+  if (t <= tFin) { ctx.fillStyle = "#ff9a4a"; ctx.beginPath(); ctx.arc(X(t), F(freq(t)), 3.2, 0, 2 * Math.PI); ctx.fill(); }
+  ctx.textAlign = "left"; ctx.fillStyle = "#ff9a4a"; ctx.fillText(petit ? "fréquence (Hz)" : "fréquence de l'onde (Hz)", x0 + 4, fy0 + 8);
+  // axe du temps
+  ctx.fillStyle = DOUX; ctx.textAlign = "center"; ctx.textBaseline = "top";
+  const pasT = (e.trou ? 0.05 : 0.25) * (petit ? 2 : 1);
+  for (let u = Math.ceil(e.tMin / pasT) * pasT; u <= e.tMax + 1e-9; u += pasT) {
+    ctx.strokeStyle = DOUX; ctx.beginPath(); ctx.moveTo(X(u), fy0 + fh); ctx.lineTo(X(u), fy0 + fh + 3); ctx.stroke();
+    ctx.fillText(Math.abs(u) < 1e-9 ? "fusion" : fmt(u, 2).replace("-", "−"), X(u), fy0 + fh + 5);
+  }
+  // curseur du temps
+  ctx.strokeStyle = "rgba(246,249,253,0.85)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(X(t) + 0.5, hy0); ctx.lineTo(X(t) + 0.5, fy0 + fh); ctx.stroke();
+  // légende chiffrée
+  const h = hDe(t), dL = Math.abs(h) * L_BRAS / 2;
+  const avant = t < DUREE_FUSION() * 0.6;
+  const etat = avant
+    ? `Écart ${fmt(ecart(t), 0)} km · vitesse relative ${fmt(vitesse(t), 2)} c`
+    : e.trou ? "Un seul trou noir, qui vibre puis se calme" : "Un seul corps : kilonova et jets";
+  const frq = amplitude(t) > 0.03 * e.hPic ? `onde à <strong>${fmt(freq(t), 0)} Hz</strong>` : "onde passée";
+  const prot = amplitude(t) > 0.01 * e.hPic && dL > 1e-24 ? `soit 1/${fmt(arrondi2(PROTON / dL), 0)} du diamètre d'un proton` : "&nbsp;";
+  ap.legende.innerHTML = `
+    <p><strong>${fmtT(t)}</strong> · ${frq}</p>
+    <p>${etat}</p>
+    <p>${amplitude(t) > 0.01 * e.hPic ? `h = ${h >= 0 ? "" : "−"}${sci(Math.abs(h))} · bras de 4 km : ${h >= 0 ? "+" : "−"}${sci(dL)} m` : "h ≈ 0 : les bras ont repris leur longueur"}</p>
+    <p>${prot}</p>`;
+}
+
+// =====================================================================
+// Boucle
+// =====================================================================
+const inTemps = document.getElementById("c-temps"), outTemps = document.getElementById("o-temps");
+const Q1 = new THREE.Vector3(), Q2 = new THREE.Vector3();
+let dernierT = null, largeur = 0, derniereCle = "";
+S.onFrame(({ dt, time }) => {
+  // le temps avance au ralenti, puis l'animation marque une pause à la fin et recommence
+  if (S.state.anim && !S.reduced) {
+    if (sim.attente > 0) { sim.attente -= dt; if (sim.attente <= 0) sim.t = ev.tMin; }
+    else {
+      sim.t += dt / 10 ** S.state.ralenti;
+      if (sim.t >= ev.tMax) { sim.t = ev.tMax; sim.attente = 1.6; }
+    }
+  }
+  const t = sim.t;
+  if (t !== dernierT) {
+    inTemps.value = Math.round((t - ev.tMin) / (ev.tMax - ev.tMin) * 1000);
+    outTemps.textContent = fmtT(t);
+  }
+
+  // la scène n'est recalculée que si le temps, l'événement, la scène ou un réglage a changé
+  const cle = `${ev.id}|${t}|${sim.scene}|${S.state.amplif}|${S.state.ondes}|${S.state.traces}`;
+  const change = cle !== derniereCle;
+  derniereCle = cle;
+  if (enCouple() && change) {
+    positions(t, Q1, Q2);
+    const tf = DUREE_FUSION(), s = Math.min(1, Math.max(0, t / tf));
+    for (let i = 0; i < 2; i++) {
+      corpsMesh[i].position.copy(i ? Q2 : Q1);
+      corpsMesh[i].visible = s < 1;
+      corpsMesh[i].scale.setScalar(1 - 0.35 * s);
+    }
+    finalMesh.visible = s > 0;
+    if (s > 0) {
+      const g = Math.sqrt(s), vib = ev.trou ? 0.22 * Math.exp(-Math.max(0, t - tf) / ev.tauA) : 0.12 * (1 - s) + 0.04;
+      finalMesh.scale.set(g * (1 + vib), g, g * (1 - vib * 0.8));
+      finalMesh.rotation.y = phase(t) / 2;
+    }
+    // kilonova et jets : schématiques, ils grandissent après la fusion
+    if (!ev.trou) {
+      const k = Math.max(0, t) / ev.tMax;
+      const vu = t > 0.0005;
+      coqueKilo.visible = haloKilo.visible = vu;
+      coqueKilo.scale.setScalar(1.6 + 16 * Math.sqrt(k));
+      coqueKilo.material.opacity = 0.13 * (1 - 0.6 * k);
+      haloKilo.scale.setScalar(4 + 14 * Math.sqrt(k)); haloKilo.material.opacity = 0.45 * (1 - 0.6 * k);
+      for (const c of coneJet) { c.visible = vu; const L = 3 + 30 * Math.sqrt(k); c.scale.set(0.1 * L, L, 0.1 * L); c.material.opacity = 0.22; }
+    }
+    // écart
+    ligneEcart.visible = t < 0 && S.state.traces;
+    if (ligneEcart.visible) {
+      ligneEcart.geometry.setFromPoints([Q1, Q2]); ligneEcart.computeLineDistances();
+      posEcart.copy(Q1).lerp(Q2, 0.5).add(new THREE.Vector3(0, 0.5, 0));
+      lblEcart.el.textContent = `${fmt(ecart(t), 0)} km`;
+    }
+    for (const l of traces) l.visible = S.state.traces && t < tf;
+    if (S.state.traces && t < tf) majTraces(t);
+    ondes.group.visible = S.state.ondes;
+    if (S.state.ondes) majNappe(t);
+  } else if (enTerre()) {
+    if (change) majTerre(t);
+    animerTerre(time);
+  }
+
+  const l = S.apercu.canvas.clientWidth;
+  if (t !== dernierT || encartSale || l !== largeur) { dessinerEncart(); encartSale = false; largeur = l; }
+  dernierT = t;
+});
+
+choisirEvenement("gw150914");
+choisirScene("couple");
+S.start();
+</script>
+</body>
+</html>
