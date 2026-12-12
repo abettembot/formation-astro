@@ -1,0 +1,605 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pourquoi la nuit est noire</title>
+<meta name="description" content="Schéma 3D interactif du paradoxe d'Olbers : dans un Univers infini et éternel rempli d'étoiles, le ciel serait aussi brillant que le Soleil. La nuit est noire parce que l'Univers a un âge fini.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, css, materiaux as M, textures, mesh, faisceau, legende, alea } from "../commun/schema.js";
+
+// ---------- Échelle ----------
+// Univers-jouet, sans échelle réelle : 1 unité = d / 2, où d est l'écart entre deux coquilles d'étoiles.
+// Toutes les étoiles sont des Soleils identiques, dessinés énormes pour que l'effet se voie :
+// chaque coquille cache 9,5 % du ciel. Dans le vrai Univers, il faudrait voir à 10²³ ou 10²⁴ années-lumière
+// pour que les étoiles couvrent le ciel.
+// Le temps se compte en distance parcourue par la lumière (c = 1) : 1 d = le temps que met la lumière à franchir d.
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+const D = 2;                                   // écart entre deux coquilles (unités)
+const KMAX = 30;                               // nombre maximal de coquilles
+const N1 = 24;                                 // étoiles dans la 1re coquille ; la k-ième en a N1 × k²
+const F_COQ = 0.0953;                          // part du ciel cachée par une coquille (sans recouvrement)
+const A = 2 * D * Math.sqrt(F_COQ / N1);       // rayon d'une étoile : N1·πA² / (4π D²) = F_COQ
+const rCoq = (k) => D * k;
+// cône de visée carré d'axe −X : son angle solide vaut 4π / N1, il contient donc k² étoiles dans la k-ième coquille
+const AXE = V(-1, 0, 0), E1 = V(0, 0, 1), E2 = V(0, 1, 0);
+const TAN = Math.tan(Math.asin(Math.sqrt(Math.sin(Math.PI / N1))));   // Ω = 4 arcsin(sin²α) = 4π / N1
+const KCONE = 4;                               // coquilles dont on dessine la grille dans le cône
+// âge fini : les étoiles s'allument entre 0 et NAISS, et brillent pendant VIE (en unités de temps-lumière)
+const NAISS = 6, VIE = 40;
+const T_MAX = 90;                              // fin du curseur « Temps écoulé »
+const ELL = 3 * D;                             // poussière : la lumière perd 63 % de son éclat tous les 3 d
+const T_CHAUFFE = 60;                          // poussière : temps pour atteindre la température des étoiles
+const SOLEILS_CIEL = 185000;                   // ciel entier / disque du Soleil (0,53°, 6,8×10⁻⁵ sr)
+const VITESSE = 3;                             // vitesse du temps quand « Animation » est active (unités/s)
+
+const fr = (v, n = 0) => v.toFixed(n).replace(".", ",").replace("-", "−");
+const entier = (v) => Math.round(v).toLocaleString("fr-FR");
+const pc = (v) => (v > 0 && v < 0.01 ? "< 1 %" : `${fr(100 * v)} %`);
+const MODES = { infini: 0, poussiere: 1, age: 2, expansion: 3 };
+
+// ---------- État ----------
+const st = { univers: "infini", K: 6, temps: 0 };
+let enAnim = false;
+const mode = () => MODES[st.univers];
+const fini = () => mode() >= 2;
+
+// ---------- Couleurs (linéaires) ----------
+const C = (h) => new THREE.Color(h);
+const TEINTES = { e: C(COULEURS.etoile), a: C(COULEURS.ambre), o: C(COULEURS.orange), c: C(COULEURS.corail), r: C(0x5a1208) };
+/** Couleur d'une surface à la température x × 5 800 K (x = 1 : surface du Soleil). Même rampe que dans le shader. */
+function teinte(x) {
+  const t = TEINTES, m = (a, b, f) => a.clone().lerp(b, Math.min(1, Math.max(0, f)));
+  if (x >= 1) return t.e.clone();
+  if (x > 0.6) return m(t.a, t.e, (x - 0.6) / 0.4);
+  if (x > 0.4) return m(t.o, t.a, (x - 0.4) / 0.2);
+  if (x > 0.25) return m(t.c, t.o, (x - 0.25) / 0.15);
+  return m(t.r, t.c, x / 0.25);
+}
+const chaleur = () => Math.min(1, st.temps / T_CHAUFFE);              // poussière : température / 5 800 K
+const lueur = () => teinte(chaleur()).multiplyScalar(chaleur() ** 4);  // éclat de la poussière (σT⁴)
+const FOND_DIFFUS = C(0x2a0705);                                       // fond diffus, rouge très sombre
+
+// ---------- Étoiles : coquilles de Soleils ----------
+// Placement presque régulier (spirale de Fibonacci tournée au hasard pour chaque coquille, un peu de désordre).
+// Dans le cône de visée, pour les KCONE premières coquilles : exactement k² étoiles, une par case de la grille.
+const dansCone = (d) => {
+  const x = d.dot(AXE);
+  return x > 0 && Math.abs(d.dot(E1) / x) < TAN && Math.abs(d.dot(E2) / x) < TAN;
+};
+const dirCase = (u, v) => AXE.clone().addScaledVector(E1, u).addScaledVector(E2, v).normalize();
+const centres = [], infos = [], cum = [0], etoilesCone = [];
+{
+  const r = alea(1823), q = new THREE.Quaternion(), d = V(0, 0, 0), b = V(0, 0, 0), GA = Math.PI * (3 - Math.sqrt(5));
+  for (let k = 1; k <= KMAX; k++) {
+    const n = N1 * k * k, R = rCoq(k), pas = Math.sqrt(4 * Math.PI / n);
+    q.setFromEuler(new THREE.Euler(r() * 6.3, r() * 6.3, r() * 6.3));
+    const ajoute = (dir, cone) => {
+      centres.push(dir.x * R, dir.y * R, dir.z * R);
+      infos.push(R, k, r() * NAISS, cone ? 1 : 0);
+    };
+    for (let i = 0; i < n; i++) {
+      const y = 1 - 2 * (i + 0.5) / n, s = Math.sqrt(1 - y * y), th = i * GA;
+      d.set(Math.cos(th) * s, y, Math.sin(th) * s).applyQuaternion(q);
+      b.set(r() - 0.5, r() - 0.5, r() - 0.5).multiplyScalar(0.7 * pas);
+      d.add(b).normalize();
+      if (k > KCONE || !dansCone(d)) ajoute(d, false);
+    }
+    const cases = [], c = 2 * TAN / k, m = k <= KCONE ? k : 0;   // au-delà de la grille : étoiles ordinaires
+    for (let i = 0; i < m; i++) for (let j = 0; j < m; j++) {
+      const u = -TAN + c * (i + 0.5 + (r() - 0.5) * 0.5), v = -TAN + c * (j + 0.5 + (r() - 0.5) * 0.5);
+      const dir = dirCase(u, v);
+      ajoute(dir, true);
+      cases.push(dir.clone().multiplyScalar(R));
+    }
+    etoilesCone.push(cases);
+    cum.push(centres.length / 3);
+  }
+}
+
+// ---------- Schéma ----------
+const DIR_ISO = V(0.6, 0.42, 0.68).normalize();
+const rayonScene = () => rCoq(st.K) + 1.5;
+const distVue = () => rayonScene() / Math.sin(19 * Math.PI / 180) * 1.02;
+const rCone = () => rCoq(Math.min(st.K, KCONE)) + 1;
+
+const INTROS = {
+  infini: () => `
+    <div class="eyebrow">Le raisonnement d'Olbers (1823)</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Imaginons un Univers infini, éternel et rempli partout d'étoiles comme le Soleil. Découpons-le en coquilles autour de nous : d, 2d, 3d…" },
+      { couleur: COULEURS.ambre, texte: "Une coquille 2 fois plus loin contient 4 fois plus d'étoiles, chacune 4 fois moins brillante : chaque coquille apporte autant de lumière." },
+      { couleur: COULEURS.orange, texte: "Une étoile lointaine paraît plus petite, mais sa surface brille autant. Coquille après coquille, les étoiles finissent par couvrir tout le ciel." },
+      { couleur: COULEURS.corail, texte: "Le ciel nocturne devrait donc briller partout comme la surface du Soleil. Or il est noir : cet Univers-là n'est pas le nôtre." },
+    ])}
+    <p class="spec">Ciel couvert de Soleils : ≈ 185 000 fois l'éclat du Soleil, et une Terre chauffée vers 5 800 K.</p>
+    <p>Kepler (1610), Halley (1720) et Chéseaux (1744) se posaient déjà la question. Pour la réponse, choisir « D'âge fini » dans Univers.</p>
+    <p class="spec">Les étoiles sont dessinées environ 10 millions de fois trop grosses par rapport à leur écartement : chaque coquille cache ainsi 9,5 % du ciel. À leur vraie taille, elle n'en cacherait que 10⁻¹⁴, et il faudrait environ cent mille milliards de coquilles.</p>`,
+  poussiere: () => `
+    <div class="eyebrow">Une fausse piste : la poussière</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Chéseaux (1744) puis Olbers (1823) imaginent un nuage de poussière entre les étoiles, qui absorbe la lumière des plus lointaines." },
+      { couleur: COULEURS.ambre, texte: "Au début, ça marche : la lumière des coquilles lointaines est arrêtée en route." },
+      { couleur: COULEURS.orange, texte: "Mais une poussière qui absorbe de la lumière s'échauffe, et se met à briller à son tour." },
+      { couleur: COULEURS.corail, texte: "Dans un Univers éternel, elle finit par rendre tout ce qu'elle reçoit : le ciel redevient aussi brillant que la surface des étoiles." },
+    ])}
+    <p class="spec">John Herschel le fait remarquer dès 1848 : un écran ne fait que déplacer le problème.</p>
+    <p>Le curseur Temps écoulé se compte en d : le temps que met la lumière à franchir l'écart entre deux coquilles.</p>`,
+  age: () => `
+    <div class="eyebrow">La réponse : l'Univers a un âge</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Les étoiles se sont allumées il y a un temps fini. La lumière est rapide, mais pas infiniment : 300 000 km/s." },
+      { couleur: COULEURS.ambre, texte: "On ne reçoit que la lumière des étoiles assez proches pour qu'elle ait eu le temps d'arriver. Au-delà de cet horizon, le ciel reste noir." },
+      { couleur: COULEURS.orange, texte: "Et les étoiles ne brillent pas éternellement : en attendant plus longtemps, les proches s'éteignent pendant que la lumière des lointaines arrive." },
+      { couleur: COULEURS.corail, texte: "Dans le vrai Univers, il faudrait voir à 10²³ ou 10²⁴ années-lumière pour tomber à coup sûr sur une étoile. La lumière n'a eu que 13,8 milliards d'années pour voyager." },
+    ])}
+    <p class="spec">Edgar Allan Poe en a eu l'intuition en 1848 dans <i>Eureka</i> : le fond du ciel serait si loin que sa lumière ne nous a pas encore atteints. Kelvin l'a chiffré en 1901.</p>
+    <p>Même en attendant toujours, les étoiles manquent de combustible : remplir l'espace de lumière à la température du Soleil demanderait ≈ 20 milliards de fois plus d'énergie que toute la matière ordinaire changée en lumière.</p>`,
+  expansion: () => `
+    <div class="eyebrow">En plus : l'expansion de l'Univers</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "L'espace s'étire pendant que la lumière voyage : ses ondes s'allongent, elle rougit. C'est le décalage vers le rouge." },
+      { couleur: COULEURS.ambre, texte: "Une lumière étirée apporte moins d'énergie : les étoiles lointaines pâlissent et virent à l'orange, puis au rouge." },
+      { couleur: COULEURS.orange, texte: "Au bout du regard, on tombe sur le gaz chaud du jeune Univers, à 3 000 K comme la surface d'une étoile rouge : il tapisse tout le ciel." },
+      { couleur: COULEURS.corail, texte: "Étirée 1 100 fois, cette lumière est devenue le fond diffus cosmologique, à 2,7 K : le ciel brille bien partout, mais en micro-ondes." },
+    ])}
+    <p class="spec">L'expansion n'assombrit le ciel que d'un facteur de quelques unités : la cause principale reste l'âge fini.</p>`,
+};
+
+const S = createSchema({
+  surtitre: "Support de formation · Cosmologie",
+  titre: "Pourquoi la nuit est noire",
+  sousTitre: "Exemple : un Univers rempli de Soleils",
+  distanceMin: 3,
+  distanceMax: 320,
+  commandes: [
+    { type: "liste", id: "univers", label: "Univers", valeur: "infini", onChange: changerUnivers, options: [
+      { valeur: "infini", label: "Infini et éternel" },
+      { valeur: "poussiere", label: "Infini, avec de la poussière" },
+      { valeur: "age", label: "D'âge fini" },
+      { valeur: "expansion", label: "D'âge fini, en expansion" },
+    ] },
+    { type: "curseur", id: "coquilles", label: "Coquilles", min: 1, max: KMAX, pas: 1, valeur: st.K,
+      format: (v) => `${v} coquille${v > 1 ? "s" : ""}`, onInput: (v) => { st.K = v; } },
+    { type: "curseur", id: "temps", label: "Temps écoulé", min: 0, max: T_MAX, pas: 0.05, valeur: 0,
+      format: (v) => `${fr(v / D, 1)} d`, onInput: (v) => { if (!enAnim) st.temps = v; }, retour: "Revenir au début" },
+    { type: "bascule", id: "cone", label: "Cône de visée", actif: true },
+    { type: "bascule", id: "coupe", label: "Coquilles en coupe", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => DIR_ISO.clone().multiplyScalar(distVue()), cible: [0, 0, 0] },
+    { id: "cone", label: "Cône de visée", pos: () => V(-rCone() * 0.45, rCone() * 0.75, rCone() * 2.3), cible: () => V(-rCone() * 0.5, 0, 0) },
+    { id: "yeux", label: "Par les yeux", immersif: true, fov: 75, fovMin: 20, fovMax: 120, pos: [0, 0, 0], cible: [-10, 0, 0] },
+  ],
+  apercu: [{ titre: "Vu de la Terre" }, { titre: "Lumière reçue" }],
+  intro: () => INTROS[st.univers](),
+});
+S.ciel.visible = false;   // les seules étoiles sont celles des coquilles
+
+function changerUnivers(v) {
+  st.univers = v;
+  S.activerCommande("temps", v !== "infini");
+  st.temps = 0;
+  S.regler("temps", 0);
+  S.refreshInfo();
+}
+
+// ---------- Étoiles : rendu ----------
+// Chaque étoile est un disque toujours tourné vers la caméra, à sa vraie taille apparente,
+// opaque : les étoiles proches cachent les lointaines. L'éclat de surface ne dépend pas de la distance.
+const uni = {
+  rayon: { value: A }, mode: { value: 0 }, temps: { value: 0 }, vie: { value: VIE }, ell: { value: ELL },
+  coupe: { value: V(0, 0, 0) }, attenue: { value: 1 }, lueur: { value: C(0) },
+  cE: { value: TEINTES.e }, cA: { value: TEINTES.a }, cO: { value: TEINTES.o }, cC: { value: TEINTES.c }, cR: { value: TEINTES.r },
+};
+const matEtoiles = new THREE.ShaderMaterial({
+  uniforms: uni,
+  vertexShader: `
+    attribute vec3 centre; attribute vec4 info;   // info : rayon de la coquille, n° de coquille, naissance, dans le cône
+    uniform float rayon, mode, temps, vie, ell, attenue;
+    uniform vec3 coupe, lueur, cE, cA, cO, cC, cR;
+    varying vec2 vUv; varying vec3 vCol;
+    vec3 teinte(float x) {
+      if (x >= 1.0) return cE;
+      if (x > 0.6) return mix(cA, cE, (x - 0.6) / 0.4);
+      if (x > 0.4) return mix(cO, cA, (x - 0.4) / 0.2);
+      if (x > 0.25) return mix(cC, cO, (x - 0.25) / 0.15);
+      return mix(cR, cC, x / 0.25);
+    }
+    void main() {
+      float r = info.x;
+      bool cone = info.w > 0.5, vis = true;
+      vec3 col = cE;
+      if (!cone && dot(centre, coupe) > 0.0) vis = false;
+      if (mode > 1.5) {                       // âge fini : lumière partie pendant que l'étoile brillait
+        float te = temps - r;
+        if (te < info.z || te > info.z + vie) vis = false;
+        if (mode > 2.5) {                     // expansion : T et éclat divisés par (1 + z), (1 + z)⁴
+          float x = pow(max(te, 1e-4) / max(temps, 1e-4), 0.6666667);
+          col = teinte(x) * x * x * x * x;
+        }
+      } else if (mode > 0.5) {                // poussière : absorbe la lumière, puis brille en chauffant
+        float tr = exp(-r / ell);
+        col = col * tr + lueur * (1.0 - tr);
+      }
+      if (!cone) col *= attenue;
+      if (!vis) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); vUv = vec2(0.0); vCol = vec3(0.0); return; }
+      vUv = position.xy; vCol = col;
+      vec4 mv = modelViewMatrix * vec4(centre, 1.0);
+      mv.xy += position.xy * rayon;
+      gl_Position = projectionMatrix * mv;
+    }`,
+  fragmentShader: `
+    varying vec2 vUv; varying vec3 vCol;
+    void main() {
+      float d2 = dot(vUv, vUv);
+      if (d2 > 1.0) discard;
+      gl_FragColor = vec4(vCol * (0.8 + 0.2 * sqrt(1.0 - d2)), 1.0);
+      #include <colorspace_fragment>
+    }`,
+});
+const geoEtoiles = new THREE.InstancedBufferGeometry();
+{
+  const base = new THREE.PlaneGeometry(2, 2);
+  geoEtoiles.index = base.index;
+  geoEtoiles.setAttribute("position", base.attributes.position);
+  geoEtoiles.setAttribute("centre", new THREE.InstancedBufferAttribute(new Float32Array(centres), 3));
+  geoEtoiles.setAttribute("info", new THREE.InstancedBufferAttribute(new Float32Array(infos), 4));
+}
+const etoiles = new THREE.Mesh(geoEtoiles, matEtoiles);
+etoiles.frustumCulled = false;
+S.scene.add(etoiles);
+
+// ---------- Contours des coquilles (cercles tournés vers la caméra) ----------
+const gAnneaux = new THREE.Group();
+S.scene.add(gAnneaux);
+const anneaux = [];
+for (let k = 1; k <= KMAX; k++) {
+  const pts = [];
+  for (let i = 0; i < 128; i++) { const a = i / 128 * 2 * Math.PI; pts.push(V(Math.cos(a) * rCoq(k), Math.sin(a) * rCoq(k), 0)); }
+  const l = new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: k % 5 === 0 ? 0.2 : 0.11, depthWrite: false }));
+  gAnneaux.add(l); anneaux.push(l);
+}
+
+// ---------- Observateur ----------
+const obs = S.part("observateur", "Nous", {
+  ancre: [0, 0.4, 0],
+  texte: "L'observateur n'a rien de particulier : dans un Univers uniforme, on verrait le même ciel depuis n'importe où. Si chaque direction du regard finit sur la surface d'une étoile, tout le ciel brille comme le disque du Soleil, de jour comme de nuit.",
+  chiffres: "Disque du Soleil : 0,53°, 1/185 000 du ciel · ciel couvert : ≈ 185 000 fois l'éclat du Soleil (92 000 au-dessus de l'horizon) · Terre chauffée vers 5 800 K",
+});
+S.add(obs, mesh(new THREE.SphereGeometry(0.16, 40, 20), M.astre(textures.terre())));
+
+// ---------- Coquilles ----------
+const coquilles = S.part("coquilles", "Coquilles d'étoiles", {
+  texte: "Découpons l'Univers en coquilles de même épaisseur autour de nous. Une coquille 2 fois plus loin a une surface 4 fois plus grande : elle contient 4 fois plus d'étoiles, chacune 4 fois moins brillante (loi en 1/d²). Chaque coquille apporte donc autant de lumière ; avec une infinité de coquilles, la seule limite vient des étoiles proches qui cachent les lointaines.",
+  chiffres: "Ici : 24 étoiles dans la 1re coquille, 96 dans la 2e, 21 600 dans la 30e · chacune cache 9,5 % du ciel (étoiles ≈ 10 millions de fois trop grosses) · 30 coquilles : 95 % du ciel couvert",
+});
+
+// ---------- Cône de visée ----------
+const cone = S.part("cone", "Cône de visée", {
+  texte: "Suivons un cône de regard. Il rencontre 1 étoile dans la 1re coquille, 4 dans la 2e, 9 dans la 3e, 16 dans la 4e. Une étoile 2 fois plus loin paraît 2 fois plus petite en diamètre, donc 4 fois plus petite en surface, mais cette surface brille autant : les 4 étoiles de la 2e coquille remplissent autant de ciel que la seule étoile de la 1re.",
+  chiffres: "Coquille k : k² étoiles, chacune k² fois moins brillante et k² fois plus petite sur le ciel · même lumière : 1 = 4 × ¼ = 9 × 1/9",
+});
+const coins = [[1, 1], [1, -1], [-1, -1], [-1, 1]].map(([a, b]) => dirCase(a * TAN, b * TAN));
+const matCone = new THREE.LineBasicMaterial({ color: COULEURS.ambre, transparent: true, opacity: 0.55, depthWrite: false });
+const aretes = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(coins.flatMap((c) => [V(0, 0, 0), c])), matCone);
+cone.group.add(aretes);
+const grilles = [];
+for (let k = 1; k <= KCONE; k++) {
+  const pts = [], R = rCoq(k), n = 16;
+  for (let i = 0; i <= k; i++) {
+    const u = -TAN + 2 * TAN * i / k;
+    for (let j = 0; j < n; j++) {
+      const v0 = -TAN + 2 * TAN * j / n, v1 = -TAN + 2 * TAN * (j + 1) / n;
+      pts.push(dirCase(u, v0).multiplyScalar(R), dirCase(u, v1).multiplyScalar(R));
+      pts.push(dirCase(v0, u).multiplyScalar(R), dirCase(v1, u).multiplyScalar(R));
+    }
+  }
+  const g = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineBasicMaterial({ color: COULEURS.ambre, transparent: true, opacity: 0.4, depthWrite: false }));
+  cone.group.add(g); grilles.push(g);
+}
+// lumière des étoiles du cône vers l'œil (coquilles 1 à 3), de plus en plus faible
+const COUL_K = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange];
+const lumiere = faisceau(0.32, 0.3, 64);
+cone.group.add(lumiere.group);
+function poserLumiere() {
+  const liste = [];
+  for (let k = 1; k <= Math.min(3, st.K); k++) {
+    const c = new THREE.Color(COUL_K[k - 1]).multiplyScalar(1 / k);
+    for (const p of etoilesCone[k - 1]) liste.push({ pts: [p.clone().setLength(rCoq(k) - A), p.clone().setLength(0.4)], cols: [c.getHex()] });
+  }
+  lumiere.poser(liste);
+}
+const NOMBRES = ["1 étoile", "4 étoiles", "9 étoiles", "16 étoiles"];
+const dehors = () => S.camera.position.length() > 1.2;
+NOMBRES.forEach((t, i) => S.label(t, () => dirCase(0, TAN).multiplyScalar(rCoq(i + 1) + 0.15),
+  { lumiere: true, visible: () => S.state.cone && i + 1 <= st.K && dehors() && S.camera.position.length() < rCone() * 4 }));
+
+// ---------- Horizon, poussière, fond du ciel ----------
+const horizon = S.part("horizon", "Horizon de la lumière", {
+  texte: "La lumière parcourt 300 000 km chaque seconde : il lui faut du temps pour traverser l'Univers. Si les étoiles se sont allumées il y a un temps fini, seule la lumière partie d'assez près a eu le temps d'arriver. Au-delà de cet horizon, le ciel reste noir, même si des étoiles y brillent déjà.",
+  chiffres: "Âge de l'Univers : 13,8 milliards d'années (Planck 2018) · pour tomber à coup sûr sur une étoile, il faudrait voir à ≈ 10²³ à 10²⁴ al, 10¹³ à 10¹⁴ fois plus loin · part du vrai ciel couverte d'étoiles : de l'ordre de 10⁻¹⁴",
+});
+const poussiere = S.part("poussiere", "Nuage de poussière", {
+  texte: "Chéseaux en 1744, puis Olbers en 1823, pensaient qu'un milieu absorbant entre les étoiles éteignait la lumière lointaine. Mais la poussière qui absorbe de la lumière s'échauffe. Dans un Univers éternel, elle finit par rayonner autant qu'elle reçoit : elle brille alors comme la surface des étoiles, et le ciel redevient éblouissant.",
+  chiffres: "Objection de John Herschel en 1848 · la vraie poussière de la Voie lactée, vers 20 K, brille dans l'infrarouge",
+});
+const fond = S.part("fond", "Fond diffus cosmologique", {
+  texte: "Dans un Univers en expansion, regarder loin, c'est regarder tôt. Au bout du regard, on tombe sur le gaz de l'Univers âgé de 380 000 ans, à 3 000 K : une « surface » brillante qui tapisse tout le ciel, exactement comme dans le paradoxe. Mais l'expansion a étiré cette lumière 1 100 fois : elle nous arrive en micro-ondes, à 2,7 K, invisible à l'œil.",
+  chiffres: "Émis à ≈ 3 000 K, 380 000 ans après le Big Bang · étiré ≈ 1 100 fois · 2,725 K aujourd'hui (COBE, Planck)",
+});
+// sphères vues de l'extérieur (horizon, nuage) et fond du ciel vu de l'intérieur ; hors des éléments : pas cliquables
+const sphere = new THREE.SphereGeometry(1, 96, 48);
+const voileHorizon = mesh(sphere, M.lumineux(COULEURS.ambre, 0.05));
+voileHorizon.material.side = THREE.FrontSide;
+const voileNuage = mesh(sphere, M.lumineux(0x3a2a1c, 0.12));
+voileNuage.material.side = THREE.FrontSide;
+const fondCiel = mesh(sphere, M.lumineux(0x000000));
+fondCiel.material.side = THREE.BackSide;
+const cercleHorizon = new THREE.LineLoop(anneaux[0].geometry, new THREE.LineBasicMaterial({ color: COULEURS.ambre, transparent: true, opacity: 0.7, depthWrite: false }));
+S.scene.add(voileHorizon, voileNuage, fondCiel, cercleHorizon);
+
+// ---------- Étiquettes : positions dans le plan de l'écran ----------
+const haut = V(0, 0, 0), droite = V(0, 0, 0);
+const surCercle = (R, deg) => {
+  const a = deg * Math.PI / 180;
+  return haut.clone().multiplyScalar(Math.cos(a) * R).addScaledVector(droite, Math.sin(a) * R);
+};
+["d", "2d", "3d"].forEach((t, i) => S.label(t, () => surCercle(rCoq(i + 1), -90).addScaledVector(haut, 0.05),
+  { visible: () => dehors() && i + 1 <= st.K && st.K <= 12 && !S.state.cone }));
+
+// ---------- Encart : la lumière reçue ----------
+// Pour chaque coquille : part du ciel qu'elle couvrirait seule (F_COQ), part de ses étoiles visibles,
+// éclat de leur surface, lumière qui passe entre les étoiles plus proches.
+function bilan() {
+  const m = mode(), T = st.temps, lignes = [];
+  let passe = 1, ciel = 0, poussiereTot = 0;
+  const g = chaleur() ** 4;
+  for (let k = 1; k <= st.K; k++) {
+    const r = rCoq(k);
+    let vis = 1, eclat = 1;
+    if (m >= 2) {
+      const te = T - r;
+      vis = Math.max(0, Math.min(NAISS, te) - Math.max(0, te - VIE)) / NAISS;
+      if (m === 3 && te > 0) eclat = (te / T) ** (8 / 3);
+    } else if (m === 1) eclat = Math.exp(-r / ELL);
+    const couvre = F_COQ * vis, recu = couvre * passe * eclat;
+    if (m === 1) poussiereTot += couvre * passe * g * (1 - Math.exp(-r / ELL));
+    lignes.push({ k, couvre, recu });
+    ciel += recu;
+    passe *= 1 - couvre;
+  }
+  const libre = passe;                           // part du ciel où le regard passe entre toutes les étoiles
+  if (m === 1) poussiereTot += libre * g;        // derrière les coquilles dessinées : encore de la poussière
+  return { lignes, couvert: 1 - libre, etoiles: ciel, poussiere: poussiereTot, total: ciel + poussiereTot };
+}
+let signature = "";
+function dessinerApercu() {
+  const ap = S.apercus[1], cv = ap.canvas, W = cv.clientWidth;
+  if (!W) return;
+  const b = bilan();
+  const sig = [W, st.univers, st.K, fr(st.temps, 1)].join("|");
+  if (sig === signature) return;
+  signature = sig;
+  const k = W / 380, fs = Math.max(10, 11.5 * k), compact = W < 300;
+  const yh = fs * 1.6, yb = yh + Math.max(fs * 3, W * 0.2), ya = yb + fs * 3, hb = fs * 1.1;
+  const H = Math.round(ya + hb + fs * 1.6), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; }
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+  ctx.font = `${fs}px Arial`;
+  // colonnes : lumière apportée par chaque coquille
+  const x0 = 10 * k, x1 = W - 10 * k, l = (x1 - x0) / KMAX;
+  ctx.fillStyle = "#c4d0e0"; ctx.textAlign = "left";
+  ctx.fillText(compact ? "Lumière par coquille" : "Lumière apportée par chaque coquille", x0, fs);
+  const echelle = (yb - yh) / F_COQ;
+  ctx.strokeStyle = "rgba(255,255,255,0.12)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(x0, yb + 0.5); ctx.lineTo(x1, yb + 0.5); ctx.stroke();
+  for (const L of b.lignes) {
+    const x = x0 + (L.k - 1) * l + l * 0.15, w = l * 0.7;
+    ctx.strokeStyle = "rgba(246,231,176,0.35)";
+    ctx.strokeRect(x + 0.5, yb - F_COQ * echelle + 0.5, w - 1, F_COQ * echelle);
+    ctx.fillStyle = css(COULEURS.ambre);
+    ctx.fillRect(x, yb - L.recu * echelle, w, L.recu * echelle);
+  }
+  ctx.fillStyle = "rgba(196,208,224,0.7)"; ctx.textAlign = "center";
+  ctx.fillText("1", x0 + l / 2, yb + fs * 1.15);
+  if (st.K > 2) ctx.fillText(String(st.K), x0 + (st.K - 0.5) * l, yb + fs * 1.15);
+  // barre : éclat du ciel, de 0 à la surface d'une étoile
+  ctx.textAlign = "left"; ctx.fillStyle = "#c4d0e0";
+  ctx.fillText("Éclat du ciel", x0, ya - fs * 0.45);
+  ctx.textAlign = "right";
+  if (!compact) ctx.fillText("100 % = surface d'une étoile", x1, ya - fs * 0.45);
+  ctx.fillStyle = "#04060c"; ctx.fillRect(x0, ya, x1 - x0, hb);
+  let x = x0;
+  b.lignes.forEach((L) => {
+    const w = L.recu * (x1 - x0);
+    ctx.fillStyle = L.k % 2 ? css(COULEURS.ambre) : css(COULEURS.etoile);
+    ctx.fillRect(x, ya, w, hb); x += w;
+  });
+  if (b.poussiere > 0) { ctx.fillStyle = "#" + teinte(chaleur()).getHexString(); ctx.fillRect(x, ya, b.poussiere * (x1 - x0), hb); }
+  ctx.strokeStyle = "rgba(255,255,255,0.3)"; ctx.strokeRect(x0 + 0.5, ya + 0.5, x1 - x0 - 1, hb - 1);
+  ctx.fillStyle = "rgba(196,208,224,0.7)"; ctx.textAlign = "left";
+  if (!compact) ctx.fillText(b.poussiere > 0 ? "étoiles · poussière" : "étoiles", x0, ya + hb + fs * 1.2);
+  ctx.textAlign = "right";
+  ctx.fillText(`${pc(b.total)} · ≈ ${entier(b.total * SOLEILS_CIEL)} Soleils`, x1, ya + hb + fs * 1.2);
+
+  ap.legende.innerHTML = `<p class="spec">Ciel couvert d'étoiles : ${pc(b.couvert)} · éclat ≈ ${entier(b.total * SOLEILS_CIEL)} fois le Soleil</p><p>${phrase(b)}</p>
+    <p class="spec">Colonnes : contour = lumière de la coquille seule ; plein = ce qui arrive entre les étoiles plus proches.</p>`;
+}
+function phrase(b) {
+  const T = st.temps;
+  switch (st.univers) {
+    case "infini":
+      return st.K < KMAX ? "Chaque coquille apporte autant de lumière. Ajoutez des coquilles : le ciel se couvre." : "Avec 30 coquilles, 95 % du ciel est déjà couvert. Avec une infinité, il le serait entièrement.";
+    case "poussiere":
+      return chaleur() < 0.35 ? "La poussière est encore froide : elle arrête la lumière des coquilles lointaines."
+        : chaleur() < 1 ? "La poussière chauffe et se met à briller à son tour." : "La poussière brille maintenant comme les étoiles : le ciel est de nouveau éblouissant.";
+    case "age":
+      if (T <= 0) return "Les étoiles vont s'allumer : aucune lumière n'est encore arrivée.";
+      if (T < rCoq(st.K)) return `Seule la lumière des coquilles à moins de ${fr(T / D, 1)} d a eu le temps d'arriver. Au-delà, le ciel est noir.`;
+      if (T < VIE) return "La lumière de toutes les coquilles dessinées est arrivée. Dans le vrai Univers, l'horizon est bien trop proche pour cela.";
+      return "Les étoiles proches se sont éteintes : on ne voit plus que la lumière partie il y a longtemps des coquilles lointaines.";
+    default:
+      return T <= 0 ? "Les étoiles vont s'allumer." : "Les étoiles lointaines rougissent et pâlissent. Entre elles, le fond diffus brille partout, mais en micro-ondes : invisible à l'œil.";
+  }
+}
+
+// ---------- Encart : le ciel vu de la Terre ----------
+// Une seconde caméra, posée sur la Terre, regarde vers le cône de visée. On la rend dans un coin du canvas
+// principal juste avant l'image principale, puis on recopie ce coin dans l'encart. Glisser tourne le regard.
+const camTerre = new THREE.PerspectiveCamera(80, 1.6, 0.05, 500);
+const regard = { lon: 0, lat: 0 };          // écart au cône de visée, en radians
+const FOV_TERRE = 80;
+{
+  const cv = S.apercus[0].canvas;
+  cv.style.cursor = "grab"; cv.style.touchAction = "none";
+  let prec = null;
+  cv.addEventListener("pointerdown", (e) => { prec = [e.clientX, e.clientY]; cv.setPointerCapture(e.pointerId); cv.style.cursor = "grabbing"; });
+  cv.addEventListener("pointermove", (e) => {
+    if (!prec) return;
+    const k = FOV_TERRE * Math.PI / 180 / cv.clientHeight;
+    regard.lon += (e.clientX - prec[0]) * k;
+    regard.lat = Math.max(-1.4, Math.min(1.4, regard.lat + (e.clientY - prec[1]) * k));
+    prec = [e.clientX, e.clientY];
+  });
+  for (const t of ["pointerup", "pointercancel"]) cv.addEventListener(t, () => { prec = null; cv.style.cursor = "grab"; });
+  cv.addEventListener("dblclick", () => { regard.lon = regard.lat = 0; });
+}
+const cachesTerre = [gAnneaux, cercleHorizon, voileHorizon, voileNuage];
+const taille = new THREE.Vector2();
+function dessinerTerre() {
+  const ap = S.apercus[0], cv = ap.canvas, W = cv.clientWidth;
+  if (!W || !ap.el.offsetParent) return;
+  const H = Math.round(W * 0.62), R = S.renderer, pr = R.getPixelRatio();
+  R.getSize(taille);
+  if (W > taille.x || H > taille.y) return;
+  const dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; }
+  // regard : on part de l'axe du cône et on tourne autour de la verticale, puis vers le haut
+  const dir = AXE.clone().applyAxisAngle(E2, regard.lon);
+  dir.applyAxisAngle(V(0, 1, 0).cross(dir).normalize(), -regard.lat);
+  camTerre.position.set(0, 0, 0);
+  camTerre.up.set(0, 1, 0);
+  camTerre.lookAt(dir);
+  camTerre.fov = FOV_TERRE; camTerre.aspect = W / H; camTerre.updateProjectionMatrix();
+  // ce que voit l'œil : toutes les étoiles, sans coupe ni atténuation, ni contours ni voiles vus de l'extérieur
+  const coupe = uni.coupe.value.clone(), att = uni.attenue.value;
+  const vis = [...cachesTerre, obs.group, cone.group, fondCiel].map((o) => o.visible);
+  uni.coupe.value.set(0, 0, 0); uni.attenue.value = 1;
+  cachesTerre.forEach((o) => { o.visible = false; });
+  obs.group.visible = cone.group.visible = false;
+  const m = mode();
+  fondCiel.visible = m === 1 || (m === 3 && st.temps > 0);
+  if (m === 1) { fondCiel.scale.setScalar(rayonScene()); fondCiel.material.color.copy(lueur()); }
+  else if (fondCiel.visible) { fondCiel.scale.setScalar(Math.max(0.01, st.temps)); fondCiel.material.color.copy(FOND_DIFFUS); }
+  R.setViewport(0, 0, W, H);
+  R.render(S.scene, camTerre);
+  const ctx = cv.getContext("2d");
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.drawImage(R.domElement, 0, R.domElement.height - H * pr, W * pr, H * pr, 0, 0, cv.width, cv.height);
+  R.setViewport(0, 0, taille.x, taille.y);
+  uni.coupe.value.copy(coupe); uni.attenue.value = att;
+  [...cachesTerre, obs.group, cone.group, fondCiel].forEach((o, i) => { o.visible = vis[i]; });
+  // contour du cône de visée, projeté dans l'image
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (S.state.cone) {
+    const pts = coins.map((c) => c.clone().project(camTerre));
+    if (pts.every((p) => p.z < 1)) {
+      ctx.beginPath();
+      pts.forEach((p, i) => { const x = (p.x + 1) / 2 * W, y = (1 - p.y) / 2 * H; i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); });
+      ctx.closePath();
+      ctx.strokeStyle = "rgba(4,6,12,0.8)"; ctx.lineWidth = 4; ctx.stroke();      // liseré sombre : lisible sur les étoiles
+      ctx.strokeStyle = css(COULEURS.orange); ctx.lineWidth = 1.6; ctx.stroke();
+    }
+  }
+  const fs = Math.max(10, 11 * W / 380);
+  ctx.font = `${fs}px Arial`; ctx.textAlign = "left";
+  const txt = `Champ de ${FOV_TERRE}°`, tw = ctx.measureText(txt).width;
+  ctx.fillStyle = "rgba(4,6,12,0.75)"; ctx.fillRect(0, H - fs * 1.7, tw + fs * 1.2, fs * 1.7);
+  ctx.fillStyle = "#c4d0e0"; ctx.fillText(txt, fs * 0.6, H - fs * 0.55);
+  const sig = [st.univers, S.state.cone].join("|");
+  if (ap.legende.dataset.sig !== sig) {
+    ap.legende.dataset.sig = sig;
+    ap.legende.innerHTML = `<p>${S.state.cone ? "Le carré orange est le cône de visée de la vue 3D. " : ""}Glisser dans l'image pour tourner le regard ; double-clic pour revenir.</p>`;
+  }
+}
+
+// ---------- Animation et mise à jour ----------
+let Kpose = -1;
+S.onFrame(({ dt, time }) => {
+  const m = mode(), cam = S.camera, dCam = cam.position.length(), ext = dehors();
+  // temps qui passe (modes poussière et âge fini)
+  if (m > 0 && S.state.anim && !S.reduced && st.temps < T_MAX) {
+    st.temps = Math.min(T_MAX, st.temps + dt * VITESSE);
+    enAnim = true; S.regler("temps", st.temps); enAnim = false;
+  }
+  if (st.K !== Kpose) { Kpose = st.K; geoEtoiles.instanceCount = cum[st.K]; poserLumiere(); }
+  haut.setFromMatrixColumn(cam.matrixWorld, 1).normalize();
+  droite.setFromMatrixColumn(cam.matrixWorld, 0).normalize();
+
+  uni.mode.value = m;
+  uni.temps.value = st.temps;
+  uni.lueur.value.copy(lueur());
+  if (S.state.coupe && ext) uni.coupe.value.copy(cam.position).normalize(); else uni.coupe.value.set(0, 0, 0);
+  uni.attenue.value = S.state.cone && ext ? 0.12 : 1;
+
+  for (let k = 1; k <= KMAX; k++) anneaux[k - 1].visible = ext && k <= st.K;
+  gAnneaux.quaternion.copy(cam.quaternion);
+  obs.group.visible = dCam > 0.6;
+  coquilles.group.visible = ext;
+  coquilles.ancre.copy(surCercle(rCoq(st.K), 180)).addScaledVector(haut, 0.3);
+  cone.group.visible = S.state.cone;
+  grilles.forEach((g, i) => { g.visible = i + 1 <= st.K; });
+  aretes.scale.setScalar(rayonScene());
+  cone.ancre.copy(dirCase(0, -TAN)).multiplyScalar(rCone() + 0.4);
+  lumiere.group.visible = m <= 1 && ext;
+  lumiere.animer(time, 3);
+
+  // horizon : sphère de rayon = temps écoulé (c = 1)
+  const Rh = Math.max(0.01, st.temps);
+  horizon.group.visible = fini() && ext && dCam > Rh && st.temps > 0;
+  voileHorizon.visible = cercleHorizon.visible = horizon.group.visible;
+  voileHorizon.scale.setScalar(Rh);
+  voileHorizon.material.color.set(m === 3 ? COULEURS.corail : COULEURS.ambre);
+  cercleHorizon.material.color.set(m === 3 ? COULEURS.corail : COULEURS.ambre);
+  cercleHorizon.scale.setScalar(Rh / rCoq(1));
+  cercleHorizon.quaternion.copy(cam.quaternion);
+  horizon.ancre.copy(surCercle(Rh, -35));
+  fond.group.visible = m === 3 && st.temps > 0;
+  fond.ancre.copy(surCercle(Rh, -145));
+  // nuage de poussière : voile autour des coquilles, qui prend la couleur de la poussière chaude
+  const Rn = rayonScene();
+  poussiere.group.visible = m === 1;
+  voileNuage.visible = m === 1 && ext && dCam > Rn;
+  voileNuage.scale.setScalar(Rn);
+  voileNuage.material.color.copy(C(0x3a2a1c)).lerp(teinte(chaleur()), chaleur());
+  poussiere.ancre.copy(surCercle(Rn, -145));
+  // fond du ciel vu de l'intérieur : poussière chaude, ou fond diffus au-delà de l'horizon
+  if (m === 1) { fondCiel.visible = dCam < Rn; fondCiel.scale.setScalar(Rn); fondCiel.material.color.copy(lueur()); }
+  else if (m === 3 && st.temps > 0) { fondCiel.visible = dCam < Rh; fondCiel.scale.setScalar(Rh); fondCiel.material.color.copy(FOND_DIFFUS); }
+  else fondCiel.visible = false;
+
+  dessinerApercu();
+  dessinerTerre();
+});
+
+S.start();
+</script>
+</body>
+</html>
