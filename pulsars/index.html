@@ -1,0 +1,526 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Pulsars et étoiles à neutrons</title>
+<meta name="description" content="Schéma 3D interactif d'un pulsar : une étoile à neutrons de 24 km qui tourne très vite et balaie l'espace de deux faisceaux comme un phare, avec le signal reçu sur Terre en direct, le son des impulsions et l'étoile posée sur Paris pour l'échelle.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, halo, troncCone, faisceau, collecteur, alea, legende, textures } from "../commun/schema.js";
+
+// ---------- Échelle : 1 unité = 1 km ----------
+// Étoile à neutrons de 1,4 M☉ et 12 km de rayon (mesures NICER : 11 à 13 km).
+// Axe de rotation selon Y. L'axe magnétique est incliné de α vers +X (groupe gMag, tourné de φ autour de Y).
+// La Terre est dans le plan XY, côté −X, à ζ de l'axe de rotation (pas à l'échelle : elle est à des milliers d'années-lumière).
+const R = 12;
+const DEG = Math.PI / 180;
+const SIGMA = 5 * DEG;        // demi-largeur (écart-type) du profil d'un faisceau
+const RHO = 12 * DEG;         // demi-ouverture du cône dessiné (≈ 2,4 σ : au-delà, plus d'impulsion)
+const L_FX = 70;              // longueur des faisceaux dessinés
+const D_TERRE = 50;           // distance de la Terre sur le schéma
+const PHI_E = Math.PI;        // azimut de la Terre : un faisceau la vise quand la rotation φ vaut PHI_E
+const F_MIN = 0.5, F_MAX = 716.36;
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+
+const EXEMPLES = [
+  { id: "cp1919", court: "CP 1919", nom: "CP 1919, le premier pulsar", f: 1 / 1.3373, dist: "≈ 1 000 al",
+    note: "Découvert par Jocelyn Bell à Cambridge en 1967 : la première « impulsion » repérée sur le papier de l'enregistreur." },
+  { id: "vela", court: "Vela", nom: "Le pulsar de Vela", f: 1 / 0.08933, dist: "≈ 900 al",
+    note: "Au cœur du reste de supernova des Voiles, une explosion vieille d'environ 11 000 ans." },
+  { id: "crabe", court: "Crabe", nom: "Le pulsar du Crabe", f: 1 / 0.0338, dist: "≈ 6 500 al",
+    note: "Né de la supernova de 1054, au centre de M1. Sa rotation ralentit : sa période s'allonge de 36 milliardièmes de seconde par jour." },
+  { id: "terzan", court: "Terzan 5ad", nom: "PSR J1748−2446ad, le record", f: F_MAX, dist: "≈ 19 000 al",
+    note: "Le plus rapide connu (amas globulaire Terzan 5, 2004) : un vieux pulsar relancé par la matière d'une étoile compagne." },
+];
+
+// ---------- État du pulsar ----------
+let f = EXEMPLES[2].f, alpha = 45 * DEG, zeta = 50 * DEG, exemple = EXEMPLES[2];
+let phase = 0, tReel = 0, tPrec = 0;
+
+const vVersF = (v) => F_MIN * (F_MAX / F_MIN) ** (v / 1000);
+const fVersV = (x) => Math.round(1000 * Math.log(x / F_MIN) / Math.log(F_MAX / F_MIN));
+const nb = (x, d) => x.toLocaleString("fr-FR", { minimumFractionDigits: d, maximumFractionDigits: d });
+const fmtF = (x) => `${nb(x, x < 10 ? 2 : x < 100 ? 1 : 0)} ${x < 2 ? "tour" : "tours"}/s`;
+const fmtP = (x) => { const p = 1 / x; return p >= 1 ? `${nb(p, 3)} s` : p >= 0.1 ? `${nb(p * 1000, 0)} ms` : p >= 0.01 ? `${nb(p * 1000, 1)} ms` : `${nb(p * 1000, 2)} ms`; };
+const arrondi2 = (x) => { const e = 10 ** Math.floor(Math.log10(x) - 1); return Math.round(x / e) * e; };
+// rotation montrée en 3D : vraie vitesse jusqu'à 0,75 tour/s, puis ralentie (de plus en plus, mais toujours un peu plus vite si le pulsar est plus rapide)
+const fAffichee = () => (f <= 0.75 ? f : 0.75 + 0.25 * Math.log10(f / 0.75));
+const ralenti = () => f / fAffichee();
+// sur téléphone, la vue est étroite : on élargit le champ plutôt que de reculer (le ciel étoilé commence à 110 km),
+// d'où « exacte: true » sur les vues (pas de recul automatique)
+const champVue = (fov) => (innerWidth < 760 ? fov * 1.35 : fov);
+const dirTerre = () => V(Math.sin(zeta) * Math.cos(PHI_E), Math.cos(zeta), -Math.sin(zeta) * Math.sin(PHI_E));
+
+// profil reçu : chaque faisceau donne une gaussienne de l'angle entre son axe et la direction de la Terre
+const g = (gam, s = SIGMA) => Math.exp(-(gam * gam) / (2 * s * s));
+function intensite(ph) {
+  const c = Math.max(-1, Math.min(1, Math.sin(alpha) * Math.sin(zeta) * Math.cos(ph - PHI_E) + Math.cos(alpha) * Math.cos(zeta)));
+  const g1 = Math.acos(c);
+  return g(g1) + g(Math.PI - g1);
+}
+const ecart1 = () => Math.abs(zeta - alpha);                 // plus petit angle faisceau nord – Terre
+const ecart2 = () => Math.abs(Math.PI - alpha - zeta);       // plus petit angle faisceau sud – Terre
+const VISIBLE = 0.05;
+// un faisceau donne des impulsions s'il passe sur la Terre ET si l'éclat reçu varie au cours du tour
+// (axe magnétique confondu avec l'axe de rotation : signal constant, pas d'impulsion)
+const modulation1 = () => g(ecart1()) - g(zeta + alpha);
+const modulation2 = () => g(ecart2()) - g(Math.PI - Math.abs(zeta - alpha));
+const vus = () => [modulation1() > VISIBLE, modulation2() > VISIBLE];
+const constant = () => !vus()[0] && !vus()[1] && Math.max(g(ecart1()), g(ecart2())) > VISIBLE;
+// rayon du cylindre de lumière (où le champ qui tourne irait à la vitesse de la lumière), en km
+const cylindre = () => 299792.458 / (2 * Math.PI * f);
+const fmtKm = (x) => `${x >= 100 ? nb(arrondi2(x), 0) : nb(x, 0)} km`;
+
+// ---------- Schéma ----------
+const S = createSchema({
+  surtitre: "Support de formation · Astrophysique",
+  titre: "Pulsars et étoiles à neutrons",
+  sousTitre: "Exemple : pulsar du Crabe · 1,4 M☉ dans 24 km",
+  distanceMin: 15,
+  distanceMax: 170,
+  commandes: [
+    { type: "curseur", id: "rot", label: "Rotation", min: 0, max: 1000, pas: 1, valeur: fVersV(f),
+      format: (v) => fmtF(vVersF(v)), onInput: (v) => {
+        const ex = EXEMPLES.find((e) => fVersV(e.f) === v);
+        exemple = ex || null; f = ex ? ex.f : vVersF(v);
+        maj();
+      } },
+    { type: "raccourcis", id: "exemples", label: "Pulsars", boutons: EXEMPLES.map((e) => ({ id: e.id, label: e.court, onClick: () => S.regler("rot", fVersV(e.f)) })) },
+    { type: "curseur", id: "alpha", label: "Inclinaison magnétique", min: 0, max: 90, pas: 1, valeur: 45,
+      format: (v) => `${v}°`, onInput: (v) => { alpha = v * DEG; maj(); } },
+    { type: "curseur", id: "zeta", label: "Direction de la Terre", min: 0, max: 90, pas: 1, valeur: 50,
+      format: (v) => `${v}° de l'axe`, onInput: (v) => { zeta = v * DEG; maj(); } },
+    { type: "bascule", id: "son", label: "Son", actif: false, onChange: (on) => { if (on) audio(); sonSale = true; } },
+    { type: "bascule", id: "faisceaux", label: "Faisceaux", actif: true, onChange: () => visibilites() },
+    { type: "bascule", id: "champ", label: "Lignes de champ", actif: true, onChange: () => visibilites() },
+    { type: "bascule", id: "coupe", label: "Étoile en coupe", actif: false, onChange: () => visibilites() },
+    { type: "bascule", id: "paris", label: "Paris pour l'échelle", actif: false, onChange: () => visibilites() },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: [51, 30, 84], cible: [-6, 4, 0], fov: () => champVue(40), exacte: true },
+    { id: "terre", label: "Depuis la Terre", pos: () => dirTerre().multiplyScalar(44), cible: [0, 0, 0], fov: () => champVue(44), exacte: true, suivre: true },
+    { id: "dessus", label: "Dessus", pos: [0, 95, 0.5], cible: [0, 0, 0], fov: () => champVue(38), exacte: true },
+    { id: "echelle", label: "Sur Paris", pos: [40, 12, 64], cible: [-2, -5, 0], fov: () => champVue(38), exacte: true },
+  ],
+  apercu: { titre: "Signal reçu sur Terre" },
+  intro: () => `
+    <div class="eyebrow">Un phare dans l'espace</div>
+    ${legende([
+      { couleur: SEG[3], texte: "Le cœur d'une étoile de plus de 8 masses solaires s'effondre en une boule de 24 km : une étoile à neutrons. Le reste de l'étoile est soufflé en supernova." },
+      { couleur: SEG[0], texte: "Elle tourne très vite sur elle-même, de moins d'un tour à plus de 700 tours par seconde." },
+      { couleur: SEG[1], texte: "Son champ magnétique, incliné sur l'axe de rotation, lance deux faisceaux qui tournent avec elle, comme ceux d'un phare." },
+      { couleur: SEG[2], texte: "À chaque passage d'un faisceau sur la Terre, nos radiotélescopes reçoivent une impulsion : c'est un pulsar." },
+    ])}
+    <p class="spec">Découverts en 1967 par Jocelyn Bell, étudiante à Cambridge : une impulsion toutes les 1,337 s, si régulière qu'on a d'abord surnommé la source « LGM-1 », pour « petits hommes verts ».</p>`,
+});
+const { scene, camera } = S;
+
+// ---------- Textures ----------
+function texCanvas(w, h, dessin) {
+  const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+  dessin(cv.getContext("2d"), w, h);
+  const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+// surface de l'étoile : blanc bleuté, marbrée pour qu'on voie tourner la sphère
+const texSurface = texCanvas(512, 256, (c, w, h) => {
+  c.fillStyle = "#c9d6ee"; c.fillRect(0, 0, w, h);
+  const r = alea(7);
+  for (let i = 0; i < 180; i++) {
+    const x = r() * w, y = h * (0.1 + 0.8 * r()), s = 14 + r() * 40, clair = r() < 0.6;
+    const gr = c.createRadialGradient(x, y, 0, x, y, s);
+    gr.addColorStop(0, clair ? "rgba(246,250,255,0.4)" : "rgba(150,170,210,0.16)"); gr.addColorStop(1, "rgba(0,0,0,0)");
+    c.fillStyle = gr; c.fillRect(x - s, y - s, 2 * s, 2 * s);
+  }
+});
+const texUnie = (css) => texCanvas(4, 4, (c, w, h) => { c.fillStyle = css; c.fillRect(0, 0, w, h); });
+function matCouche(css) { const m = M.astre(texUnie(css)); m.side = THREE.DoubleSide; return m; }
+
+// ---------- Groupes mobiles ----------
+const gRot = new THREE.Group(); scene.add(gRot);       // tourne avec l'étoile (angle φ autour de Y)
+const gMag = new THREE.Group(); gRot.add(gMag);        // axe magnétique (Y local) incliné de α
+
+// ---------- Étoile à neutrons ----------
+const etoile = S.part("etoile", "Étoile à neutrons", {
+  ancre: [-7, 10.5, 4],
+  texte: "Le cœur d'une étoile massive, effondré sur lui-même, ce qui a soufflé le reste de l'étoile en supernova : 1,4 fois la masse du Soleil tassée dans une boule de 24 km. La matière y est si serrée que les électrons et les protons ont fusionné en neutrons, collés les uns aux autres comme dans un noyau d'atome géant. Une cuillère à café de cette matière pèserait environ 2 milliards de tonnes ; toute la Terre, ainsi tassée, tiendrait dans une boule de 310 m, à peu près la hauteur de la tour Eiffel.",
+  chiffres: "1,4 M☉ · ≈ 24 km de diamètre · 4 × 10¹⁷ kg/m³ en moyenne · gravité 130 milliards de fois celle de la Terre · vitesse de libération : 60 % de celle de la lumière · ≈ 1 million de degrés en surface",
+});
+const matSurface = M.astre(texSurface);
+const sphere = S.add(etoile, mesh(new THREE.SphereGeometry(R, 96, 64), matSurface)); // tourne avec l'étoile (onFrame)
+const lueur = halo(0xbfd2ff, 46); lueur.material.opacity = 0.22; etoile.group.add(lueur);
+
+// coupe : coquille aux trois quarts (le quart x > 0, z > 0 est ôté) et couches internes sur les deux faces de coupe
+const gCoupe = new THREE.Group(); scene.add(gCoupe);
+const coquille = S.add(etoile, mesh(new THREE.SphereGeometry(R, 96, 64, Math.PI, 1.5 * Math.PI), M.astre(texSurface)));
+coquille.material.side = THREE.DoubleSide;
+function faces(r0, r1, mat) {
+  const grp = new THREE.Group();
+  const a = new THREE.RingGeometry(r0, r1, 72, 1, -Math.PI / 2, Math.PI);      // plan XY, côté x > 0
+  const b = a.clone().rotateY(-Math.PI / 2);                                   // plan YZ, côté z > 0
+  grp.add(new THREE.Mesh(a, mat), new THREE.Mesh(b, mat));
+  return grp;
+}
+const COUCHES = [
+  { id: "croute", nom: "Croûte", r0: 11, r1: R, ancre: [4.6, 10, 4.6],
+    texte: "Une écorce solide d'environ 1 km. En surface, des noyaux de fer rangés en cristal, baignés d'électrons ; plus bas, des noyaux de plus en plus chargés de neutrons, puis des neutrons qui s'échappent des noyaux. C'est le seul endroit de l'étoile où il reste des noyaux d'atomes.",
+    chiffres: "≈ 1 km d'épaisseur · ≈ 1 % de la masse de l'étoile · croûte externe (fer) puis croûte interne (noyaux riches en neutrons)" },
+  { id: "noyauExt", nom: "Cœur externe", r0: 5, r1: 11, ancre: [8, -3, 0],
+    texte: "Un liquide fait presque uniquement de neutrons, avec quelques pourcents de protons et d'électrons. Ces neutrons forment un superfluide, qui coule sans le moindre frottement. Sa densité est celle d'un noyau d'atome, à l'échelle d'une ville entière.",
+    chiffres: "2 à 5 × 10¹⁷ kg/m³ · ≈ 95 % de neutrons · un dé à coudre y pèserait plusieurs centaines de millions de tonnes" },
+  { id: "noyauInt", nom: "Cœur interne", r0: 0, r1: 5, ancre: [0, 1.5, 2.6],
+    texte: "Personne ne sait vraiment de quoi il est fait : la matière y est plusieurs fois plus dense qu'un noyau d'atome, une situation impossible à reproduire en laboratoire. Peut-être des particules exotiques, ou des quarks libérés des neutrons. Les mesures de taille de l'instrument NICER, installé sur la Station spatiale internationale, aident à trancher.",
+    chiffres: "jusqu'à ≈ 10¹⁸ kg/m³ au centre · rayon inconnu, quelques km (ici 5 km)" },
+];
+const COUL_COUCHES = { croute: "#8d8a86", noyauExt: "#d9a35c", noyauInt: "#ff8f4a" };
+for (const c of COUCHES) {
+  const p = S.part(c.id, c.nom, { parent: gCoupe, ancre: c.ancre, texte: c.texte, chiffres: c.chiffres });
+  S.add(p, faces(c.r0, c.r1, matCouche(COUL_COUCHES[c.id])));
+  if (c.id === "croute") { // séparation croûte externe / interne
+    S.add(p, faces(11.55, 11.65, matCouche("#5f5c59")));
+  }
+}
+
+// ---------- Axe de rotation ----------
+const axeRot = S.part("axeRot", "Axe de rotation", {
+  ancre: [0, R + 19, 0],
+  texte: "L'étoile tourne sur elle-même autour de cet axe, de moins d'un tour à plus de 700 tours par seconde. Elle a hérité la rotation de l'étoile d'origine : en se contractant, elle tourne de plus en plus vite, comme une patineuse qui ramène ses bras. Elle ralentit ensuite lentement, car ses faisceaux et son vent de particules emportent de l'énergie.",
+  chiffres: "Crabe : 29,6 tours/s, sa période s'allonge de 36 ns par jour · équateur à 2 200 km/s · record : 716 tours/s, équateur à 18 % de la vitesse de la lumière",
+});
+{
+  const mat = M.lumineux(0xe9edf2, 0.75);
+  S.add(axeRot, mesh(new THREE.CylinderGeometry(0.13, 0.13, 2 * (R + 17), 12), mat));
+  S.add(axeRot, mesh(new THREE.ConeGeometry(0.6, 1.8, 16), mat, 0, R + 17.9, 0));
+  // flèche courbe : sens de rotation (de +X vers −Z, sens direct vu du dessus)
+  const arc = 1.6 * Math.PI, ra = 3.2, y = R + 12;
+  S.add(axeRot, mesh(new THREE.TorusGeometry(ra, 0.1, 8, 64, arc).rotateX(-Math.PI / 2), mat, 0, y, 0));
+  const tete = mesh(new THREE.ConeGeometry(0.45, 1.3, 14), mat, ra * Math.cos(arc), y, -ra * Math.sin(arc));
+  tete.quaternion.setFromUnitVectors(V(0, 1, 0), V(-Math.sin(arc), 0, -Math.cos(arc)));
+  S.add(axeRot, tete);
+}
+
+// ---------- Axe et pôles magnétiques (tournent avec l'étoile) ----------
+const axeMag = S.part("axeMag", "Axe magnétique", {
+  parent: gMag, ancre: [0, R + 15, 0],
+  texte: "L'étoile à neutrons est un aimant colossal, des milliers de milliards de fois plus puissant que la Terre. Comme pour la Terre, l'axe de cet aimant n'est pas aligné sur l'axe de rotation : il tourne autour de lui en décrivant un cône. Réglez son inclinaison avec le curseur.",
+  chiffres: "≈ 10⁸ teslas (Crabe : 4 × 10⁸ T) · champ de la Terre : 5 × 10⁻⁵ T",
+});
+S.add(axeMag, mesh(new THREE.CylinderGeometry(0.11, 0.11, 2 * (R + 13), 12), M.lumineux(COULEURS.corail, 0.85)));
+
+const poles = S.part("poles", "Pôles magnétiques", {
+  parent: gMag, ancre: [2.4, R + 0.6, 0],
+  texte: "Au-dessus des deux pôles magnétiques, le champ arrache des particules de la surface et les accélère presque à la vitesse de la lumière : elles émettent le faisceau. Celles qui retombent chauffent la surface en deux taches très chaudes, qui brillent en rayons X. Elles sont agrandies ici.",
+  chiffres: "taches de 150 m à 1 km de rayon · 1 à 3 millions de degrés",
+});
+{
+  const cap = 2.2 / R, mat = M.lumineux(COULEURS.corail);
+  S.add(poles, mesh(new THREE.SphereGeometry(R + 0.04, 32, 6, 0, 2 * Math.PI, 0, cap), mat));
+  S.add(poles, mesh(new THREE.SphereGeometry(R + 0.04, 32, 6, 0, 2 * Math.PI, Math.PI - cap, cap), mat));
+}
+
+// ---------- Faisceaux ----------
+const fx = S.part("faisceaux", "Faisceaux", {
+  parent: gMag, ancre: [0, R + 48, 0],
+  texte: "Deux faisceaux étroits partent des pôles magnétiques, surtout en ondes radio, et tournent avec l'étoile. Comme le pinceau d'un phare, ils balaient l'espace à chaque tour : on ne reçoit un éclair que si l'un d'eux passe sur la Terre. Beaucoup de pulsars nous restent donc invisibles, leurs faisceaux passant à côté de nous.",
+  chiffres: "largeur : de quelques degrés à quelques dizaines de degrés (ici 24°) · surtout en radio ; le Crabe pulse aussi en lumière visible, en X et en gamma",
+});
+for (const s of [1, -1]) {
+  const cone = troncCone(0.5, L_FX * Math.tan(RHO), 0, L_FX, COULEURS.ambre, 0.07, 0.3);
+  cone.rotation.z = s * Math.PI / 2; // axe X du tronc de cône → ±Y local
+  cone.position.y = s * R;
+  cone.traverse((o) => { if (o.material) o.material.blending = THREE.AdditiveBlending; });
+  S.add(fx, cone);
+}
+const photons = faisceau(0.45, 1.3, 64);
+{
+  const traj = [];
+  for (const s of [1, -1]) {
+    traj.push({ pts: [V(0, s * R, 0), V(0, s * (R + L_FX), 0)], cols: [COULEURS.etoile] });
+    for (let k = 0; k < 4; k++) {
+      const a = k * Math.PI / 2, r = 0.55 * L_FX * Math.tan(RHO);
+      traj.push({ pts: [V(0, s * R, 0), V(r * Math.cos(a), s * (R + 0.55 * L_FX), r * Math.sin(a))], cols: [COULEURS.ambre] });
+    }
+  }
+  photons.poser(traj);
+}
+fx.group.add(photons.group);
+// éclat vu par la caméra quand un faisceau pointe vers elle (effet de phare)
+const eclats = [1, -1].map((s) => { const h = halo(0xfff3d6, 30); h.position.y = s * (R + 0.6); h.material.opacity = 0; fx.group.add(h); return h; });
+
+// ---------- Lignes de champ (dipôle) ----------
+const champ = S.part("champ", "Lignes de champ", {
+  parent: gMag, ancre: [R * 2.9, 0, 0],
+  texte: "Elles montrent la forme du champ magnétique, celle d'un aimant droit. Près de l'étoile, elles tournent avec elle et retiennent un plasma de particules chargées. Les lignes qui partent des pôles ne se referment pas : elles guident les particules qui créent les faisceaux.",
+  chiffres: "",
+});
+{
+  const pts = [];
+  const ligne = (L, az, rMax = Infinity) => {
+    const th0 = Math.asin(Math.sqrt(R / L)), n = 64;
+    let prec = null;
+    for (let i = 0; i <= n; i++) {
+      const th = th0 + (Math.PI - 2 * th0) * i / n, r = L * Math.sin(th) ** 2;
+      const p = r > rMax ? null : V(r * Math.sin(th) * Math.cos(az), r * Math.cos(th), r * Math.sin(th) * Math.sin(az));
+      if (p && prec) pts.push(prec, p);
+      prec = p;
+    }
+  };
+  for (let k = 0; k < 8; k++) {
+    const az = k * Math.PI / 4;
+    ligne(1.7 * R, az); ligne(2.9 * R, az + Math.PI / 8);
+    ligne(40 * R, az, 62); // lignes ouvertes des calottes polaires
+  }
+  const lignes = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineBasicMaterial({ color: COULEURS.froid, transparent: true, opacity: 0.38, depthWrite: false }));
+  champ.group.add(lignes);
+  // tores invisibles pour pouvoir cliquer les boucles
+  const invisible = new THREE.MeshBasicMaterial({ visible: false });
+  for (const L of [1.7 * R, 2.9 * R]) S.add(champ, mesh(new THREE.TorusGeometry(L * 0.98, 1.2, 6, 48).rotateX(Math.PI / 2), invisible));
+}
+
+// ---------- La Terre (pas à l'échelle) ----------
+const terre = S.part("terre", "La Terre", {
+  texte: "Nous sommes ici, en réalité à des milliers d'années-lumière : des centaines de milliers de milliards de fois plus loin que sur le schéma. On reçoit une impulsion chaque fois qu'un faisceau passe sur nous : c'est le signal tracé dans l'encart. Changez la direction de la Terre ou l'inclinaison de l'axe magnétique : si l'écart entre les deux dépasse la demi-largeur du faisceau, le pulsar devient invisible pour nous.",
+  chiffres: "",
+});
+const globe = S.add(terre, mesh(new THREE.SphereGeometry(2.4, 48, 32), M.astre(textures.terre())));
+const flashTerre = halo(0xfff3d6, 12); flashTerre.material.opacity = 0; terre.group.add(flashTerre);
+const visee = new THREE.Line(new THREE.BufferGeometry().setFromPoints([V(0, 0, 0), V(1, 0, 0)]),
+  new THREE.LineDashedMaterial({ color: COULEURS.etoile, dashSize: 1.2, gapSize: 1, transparent: true, opacity: 0.45, depthWrite: false }));
+scene.add(visee);
+
+// ---------- Nébuleuse du Crabe en toile de fond ----------
+const nebuleuse = S.part("nebuleuse", "Nébuleuse du Crabe (M1)", {
+  ancre: [-70, 52, -62],
+  texte: "Les débris de la supernova vue en 1054 par des astronomes chinois, toujours en expansion. Le pulsar, en son centre, l'illumine de son vent de particules : la lueur bleutée du cœur vient de lui. On l'observe au télescope dans le Taureau, près de l'étoile ζ Tauri : une tache ovale de magnitude 8,4. Elle est ici en toile de fond, pas à l'échelle.",
+  chiffres: "≈ 11 al de diamètre · ≈ 6 500 al de nous · filaments à ≈ 1 500 km/s · pulsar de magnitude 16,5, qui clignote 30 fois par seconde",
+});
+{
+  const r = alea(1054), k = collecteur();
+  const fil = [COULEURS.corail, COULEURS.orange, 0xff5a7a, 0xf6e7b0];
+  for (let i = 0; i < 70; i++) { // filaments : petits arcs sur une coquille ovale
+    let th = Math.acos(2 * r() - 1), az = r() * 2 * Math.PI;
+    const dth = (r() - 0.5) * 0.05, daz = (r() - 0.5) * 0.08, c = fil[Math.floor(r() * fil.length)];
+    for (let j = 0; j < 30; j++) {
+      th += dth; az += daz;
+      const rr = 118 + 10 * r();
+      k.ajoute(rr * 1.15 * Math.sin(th) * Math.cos(az), rr * 0.85 * Math.cos(th), rr * Math.sin(th) * Math.sin(az), c, 2 + 3 * r(), 0.45 + 0.4 * r());
+    }
+  }
+  for (let i = 0; i < 900; i++) { // lueur synchrotron bleutée
+    const v = V(0, 0, 0).randomDirection().multiplyScalar(105 + 15 * r());
+    k.ajoute(v.x * 1.1, v.y * 0.85, v.z, 0x9fb8ff, 6 + 8 * r(), 0.12);
+  }
+  nebuleuse.group.add(k.points(0.8));
+}
+
+// ---------- Paris pour l'échelle ----------
+// Sol au pied de l'étoile (y = −R), centre de l'étoile au-dessus de l'Hôtel de Ville. Est → +X, nord → −Z.
+const LAT0 = 48.8566, LON0 = 2.3522, Y_SOL = -R;
+const geo = (lat, lon, y = Y_SOL + 0.03) => V((lon - LON0) * 73.2, y, -(lat - LAT0) * 111.2);
+const gParis = new THREE.Group(); scene.add(gParis);
+const paris = S.part("paris", "Paris", {
+  parent: gParis, ancre: [-5.6, Y_SOL + 0.4, 6.5],
+  texte: "Posée sur Paris, l'étoile à neutrons déborde largement du boulevard périphérique, qui fait 11 km d'ouest en est. Son sommet culmine à 24 km d'altitude. Pourtant, elle pèse 470 000 fois plus que la Terre entière. C'est une expérience de pensée : une vraie étoile à neutrons broierait notre planète.",
+  chiffres: "périphérique : 35 km de tour, ≈ 11 km × 9 km · Seine en bleu · étoile : 24 km de diamètre",
+});
+{
+  const sol = M.sol(); sol.color.set(0x262c36);
+  S.add(paris, mesh(new THREE.CircleGeometry(46, 96).rotateX(-Math.PI / 2), sol, 0, Y_SOL, 0));
+  const PERI = [[48.878, 2.282], [48.871, 2.275], [48.858, 2.261], [48.848, 2.258], [48.838, 2.257], [48.834, 2.268], [48.832, 2.287],
+    [48.827, 2.305], [48.823, 2.325], [48.819, 2.360], [48.821, 2.369], [48.827, 2.385], [48.830, 2.393], [48.835, 2.405], [48.847, 2.411],
+    [48.864, 2.409], [48.877, 2.407], [48.889, 2.398], [48.897, 2.386], [48.899, 2.359], [48.900, 2.345], [48.898, 2.329], [48.894, 2.313], [48.886, 2.292]];
+  const peri = new THREE.CatmullRomCurve3(PERI.map(([a, b]) => geo(a, b, Y_SOL + 0.06)), true);
+  S.add(paris, mesh(new THREE.TubeGeometry(peri, 200, 0.09, 6, true), M.lumineux(0xe9edf2, 0.85)));
+  const SEINE = [[48.815, 2.405], [48.8205, 2.399], [48.8265, 2.387], [48.837, 2.374], [48.845, 2.364], [48.852, 2.356], [48.856, 2.348],
+    [48.8585, 2.340], [48.861, 2.330], [48.864, 2.320], [48.8635, 2.310], [48.860, 2.296], [48.854, 2.286], [48.846, 2.277], [48.839, 2.268],
+    [48.833, 2.260], [48.828, 2.250], [48.826, 2.238]];
+  const seine = new THREE.CatmullRomCurve3(SEINE.map(([a, b]) => geo(a, b, Y_SOL + 0.04)));
+  S.add(paris, mesh(new THREE.TubeGeometry(seine, 160, 0.11, 6, false), M.eau(0.95)));
+}
+const eiffel = S.part("eiffel", "Tour Eiffel", {
+  parent: gParis, ancre: geo(48.8584, 2.2945, Y_SOL + 0.5).toArray(),
+  texte: "330 m de haut, dessinée ici à sa vraie hauteur : un trait minuscule à côté de l'étoile. À un peu plus de 4 km du centre, sous la courbure de l'étoile, il resterait encore environ 440 m de vide au-dessus de son sommet.",
+  chiffres: "330 m · l'étoile à neutrons est 73 fois plus haute",
+});
+{ const p = geo(48.8584, 2.2945, Y_SOL + 0.165); S.add(eiffel, mesh(new THREE.CylinderGeometry(0.02, 0.09, 0.33, 4), M.alu(), p.x, p.y, p.z)); }
+const everest = S.part("everest", "Everest", {
+  parent: gParis, ancre: [-25, Y_SOL + 9.6, -2],
+  texte: "Le plus haut sommet de la Terre, posé à côté pour comparer. L'étoile à neutrons est presque trois fois plus haute que lui, alors qu'elle contient 1,4 fois la masse du Soleil.",
+  chiffres: "8 849 m · étoile : 24 km",
+});
+S.add(everest, mesh(new THREE.ConeGeometry(5, 8.85, 7), M.neige(), -25, Y_SOL + 8.85 / 2, -2));
+const avions = S.part("avions", "Altitude des avions de ligne", {
+  parent: gParis, ancre: [0, Y_SOL + 11.3, 24],
+  texte: "Les avions de ligne volent vers 11 km d'altitude, moins de la moitié de la hauteur de l'étoile à neutrons. Son sommet serait dans la stratosphère, à 24 km.",
+  chiffres: "croisière : 10 à 12 km · étoile : 24 km",
+});
+{
+  const pts = []; for (let i = 0; i <= 128; i++) { const a = i / 128 * 2 * Math.PI; pts.push(V(24 * Math.cos(a), Y_SOL + 11, 24 * Math.sin(a))); }
+  const l = new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts),
+    new THREE.LineDashedMaterial({ color: 0xe9edf2, dashSize: 1, gapSize: 0.8, transparent: true, opacity: 0.5 }));
+  l.computeLineDistances(); avions.group.add(l);
+  S.add(avions, mesh(new THREE.TorusGeometry(24, 0.6, 4, 96).rotateX(Math.PI / 2), new THREE.MeshBasicMaterial({ visible: false }), 0, Y_SOL + 11, 0));
+}
+
+// ---------- Affichage ----------
+function visibilites() {
+  const st = S.state;
+  fx.group.visible = st.faisceaux;
+  champ.group.visible = st.champ;
+  sphere.visible = !st.coupe;
+  coquille.visible = gCoupe.visible = st.coupe;
+  gParis.visible = st.paris;
+  // sur Paris, l'étoile devient translucide pour laisser voir la ville en dessous
+  const voile = st.paris && !st.coupe;
+  for (const m of [matSurface, coquille.material]) { m.transparent = voile; m.opacity = voile ? 0.45 : 1; m.depthWrite = !voile; m.needsUpdate = true; }
+  nebuleuse.group.visible = exemple?.id === "crabe" && !st.paris;
+  lueur.visible = !st.paris;
+}
+document.querySelector('[data-view="echelle"]').addEventListener("click", () => {
+  if (!S.state.paris) { S.regler("paris", true); visibilites(); }
+});
+
+function maj() {
+  gMag.rotation.z = -alpha;
+  const d = dirTerre();
+  // (la position du groupe d'un élément est réservée à la vue éclatée : on place ses objets)
+  globe.position.copy(d).multiplyScalar(D_TERRE); flashTerre.position.copy(globe.position);
+  terre.ancre.copy(globe.position).add(V(0, 3.2, 0));
+  visee.geometry.setFromPoints([d.clone().multiplyScalar(R + 0.5), d.clone().multiplyScalar(D_TERRE - 2.6)]);
+  visee.computeLineDistances();
+  for (const e of EXEMPLES) document.getElementById("r-" + e.id).setAttribute("aria-pressed", String(e === exemple));
+  champ.chiffres = `le champ tourne avec l'étoile jusqu'au « cylindre de lumière », où il irait à la vitesse de la lumière : ici à ${fmtKm(cylindre())} de l'axe (Crabe : 1 600 km, record : 67 km)`;
+  terre.chiffres = exemple ? `${exemple.court} : ${exemple.dist} · ses éclairs ont voyagé ${exemple.dist.replace(" al", " ans")} pour nous parvenir` : "pulsars connus : plus de 3 000, à des centaines ou des dizaines de milliers d'années-lumière";
+  visibilites();
+  majLegende();
+  sonSale = true;
+  if (["champ", "terre"].includes(S.state.selected)) S.refreshInfo();
+}
+
+// ---------- Encart : signal reçu ----------
+function majLegende() {
+  const [v1, v2] = vus(), n = v1 + v2, r = ralenti();
+  const etat = n === 2 ? "Deux impulsions par tour : les deux faisceaux passent sur la Terre."
+    : n === 1 ? `Une impulsion par tour : un faisceau passe à ${Math.round(Math.min(ecart1(), ecart2()) / DEG)}° de la Terre.`
+    : constant() ? "Aucune impulsion : l'axe magnétique est presque confondu avec l'axe de rotation, le faisceau éclaire la Terre en permanence sans balayer. Le signal est constant."
+    : `Aucune impulsion : les faisceaux passent à ${Math.round(Math.min(ecart1(), ecart2()) / DEG)}° de la Terre. Ce pulsar nous reste invisible.`;
+  const temps = r > 1.05 ? `La vue 3D et le graphe défilent ${nb(arrondi2(r), 0)} fois moins vite que la réalité (les durées affichées restent les vraies) ; le son est en temps réel.` : "La vue 3D, le graphe et le son sont en temps réel.";
+  S.apercu.legende.innerHTML = `<h2>${exemple ? exemple.nom : "Pulsar réglé à la main"}</h2>
+    <p class="spec">${fmtF(f)} · un tour toutes les ${fmtP(f)}</p>
+    <p>${etat} ${temps}</p>${exemple ? `<p>${exemple.note}</p>` : ""}`;
+}
+const bruit = (i) => { let h = Math.imul(i ^ (i >>> 15), 0x2c1b3c6d); h = Math.imul(h ^ (h >>> 12), 0x297a2d39); return ((h ^ (h >>> 15)) >>> 0) / 4294967295 * 2 - 1; };
+function dessinerSignal() {
+  const ap = S.apercu, cv = ap.canvas, W = cv.clientWidth;
+  if (!W) return;
+  const H = Math.round(W * 0.5), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; }
+  const c = cv.getContext("2d");
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const gr = c.createLinearGradient(0, 0, 0, H); gr.addColorStop(0, "#04060c"); gr.addColorStop(1, "#0b1326");
+  c.fillStyle = gr; c.fillRect(0, 0, W, H);
+  const petit = W < 220, fs = petit ? 9 : 11;
+  const x0 = 6, x1 = W - 6, yh = petit ? 18 : 24, yb = H - (petit ? 14 : 20), haut = (yb - yh) * 0.82;
+  // quadrillage léger
+  c.strokeStyle = "rgba(255,255,255,0.07)"; c.lineWidth = 1;
+  for (let i = 1; i < 8; i++) { const x = x0 + (x1 - x0) * i / 8; c.beginPath(); c.moveTo(x, yh - 6); c.lineTo(x, yb); c.stroke(); }
+  c.strokeStyle = "rgba(255,255,255,0.18)"; c.beginPath(); c.moveTo(x0, yb); c.lineTo(x1, yb); c.stroke();
+  // trace : 4 tours de rotation
+  const Wt = 4 / f, N = Math.min(500, Math.round((x1 - x0) * 1.5)), pas = Wt / N, i0 = Math.floor(tReel / pas);
+  c.strokeStyle = "#ffc861"; c.lineWidth = 1.4; c.lineJoin = "round"; c.beginPath();
+  for (let k = 0; k <= N; k++) {
+    const i = i0 - N + k, t = i * pas;
+    const I = intensite(phase - 2 * Math.PI * f * (tReel - t)) + 0.045 * bruit(i);
+    const x = x0 + (x1 - x0) * (t - (tReel - Wt)) / Wt, y = yb - 3 - I * haut;
+    if (k === 0) c.moveTo(x, y); else c.lineTo(x, y);
+  }
+  c.stroke();
+  // repère d'un tour entre les deux derniers passages du faisceau le plus proche de la Terre
+  const [v1, v2] = vus(), cible = PHI_E + (!v1 && v2 ? Math.PI : 0);
+  const dphi = (((phase - cible) % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI);
+  const tb = tReel - dphi / (2 * Math.PI * f), ta = tb - 1 / f;
+  const xa = x0 + (x1 - x0) * (ta - (tReel - Wt)) / Wt, xb = x0 + (x1 - x0) * (tb - (tReel - Wt)) / Wt, yt = yh - 8;
+  c.strokeStyle = "rgba(196,208,224,0.55)"; c.setLineDash([3, 3]);
+  for (const x of [xa, xb]) { c.beginPath(); c.moveTo(x, yt); c.lineTo(x, yb); c.stroke(); }
+  c.setLineDash([]); c.beginPath(); c.moveTo(xa, yt); c.lineTo(xb, yt); c.stroke();
+  c.font = `${fs}px Arial`; c.fillStyle = "#c4d0e0"; c.textAlign = "center"; c.textBaseline = "bottom";
+  const txt = `1 tour = ${fmtP(f)}`, lx = Math.min(Math.max((xa + xb) / 2, x0 + c.measureText(txt).width / 2 + 2), x1 - c.measureText(txt).width / 2 - 2);
+  c.fillStyle = "#0a1120"; c.fillRect(lx - c.measureText(txt).width / 2 - 3, yt - fs - 1, c.measureText(txt).width + 6, fs + 2);
+  c.fillStyle = "#c4d0e0"; c.fillText(txt, lx, yt + 3);
+  c.textBaseline = "alphabetic"; c.fillStyle = "rgba(196,208,224,0.7)";
+  c.textAlign = "left"; c.fillText(petit ? "temps →" : "temps →  (4 tours)", x0, H - 4);
+  c.textAlign = "right"; c.fillText("maintenant", x1, H - 4);
+  if (!v1 && !v2) { c.textAlign = "center"; c.fillStyle = "rgba(196,208,224,0.8)"; c.fillText(constant() ? "signal constant, sans impulsion" : "aucune impulsion", (x0 + x1) / 2, (yh + yb) / 2); }
+}
+
+// ---------- Son des impulsions ----------
+// Le signal radio, rendu audible : un souffle modulé par l'intensité reçue, joué à la vraie fréquence de rotation.
+let ctxA = null, gainA = null, sourceA = null, sonSale = true, dernierSon = 0;
+function audio() {
+  if (ctxA) { if (ctxA.state === "suspended") ctxA.resume(); return; }
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  ctxA = new AC();
+  gainA = ctxA.createGain(); gainA.gain.value = 0.32; gainA.connect(ctxA.destination);
+}
+function arreterSon() { if (sourceA) { try { sourceA.stop(); } catch {} sourceA.disconnect(); sourceA = null; } }
+function lancerSon() {
+  arreterSon();
+  if (!ctxA || !S.state.son || !S.state.anim || document.hidden) return;
+  const sr = ctxA.sampleRate, n = Math.max(16, Math.round(sr / f)), buf = ctxA.createBuffer(1, n, sr), d = buf.getChannelData(0);
+  const r = alea(3);
+  for (let i = 0; i < n; i++) d[i] = (r() * 2 - 1) * (0.85 * Math.min(1, intensite(2 * Math.PI * i / n)) + 0.025);
+  sourceA = ctxA.createBufferSource(); sourceA.buffer = buf; sourceA.loop = true; sourceA.connect(gainA);
+  // en temps réel, le son part au même point du tour que la vue 3D : les clics tombent avec les éclairs
+  const offset = ralenti() < 1.05 ? ((((phase % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)) / (2 * Math.PI)) * n / sr : 0;
+  sourceA.start(0, offset);
+}
+document.addEventListener("visibilitychange", () => { sonSale = true; });
+
+// ---------- Animation ----------
+const vCam = new THREE.Vector3(), vAxe = new THREE.Vector3(), vPole = new THREE.Vector3();
+let animPrec = null;
+S.onFrame(({ time }) => {
+  const dtt = Math.max(0, time - tPrec); tPrec = time;
+  phase += 2 * Math.PI * fAffichee() * dtt;
+  tReel += dtt / ralenti();
+  gRot.rotation.y = phase;
+  sphere.rotation.y = phase;
+  photons.animer(time * 9, 5);
+  // éclat du faisceau vu par la caméra
+  vAxe.set(Math.sin(alpha) * Math.cos(phase), Math.cos(alpha), -Math.sin(alpha) * Math.sin(phase));
+  [1, -1].forEach((s, k) => {
+    vPole.copy(vAxe).multiplyScalar(s * R);
+    vCam.copy(camera.position).sub(vPole).normalize();
+    const gam = Math.acos(Math.max(-1, Math.min(1, vCam.dot(vAxe) * s)));
+    eclats[k].material.opacity = 0.95 * g(gam, 7 * DEG);
+  });
+  // éclair reçu par la Terre
+  const I = Math.min(1, intensite(phase));
+  flashTerre.material.opacity = 0.95 * I;
+  flashTerre.scale.setScalar(5 + 12 * I);
+  visee.material.opacity = 0.35 + 0.6 * I;
+  dessinerSignal();
+  // son : relancé quand le réglage change (au plus 6 fois par seconde pendant un glissé) ou quand l'animation s'arrête
+  if (S.state.anim !== animPrec) { animPrec = S.state.anim; sonSale = true; }
+  if (sonSale && performance.now() - dernierSon > 160) { sonSale = false; dernierSon = performance.now(); lancerSon(); }
+});
+
+S.start();
+maj();
+</script>
+</body>
+</html>

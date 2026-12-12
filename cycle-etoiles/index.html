@@ -100,7 +100,7 @@ const PH = {
     couches: [{ f: 0.3, c: COULEURS.ambre, n: "hydrogène → hélium" }, { f: 0.25, c: COULEURS.orange, n: "hélium → carbone" }, { f: 0.2, c: COULEURS.corail, n: "carbone → néon, oxygène" },
       { f: 0.15, c: COULEURS.rouge, n: "oxygène → silicium" }, { f: 0.1, c: COULEURS.violet, n: "silicium → fer" }, { f: 0.05, c: GRIS, n: "cœur de fer" }] },
   sn: { nom: "Supernova", texte: "Le cœur de fer s'effondre en moins d'une seconde. Le rebond et un flot de neutrinos soufflent l'étoile : pendant des semaines, elle brille comme un milliard de Soleils." },
-  ns: { nom: "Étoile à neutrons", texte: "Il reste un cœur de 1,4 masse solaire écrasé dans une boule de 20 km. Elle tourne très vite et balaie l'espace de deux faisceaux, comme un phare : c'est un pulsar. Autour, les débris de l'explosion forment un rémanent, comme la nébuleuse du Crabe (M1)." },
+  ns: { nom: "Étoile à neutrons", texte: "Il reste un cœur de 1,4 masse solaire écrasé dans une boule de 24 km. Elle tourne très vite et balaie l'espace de deux faisceaux, comme un phare : c'est un pulsar. Autour, les débris de l'explosion forment un rémanent, comme la nébuleuse du Crabe (M1)." },
   tn: { nom: "Trou noir", texte: "Le cœur est trop lourd : rien n'arrête plus l'effondrement, même la lumière ne s'échappe plus. L'explosion peut être faible, voire absente : l'étoile semble disparaître. Exemple : Cygnus X-1, dans le Cygne." },
 };
 
@@ -426,8 +426,8 @@ for (const e of ETOILES) {
 // ---------- Restes stellaires, hors du diagramme ----------
 const ns = S.part("ns", "Étoile à neutrons", {
   ancre: [POS_NS[0], POS_NS[1] + 0.55, 0],
-  texte: "Le cœur effondré d'une étoile massive : 1,4 fois la masse du Soleil dans une boule de 20 km, faite surtout de neutrons. Elle tourne très vite et émet deux faisceaux : si l'un balaie la Terre, on voit un pulsar, comme un phare. Trop petite et presque invisible en lumière visible, elle n'a pas sa place sur le diagramme.",
-  chiffres: "≈ 1,4 M☉ · ≈ 20 km de diamètre · ≈ 1 million de K en surface · pulsar du Crabe (M1) : 30 tours par seconde",
+  texte: "Le cœur effondré d'une étoile massive : 1,4 fois la masse du Soleil dans une boule de 24 km, faite surtout de neutrons. Elle tourne très vite et émet deux faisceaux : si l'un balaie la Terre, on voit un pulsar, comme un phare. Trop petite et presque invisible en lumière visible, elle n'a pas sa place sur le diagramme.",
+  chiffres: "≈ 1,4 M☉ · ≈ 24 km de diamètre · ≈ 1 million de K en surface · pulsar du Crabe (M1) : 30 tours par seconde",
 });
 const pivotNS = new THREE.Group(); pivotNS.position.set(POS_NS[0], POS_NS[1], 0.1); pivotNS.rotation.z = 0.5;
 ns.group.add(pivotNS);
@@ -708,7 +708,7 @@ function legendeEncart(e) {
   const tr = TRAJETS[sim.cle], ph = PH[e.ph];
   let chiffres;
   if (e.ph === "sn") chiffres = `${fmtAge(e.t)} · ≈ 1 milliard de L☉ pendant quelques semaines`;
-  else if (e.ph === "ns") chiffres = `≈ 1,4 M☉ · ≈ 20 km de diamètre · ≈ 1 million de K, rayonne surtout en X`;
+  else if (e.ph === "ns") chiffres = `≈ 1,4 M☉ · ≈ 24 km de diamètre · ≈ 1 million de K, rayonne surtout en X`;
   else if (e.ph === "tn") chiffres = `≈ 10 M☉ · horizon de ≈ 30 km de rayon · aucune lumière propre`;
   else chiffres = `${fmtAge(e.t)} · ${fmtNb(e.T)} K · ${fmtNb(e.L)} L☉ · ${fmtNb(e.R)} R☉`;
   const t = tr.aujourdhui !== undefined && Math.abs(e.t - tr.points[tr.aujourdhui].t) < 5e7 ? " (aujourd'hui)" : "";
