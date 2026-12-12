@@ -1,0 +1,722 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>La matière noire</title>
+<meta name="description" content="Schéma 3D interactif de la matière noire : courbe de rotation de la Voie lactée, halo invisible, amas de Coma (Zwicky, 1933) et amas de la Balle (2006).">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, legende, galaxieSpirale, collecteur, halo, alea, gauss } from "../commun/schema.js";
+
+// ---------- Échelles ----------
+// Galaxie : 1 unité = 5 kpc (16 300 al). Amas de Coma et de la Balle : 1 unité = 100 kpc (326 000 al).
+// Calculs en kpc, millions d'années (Ma) et km/s.
+const KG = 0.2, KA = 0.01;          // unités par kpc (galaxie, amas)
+const G = 4.30091e-6;               // constante de gravitation, en kpc (km/s)² par masse solaire
+const KMS = 1.0227e-3;              // 1 km/s = 1,0227 × 10⁻³ kpc par million d'années
+const AL = 3261.6;                  // années-lumière par kpc
+const LILAS = 0xa58ce8;             // matière noire : le lilas de lentille-gravitationnelle, plus saturé (lignes et points fins)
+const DEG = Math.PI / 180;
+
+// ---------- Mise en forme ----------
+const nb = (x, d = 0) => x.toLocaleString("fr-FR", { maximumFractionDigits: d });
+const r5 = (v) => Math.round(v / 5) * 5;
+const duree = (ma) => (ma < 995 ? `${nb(r5(ma))} millions d'années`
+  : `${nb(ma / 1000, 1)} milliard${ma >= 1950 ? "s" : ""} d'années`);
+
+// =====================================================================
+// Modèle de masse de la Voie lactée
+// Matière visible d'après McMillan (2017) : bulbe, disques mince et épais, gaz.
+// Halo NFW ajusté sur les mesures d'Eilers et al. (2019) entre 6 et 25 kpc :
+// 231 km/s au Soleil, 203 km/s à 25 kpc ; M200 ≈ 8 × 10¹¹ M☉, R200 ≈ 200 kpc.
+// =====================================================================
+// fonctions de Bessel modifiées multipliées par e^∓x (Abramowitz et Stegun 9.8), pour le disque exponentiel
+function I0s(x) { if (x <= 3.75) { const t = (x / 3.75) ** 2; return (1 + t * (3.5156229 + t * (3.0899424 + t * (1.2067492 + t * (0.2659732 + t * (0.0360768 + t * 0.0045813)))))) * Math.exp(-x); } const t = 3.75 / x; return (0.39894228 + t * (0.01328592 + t * (0.00225319 + t * (-0.00157565 + t * (0.00916281 + t * (-0.02057706 + t * (0.02635537 + t * (-0.01647633 + t * 0.00392377)))))))) / Math.sqrt(x); }
+function I1s(x) { if (x <= 3.75) { const t = (x / 3.75) ** 2; return x * (0.5 + t * (0.87890594 + t * (0.51498869 + t * (0.15084934 + t * (0.02658733 + t * (0.00301532 + t * 0.00032411)))))) * Math.exp(-x); } const t = 3.75 / x; return (0.39894228 + t * (-0.03988024 + t * (-0.00362018 + t * (0.00163801 + t * (-0.01031555 + t * (0.02282967 + t * (-0.02895312 + t * (0.01787654 - t * 0.00420059)))))))) / Math.sqrt(x); }
+function K0s(x) { if (x <= 2) { const u = x * x / 4; return (-Math.log(x / 2) * I0s(x) * Math.exp(x) + (-0.57721566 + u * (0.4227842 + u * (0.23069756 + u * (0.0348859 + u * (0.00262698 + u * (0.0001075 + u * 0.0000074))))))) * Math.exp(x); } const w = 2 / x; return (1.25331414 + w * (-0.07832358 + w * (0.02189568 + w * (-0.01062446 + w * (0.00587872 + w * (-0.0025154 + w * 0.00053208)))))) / Math.sqrt(x); }
+function K1s(x) { if (x <= 2) { const u = x * x / 4; return ((x * Math.log(x / 2) * I1s(x) * Math.exp(x) + 1 + u * (0.15443144 + u * (-0.67278579 + u * (-0.18156897 + u * (-0.01919402 + u * (-0.00110404 - u * 0.00004686)))))) / x) * Math.exp(x); } const w = 2 / x; return (1.25331414 + w * (0.23498619 + w * (-0.0365562 + w * (0.01504268 + w * (-0.00780353 + w * (0.00325614 - w * 0.00068245)))))) / Math.sqrt(x); }
+// v² (km/s)² d'un disque exponentiel mince (Freeman 1970), d'un bulbe de Hernquist et d'un halo NFW
+function v2Disque(Mt, Rd, R) {
+  if (R > 40 * Rd) return G * Mt / R;
+  const y = R / (2 * Rd);
+  return 2 * G * Mt / Rd * y * y * (I0s(y) * K0s(y) - I1s(y) * K1s(y));
+}
+const v2Bulbe = (Mt, a, R) => G * Mt * R / ((R + a) ** 2);
+const mNFW = (x) => Math.log(1 + x) - x / (1 + x);
+const v2NFW = (rho, rs, R) => G * 4 * Math.PI * rho * rs ** 3 * mNFW(R / rs) / R;
+const VL = { bulbe: [9.2e9, 0.5], mince: [3.52e10, 2.5], epais: [1.05e10, 3.02], gaz: [1.2e10, 7], halo: [1.109e7, 15] };
+const M_VIS = 9.2e9 + 3.52e10 + 1.05e10 + 1.2e10;   // ≈ 6,7 × 10¹⁰ M☉
+const v2b = (R) => v2Bulbe(...VL.bulbe, R) + v2Disque(...VL.mince, R) + v2Disque(...VL.epais, R) + v2Disque(...VL.gaz, R);
+const v2h = (R) => v2NFW(...VL.halo, R);
+const vVis = (R) => Math.sqrt(v2b(Math.max(R, 1e-3)));            // vitesse prévue, matière visible seule
+const vTot = (R) => Math.sqrt(v2b(Math.max(R, 1e-3)) + v2h(Math.max(R, 1e-3))); // avec le halo
+// accélération de la matière visible dans le plan (kpc/Ma²), tabulée : g = v²/R est exact dans le plan d'un disque
+const TAB_PAS = 0.05, TAB_MAX = 80;
+const TAB = new Float64Array(Math.round(TAB_MAX / TAB_PAS) + 2);
+for (let i = 1; i < TAB.length; i++) TAB[i] = v2b(i * TAB_PAS) / (i * TAB_PAS) * KMS * KMS;
+TAB[0] = TAB[1];
+function accVis(R) {
+  if (R >= TAB_MAX) return G * M_VIS / (R * R) * KMS * KMS;
+  const f = R / TAB_PAS, i = Math.floor(f);
+  return TAB[i] + (TAB[i + 1] - TAB[i]) * (f - i);
+}
+const R_SOL = 8.2;                  // kpc (26 700 al)
+const vMes = (R) => 229 - 1.7 * (R - 8.122); // vitesses mesurées entre 5 et 25 kpc (ajustement d'Eilers et al., 2019)
+const R_MAX = 100000 / AL;          // bout du graphe : 100 000 al = 30,7 kpc
+const OMP = 25 * KMS;               // vitesse de rotation des bras (onde de densité), 25 km/s/kpc, en rad/Ma
+
+// ---------- Amas de Coma : profil NFW, M200 = 10¹⁵ M☉, c = 5, R200 ≈ 2 060 kpc ----------
+const C_M200 = 1e15, C_C = 5, C_R200 = 2062, C_RS = C_R200 / C_C;
+const F_VIS = 0.15;                 // part visible de la masse : ≈ 13 % de gaz chaud + ≈ 2 % d'étoiles
+const C_K = G * C_M200 / mNFW(C_C);
+const accComa = (r, f) => f * C_K * mNFW(r / C_RS) / (r * r) * KMS * KMS;
+const vcComa = (r) => Math.sqrt(C_K * mNFW(r / C_RS) / r);
+const vescComa = (r) => Math.sqrt(2 * C_K * Math.log(1 + r / C_RS) / r);
+
+// ---------- Commandes ----------
+const VITESSES = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000];   // millions d'années par seconde
+const VIT_DEPART = { galaxie: 4, coma: 7, balle: 5 };
+const fmtEpoque = (v) => { const e = r5(v); return e === 0 ? "aujourd'hui" : e < 0 ? `il y a ${nb(-e)} Ma` : `dans ${nb(e)} Ma`; };
+let scene = "galaxie";
+let epoque = 0, maintien = 0;       // amas de la Balle : époque en Ma (0 = aujourd'hui), pause sur « aujourd'hui »
+
+const SCENES = {
+  galaxie: { sousTitre: "Exemple : la Voie lactée · Soleil à 26 700 al, 230 km/s",
+    vues: { iso: "3/4", dessus: "De dessus", tranche: "Par la tranche", courbe: "Courbe" } },
+  coma: { sousTitre: "Exemple : amas de Coma, dans la Chevelure de Bérénice · 320 millions d'al",
+    vues: { iso: "3/4", dessus: "Vu de la Terre", tranche: "De côté" } },
+  balle: { sousTitre: "Exemple : amas de la Balle (1E 0657-56), dans la Carène · 3,8 milliards d'al",
+    vues: { iso: "3/4", dessus: "Vu de la Terre", tranche: "Vu de dessus" } },
+};
+const VUES = {
+  galaxie: {
+    iso: { pos: [5.0, 6.4, 13.2], cible: [1.6, 0.5, 0] },
+    dessus: { pos: [0, 12.5, 0.35], cible: [0, 0, 0] },
+    tranche: { pos: [-17, 3.5, 60], cible: [0, 0, 0] },
+    courbe: { pos: [2.4, 1.4, 9.6], cible: [2.4, 1.0, 0] },
+  },
+  coma: {
+    iso: { pos: [18, 13, 27], cible: [0, 0, 0] },
+    dessus: { pos: [0, 0, 38], cible: [0, 0, 0] },
+    tranche: { pos: [38, 3, 0.5], cible: [0, 0, 0] },
+  },
+  balle: {
+    iso: { pos: [9.6, 7.2, 20.5], cible: [2.4, 0, 0] },
+    dessus: { pos: [2.4, 0, 24], cible: [2.4, 0, 0] },
+    tranche: { pos: [2.4, 24, 1.2], cible: [2.4, 0, 0] },
+  },
+};
+// sur téléphone (écran en hauteur), on recule encore la caméra : le graphe et les amas sont plus larges que hauts
+const vue = (id) => {
+  const v = VUES[scene][id] || VUES[scene].iso;
+  if (innerWidth >= 760 || id === "tranche") return v;
+  const k = scene === "galaxie" ? 1.7 : 1.3;
+  return { pos: v.pos.map((p, i) => v.cible[i] + (p - v.cible[i]) * k), cible: v.cible };
+};
+
+const S = createSchema({
+  surtitre: "Support de formation · Gravitation",
+  titre: "La matière noire",
+  sousTitre: SCENES.galaxie.sousTitre,
+  distanceMin: 2, distanceMax: 100,
+  commandes: [
+    { type: "liste", id: "indice", label: "Indice", valeur: "galaxie", onChange: changerScene, options: [
+      { valeur: "galaxie", label: "Rotation des galaxies (1970)" },
+      { valeur: "coma", label: "Amas de Coma (1933)" },
+      { valeur: "balle", label: "Amas de la Balle (2006)" },
+    ] },
+    { type: "curseur", id: "vitesse", label: "Vitesse du temps", min: 0, max: VITESSES.length - 1, pas: 1, valeur: VIT_DEPART.galaxie,
+      format: (i) => `${nb(VITESSES[i])} Ma/s` },
+    { type: "curseur", id: "epoque", label: "Époque", min: -450, max: 150, pas: 1, valeur: 0, retour: "Aujourd'hui",
+      format: fmtEpoque, onInput: (v) => { epoque = v; maintien = 0; } },
+    { type: "raccourcis", id: "simu", label: "Simulation", boutons: [{ id: "recommencer", label: "Recommencer", onClick: () => recommencer() }] },
+    { type: "bascule", id: "halo", label: "Matière noire", actif: true, onChange: basculerHalo },
+    { type: "bascule", id: "prevue", label: "Courbe prévue", actif: true },
+    { type: "bascule", id: "observee", label: "Courbe observée", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => vue("iso").pos, cible: () => vue("iso").cible },
+    { id: "dessus", label: "De dessus", pos: () => vue("dessus").pos, cible: () => vue("dessus").cible },
+    { id: "tranche", label: "Par la tranche", pos: () => vue("tranche").pos, cible: () => vue("tranche").cible, exacte: true },
+    { id: "courbe", label: "Courbe", pos: () => vue("courbe").pos, cible: () => vue("courbe").cible },
+  ],
+  intro: () => (scene === "galaxie" ? introGalaxie() : scene === "coma" ? introComa() : introBalle()),
+});
+
+function introGalaxie() {
+  return `
+    <div class="eyebrow">Les étoiles tournent trop vite</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Chaque étoile tourne autour du centre de la Galaxie, retenue par toute la masse située à l'intérieur de son orbite." },
+      { couleur: COULEURS.corail, texte: "Si cette masse n'était faite que des étoiles et du gaz visibles, les étoiles du bord tourneraient bien plus lentement, comme Neptune autour du Soleil (5 km/s, contre 30 pour la Terre) : c'est la courbe prévue." },
+      { couleur: COULEURS.ambre, texte: `Les mesures disent autre chose : ≈ 230 km/s au Soleil, et encore ≈ ${r5(vMes(25))} km/s à 80 000 années-lumière du centre.` },
+      { couleur: LILAS, texte: "Pour retenir des étoiles aussi rapides, il faut une masse invisible, une dizaine de fois plus grande que la masse visible, répartie dans un halo qui déborde largement du disque." },
+    ])}
+    <p>Retirez la matière noire et lancez le temps : la matière visible ne retient plus les étoiles du bord, et la galaxie se disperse. La vitesse du temps est en millions d'années (Ma) par seconde. Pour la règle « plus loin, plus lent », voir les <a class="voir" href="../kepler/">lois de Kepler</a>.</p>
+    <p class="spec">Vera Rubin et Kent Ford l'ont mesuré en 1970 sur la galaxie d'Andromède, puis sur des dizaines d'autres : partout, la vitesse reste presque constante jusqu'au bord. Personne ne sait encore de quoi est faite cette matière noire.</p>`;
+}
+function introComa() {
+  return `
+    <div class="eyebrow">Un amas trop agité</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "En 1933, Fritz Zwicky mesure par l'effet Doppler la vitesse de quelques galaxies de l'amas de Coma." },
+      { couleur: COULEURS.ambre, texte: "Elles se déplacent les unes par rapport aux autres à environ 1 000 km/s." },
+      { couleur: COULEURS.corail, texte: "Les galaxies visibles ne pèsent pas assez pour retenir des vitesses pareilles : l'amas devrait se disperser en quelques milliards d'années." },
+      { couleur: LILAS, texte: "Zwicky en conclut que l'amas contient une grande quantité de « matière sombre » (dunkle Materie), invisible." },
+    ])}
+    <p>Retirez la matière noire et lancez le temps : les galaxies s'échappent et le gaz chaud se dilue. Ce gaz, découvert en rayons X dans les années 1970, ne suffit pas non plus : il ne fait que 13 % environ de la masse de l'amas.</p>
+    <p class="spec">Zwicky estimait qu'il fallait une densité 400 fois plus grande que celle de la matière visible. Avec la vraie distance de l'amas, ce facteur tombe à une cinquantaine, mais la conclusion reste la même.</p>`;
+}
+function introBalle() {
+  return `
+    <div class="eyebrow">La masse n'est pas là où est le gaz</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Deux amas de galaxies sont entrés en collision : le plus petit, « la Balle », a traversé le plus gros il y a 100 à 200 millions d'années." },
+      { couleur: COULEURS.corail, texte: "Leur gaz chaud, qui contient l'essentiel de la matière ordinaire, s'est freiné en se heurtant et il est resté au milieu (rayons X, télescope Chandra)." },
+      { couleur: COULEURS.ambre, texte: "Les galaxies, trop espacées pour se heurter, ont continué leur route." },
+      { couleur: LILAS, texte: "L'effet de lentille gravitationnelle montre où est la masse : autour des galaxies, pas dans le gaz. Ce qui la porte est invisible et a traversé la collision sans se freiner." },
+    ])}
+    <p>Faites glisser l'époque, ou laissez le temps défiler, pour revoir la collision. Retirez la matière noire : la masse devrait alors se trouver dans le gaz, au milieu. La méthode de mesure est expliquée dans <a class="voir" href="../lentille-gravitationnelle/">la lentille gravitationnelle</a>.</p>
+    <p class="spec">En 2006, Douglas Clowe et son équipe ont mesuré ce décalage avec une certitude de 8 sigma : pratiquement aucune chance d'être dû au hasard. Les théories qui modifient la gravité sans ajouter de matière invisible l'expliquent mal.</p>`;
+}
+
+// ---------- Petits outils de dessin ----------
+/** Flèche lumineuse (tige + pointe) : poser(origine, vecteur, visible). */
+function fleche(parent, couleur, r = 0.011) {
+  const g = new THREE.Group(), mat = M.lumineux(couleur);
+  const tige = mesh(new THREE.CylinderGeometry(r, r, 1, 8).translate(0, 0.5, 0), mat);
+  const tete = mesh(new THREE.ConeGeometry(r * 3.4, 1, 14).translate(0, 0.5, 0), mat);
+  g.add(tige, tete); parent.add(g);
+  const Y = new THREE.Vector3(0, 1, 0), d = new THREE.Vector3();
+  return {
+    g,
+    poser(o, v, visible = true) {
+      const L = v.length();
+      g.visible = visible && L > 1e-4;
+      if (!g.visible) return;
+      g.position.copy(o);
+      g.quaternion.setFromUnitVectors(Y, d.copy(v).divideScalar(L));
+      const h = Math.min(r * 10, L * 0.45);
+      tige.scale.set(1, L - h, 1); tete.position.y = L - h; tete.scale.set(1, h, 1);
+    },
+  };
+}
+/** Nuage de points tiré d'un profil NFW (halo de matière noire), de rayon d'échelle rs et coupé à rmax (kpc). */
+function nuageNFW({ graine, n, rs, rmax, unite, couleur = LILAS, taille = [1.2, 2.2], opacite = 0.55 }) {
+  const r = alea(graine), k = collecteur(), mc = mNFW(rmax / rs);
+  for (let i = 0; i < n; i++) {
+    const cible = r() * mc; let a = 0, b = rmax / rs;
+    for (let j = 0; j < 36; j++) { const c = (a + b) / 2; if (mNFW(c) < cible) a = c; else b = c; }
+    const R = a * rs * unite, u = r() * 2 - 1, ph = r() * 2 * Math.PI, s = Math.sqrt(1 - u * u);
+    k.ajoute(R * s * Math.cos(ph), R * u, R * s * Math.sin(ph), couleur, taille[0] + r() * (taille[1] - taille[0]), 0.45 + 0.55 * r());
+  }
+  return k.points(opacite);
+}
+/** Lignes de niveau d'une carte de masse (ellipses dans le plan du ciel XY). */
+function contours(rayons, sx, couleur, opacite = 0.5) {
+  const g = new THREE.Group();
+  for (const [i, R] of rayons.entries()) {
+    const pts = new THREE.EllipseCurve(0, 0, R * sx, R).getPoints(96).map((p) => new THREE.Vector3(p.x, p.y, 0));
+    g.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: opacite * (1 - i * 0.16), depthWrite: false })));
+  }
+  return g;
+}
+const lignes = (pts, couleur, opacite) => new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts),
+  new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: opacite, depthWrite: false }));
+const courbe = (f, couleur, opacite = 0.95) => {
+  const pts = [];
+  for (let R = 0.2; R <= R_MAX + 1e-6; R += 0.1) pts.push(new THREE.Vector3(R * KG, f(R) * VY, 0));
+  return new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color: couleur, transparent: true, opacity: opacite, depthWrite: false }));
+};
+// point d'ancrage d'une étiquette au-dessus du centre de l'écran (reste visible quelle que soit la vue)
+const _haut = new THREE.Vector3();
+const ancreEcran = (k) => () => {
+  _haut.set(0, 1, 0).applyQuaternion(S.camera.quaternion);
+  return S.controls.target.clone().addScaledVector(_haut, k * S.camera.position.distanceTo(S.controls.target));
+};
+const etiqVisible = (sc, f = () => true) => () => scene === sc && f();
+
+// =====================================================================
+// 1. La galaxie qui tourne trop vite
+// =====================================================================
+const gGal = new THREE.Group(); S.scene.add(gGal);
+const VY = 0.008;                   // graphe : unités par km/s (300 km/s = 2,4 unités)
+const AV = 0.0024;                  // flèches : unités par km/s (230 km/s = 0,55 unité)
+
+const disque = S.part("disque", "Disque visible", { parent: gGal, ancre: [-1.7, 0.1, 2.1],
+  texte: "Les étoiles, le gaz et les poussières que l'on voit : un disque de 100 000 années-lumière, avec un bulbe au centre et des bras spiraux. En additionnant leurs masses, on calcule à quelle vitesse chaque étoile devrait tourner : c'est la courbe prévue. Les bras sont des ondes de densité qui tournent d'un bloc, plus lentement que les étoiles du centre : celles-ci les traversent.",
+  chiffres: "Étoiles ≈ 55 milliards de masses solaires · gaz ≈ 12 milliards · total visible ≈ 67 milliards de masses solaires (modèle de McMillan, 2017)" });
+// même galaxie que dans echelles-univers/ et systeme-solaire-mouvement/ : tirée dans son unité d'origine (1 000 al),
+// pour garder des bras bien dessinés, puis ramenée à l'échelle de ce schéma (1 unité = 5 kpc)
+const nuage = galaxieSpirale({ graine: 41, n: 26000, rayon: 52, rd: 11, r0: 13, pas: 13, ep: 0.35, bulbe: 0.1, rb: 2.4, barre: 0.07, lb: 13, angleBarre: 153, fracBras: 0.62,
+  bras: [{ th0: 153, poids: 1 }, { th0: -27, poids: 1 }, { th0: 63, poids: 0.45 }, { th0: -117, poids: 0.45 }] });
+{ const a = nuage.geometry.attributes.position.array, k = 1000 / AL * KG; for (let i = 0; i < a.length; i++) a[i] *= k; }
+// disque externe ténu (étoiles et gaz du bord), jusqu'à 28 kpc
+const bord = (() => {
+  const r = alea(97), k = collecteur();
+  for (let i = 0; i < 1800; i++) {
+    const R = (15 + 13 * Math.sqrt(r())) * KG, th = r() * 2 * Math.PI;
+    k.ajoute(R * Math.cos(th), gauss(r) * 0.03, -R * Math.sin(th), 0x9aa8c8, 1 + r() * 0.9, 0.35 + 0.35 * r());
+  }
+  return k.points(0.8);
+})();
+nuage.material.uniforms.opacite.value = 0.65; // moins saturé : les bras restent visibles
+disque.group.add(nuage, bord);
+// volume invisible, très mince, qui rend le disque cliquable
+S.add(disque, new THREE.Mesh(new THREE.CylinderGeometry(3.3, 3.3, 0.02, 64), new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false })));
+
+const centre = S.part("centre", "Bulbe et centre", { parent: gGal, ancre: [0, 0.32, 0],
+  texte: "Au centre, un bulbe allongé en barre rassemble de vieilles étoiles autour du trou noir Sagittarius A*. Sa masse retient les étoiles proches, qui tournent vite. Mais plus loin, la matière visible s'épuise : sans autre masse, les vitesses devraient baisser.",
+  chiffres: "Bulbe ≈ 9 milliards de masses solaires · Sagittarius A* : 4,3 millions de masses solaires, à peine 1/15 000 de la masse visible" });
+S.add(centre, mesh(new THREE.SphereGeometry(0.045, 20, 10), M.lumineux(0xffe2b0)));
+centre.group.add(halo(0xffd9a0, 0.7));
+
+// ----- étoiles témoins (le Soleil est la quatrième) -----
+const RT = [2, 4, 6, R_SOL, 10, 12, 14, 16, 18, 20, 22, 25];
+const I_SOL = 3, I_BORD = 9;
+const temoinsPart = S.part("temoins", "Étoiles témoins", { parent: gGal, etiquette: false,
+  texte: "On mesure leur vitesse par l'effet Doppler : la lumière d'une étoile ou d'un nuage de gaz qui s'éloigne est décalée vers le rouge, vers le bleu s'il s'approche. Plus loin que les étoiles, la raie à 21 cm de l'hydrogène permet de suivre le gaz jusqu'au bord. Les flèches ambre donnent les vitesses réelles, les flèches corail celles que la matière visible pourrait retenir.",
+  chiffres: [6, R_SOL, 15, 25].map((R) => `à ${nb(Math.round(R * AL / 1000) * 1000)} al : ${r5(vMes(R))} km/s mesurés, ${r5(vVis(R))} prévus`).join(" · ") });
+const solPart = S.part("soleil", "Soleil", { parent: gGal, etiquette: false,
+  texte: `Le Soleil fait le tour de la Galaxie à ≈ 230 km/s, en ≈ 220 millions d'années. La matière visible située à l'intérieur de son orbite ne suffirait qu'à ≈ ${r5(vVis(R_SOL))} km/s. Il faut donc déjà de la matière noire ici, mais l'écart devient bien plus net vers le bord.`,
+  chiffres: `À 26 700 al (8,2 kpc) du centre · mesuré : 229,6 km/s (Gaia DR3, 2025) · ≈ ${nb(Math.round(vTot(R_SOL) ** 2 * R_SOL / G / 1e10) * 10)} milliards de masses solaires à l'intérieur de son orbite` });
+const temoins = RT.map((R, i) => {
+  const sol = i === I_SOL, part = sol ? solPart : temoinsPart;
+  const t = { R0: R, th0: (180 + i * 137.508) * DEG, x: 0, y: 0, vx: 0, vy: 0, p3: new THREE.Vector3() };
+  t.sprite = halo(sol ? 0xffe9a0 : 0xf3f0ff, sol ? 0.24 : 0.15); part.group.add(t.sprite);
+  t.boule = S.add(part, mesh(new THREE.SphereGeometry(sol ? 0.03 : 0.022, 12, 8), M.lumineux(sol ? 0xffe9a0 : 0xffffff)));
+  t.fl = fleche(gGal, COULEURS.ambre);
+  t.flPrev = fleche(gGal, COULEURS.corail, 0.008);
+  return t;
+});
+S.label("Soleil", () => temoins[I_SOL].p3, { partId: "soleil", visible: etiqVisible("galaxie", () => !deLoin()) });
+S.label("Étoiles témoins", () => temoins[I_BORD].p3, { partId: "temoins", visible: etiqVisible("galaxie", () => !deLoin()) });
+
+// ----- halo de matière noire (dessiné ; invisible en réalité) -----
+const haloPart = S.part("halo", "Halo de matière noire", { parent: gGal, etiquette: false,
+  texte: "Une masse invisible, qui n'émet ni n'absorbe aucune lumière et ne se manifeste que par sa gravité. Elle entoure la Galaxie d'un halo à peu près sphérique, une dizaine de fois plus large et plus massif que le disque visible. Sa densité baisse lentement vers l'extérieur : la masse qu'il renferme augmente avec la distance, ce qui garde les vitesses presque constantes. Il est dessiné ici en points lilas ; en réalité, personne ne l'a jamais vu.",
+  chiffres: "≈ 800 milliards de masses solaires (estimations : 500 à 1 500 milliards) · rayon ≈ 200 kpc, soit 650 000 al · au Soleil, ≈ 0,3 GeV/cm³ : la masse d'un proton tous les 3 cm³",
+  extra: () => `
+    <p class="spec">Ce qu'on sait : à l'échelle de l'Univers, il y a 5,4 fois plus de matière noire que de matière ordinaire, soit 84 % de la matière (satellite Planck, 2018).</p>
+    <p>Ce qu'on ignore : sa nature. Ce ne sont ni des nuages de gaz froid, ni des étoiles éteintes, ni assez de trous noirs. La piste principale : des particules encore inconnues (WIMP, axions), que des détecteurs souterrains cherchent, sans succès pour l'instant. Une autre idée, la gravité modifiée (MOND, Mordehai Milgrom, 1983), change la loi de la gravitation quand l'accélération est très faible : elle explique bien la rotation des galaxies, mais mal les amas et la Balle.</p>` });
+haloPart.group.add(nuageNFW({ graine: 13, n: 9000, rs: VL.halo[1], rmax: 200, unite: KG, taille: [1.6, 2.8], opacite: 0.75 }));
+{ const h = halo(LILAS, 24); h.material.opacity = 0.2; haloPart.group.add(h); }
+S.label("Halo de matière noire", ancreEcran(0.27), { partId: "halo", visible: etiqVisible("galaxie", () => S.state.halo) });
+
+// ----- graphe vitesse-distance, dressé sur un rayon de la Galaxie (axe +X) -----
+const graphePart = S.part("courbe", "Courbe de rotation", { parent: gGal, etiquette: false,
+  texte: "Le graphe est posé sur un rayon de la Galaxie : la distance au centre se lit le long du disque, la vitesse en hauteur. La courbe corail est la vitesse prévue avec la seule matière visible : elle monte puis redescend, comme les vitesses des planètes. Les points ambre sont les mesures : la vitesse reste presque constante. La courbe lilas ajoute le halo de matière noire et passe par les mesures.",
+  chiffres: "Mesures : ajustement d'Eilers et al. (2019) sur des étoiles géantes (Gaia, APOGEE), 229 km/s au Soleil, −1,7 km/s par kpc · au-delà de 20 kpc, des analyses récentes de Gaia trouvent une baisse un peu plus forte, encore discutée" });
+const XG = R_MAX * KG, HG = 300 * VY;
+// surface invisible qui rend le graphe cliquable (un fond teinté griserait le bulbe vu au travers)
+S.add(graphePart, mesh(new THREE.PlaneGeometry(XG, HG), new THREE.MeshBasicMaterial({ colorWrite: false, depthWrite: false, side: THREE.DoubleSide }), XG / 2, HG / 2, 0));
+{
+  const grille = [], axes = [];
+  for (let v = 50; v <= 300; v += 50) grille.push(new THREE.Vector3(0, v * VY, 0), new THREE.Vector3(XG, v * VY, 0));
+  for (let a = 20000; a <= 100000; a += 20000) grille.push(new THREE.Vector3(a / AL * KG, 0, 0), new THREE.Vector3(a / AL * KG, HG, 0));
+  axes.push(new THREE.Vector3(0, 0, 0), new THREE.Vector3(XG, 0, 0), new THREE.Vector3(0, 0, 0), new THREE.Vector3(0, HG, 0));
+  graphePart.group.add(lignes(grille, 0xffffff, 0.12), lignes(axes, 0xffffff, 0.5));
+}
+const lignePrevue = courbe(vVis, COULEURS.corail);
+const ligneHalo = courbe(vTot, LILAS);
+graphePart.group.add(lignePrevue, ligneHalo);
+const mesures = (() => {
+  const k = collecteur();
+  for (let R = 5; R <= 25; R += 1) k.ajoute(R * KG, vMes(R) * VY, 0.01, COULEURS.ambre, 10);
+  return k.points(1);
+})();
+graphePart.group.add(mesures);
+// points des étoiles témoins sur le graphe (bougent avec elles quand la galaxie se disperse)
+const pointsTem = (() => {
+  const k = collecteur();
+  for (const [i] of RT.entries()) k.ajoute(0, 0, 0, i === I_SOL ? 0xffe9a0 : 0xffffff, i === I_SOL ? 11 : 7);
+  return k.points(1);
+})();
+graphePart.group.add(pointsTem);
+const faceGraphe = () => {
+  const d = S.camera.position.clone().sub(S.controls.target).normalize();
+  return Math.abs(d.z) > 0.35;
+};
+// de loin (vue par la tranche), les petites étiquettes de la galaxie se chevaucheraient : on les masque
+const deLoin = () => S.camera.position.distanceTo(S.controls.target) > 30;
+const grapheLisible = () => scene === "galaxie" && graphePart.group.visible && faceGraphe() && !deLoin();
+for (const v of [100, 200, 300]) S.label(`${v} km/s`, () => new THREE.Vector3(-0.05, v * VY, 0), { visible: grapheLisible });
+for (let a = 20000; a <= 100000; a += 20000) S.label(`${nb(a)} al`, () => new THREE.Vector3(a / AL * KG, -0.02, 0), { visible: grapheLisible });
+S.label("Prévue : matière visible seule", () => new THREE.Vector3(22 * KG, vVis(22) * VY - 0.05, 0), { visible: () => grapheLisible() && S.state.prevue });
+S.label("Mesures", () => new THREE.Vector3(16 * KG, vMes(16) * VY + 0.12, 0), { lumiere: true, visible: () => grapheLisible() && S.state.observee });
+S.label("Avec le halo", () => new THREE.Vector3(XG - 0.3, vTot(R_MAX - 1.5) * VY + 0.05, 0), { visible: () => grapheLisible() && S.state.halo && !S.state.observee });
+S.label("Courbe de rotation", () => new THREE.Vector3(XG * 0.55, HG + 0.08, 0), { partId: "courbe", visible: () => scene === "galaxie" && graphePart.group.visible && !deLoin() });
+for (const p of [disque, centre]) { const v = p.etiquette.visible; p.etiquette.visible = () => v() && !deLoin(); }
+
+// ----- simulation : rotation réelle, ou dispersion sans matière noire -----
+const nuages = [nuage, bord].map((p) => ({ p, base: p.geometry.attributes.position.array.slice(), X: null, V: null }));
+const simG = { mode: "intact", t: 0, tOff: 0 };
+const temX = new Float64Array(RT.length * 2), temV = new Float64Array(RT.length * 2);
+function etatIntact(t) {
+  for (const [i, T] of temoins.entries()) {
+    const v = vTot(T.R0) * KMS, th = T.th0 - v / T.R0 * t;     // rotation dans le sens des aiguilles d'une montre, vue du nord
+    temX[2 * i] = T.R0 * Math.cos(th); temX[2 * i + 1] = T.R0 * Math.sin(th);
+    temV[2 * i] = v * Math.sin(th); temV[2 * i + 1] = -v * Math.cos(th);
+  }
+}
+function remettreGalaxie() {
+  simG.mode = "intact";
+  for (const c of nuages) { c.p.geometry.attributes.position.array.set(c.base); c.p.geometry.attributes.position.needsUpdate = true; c.X = c.V = null; }
+}
+function disperserGalaxie() {
+  // on part de l'état du moment : chaque étoile garde sa vitesse réelle, mais seule la matière visible l'attire
+  simG.mode = "disperse"; simG.tOff = simG.t;
+  const A = -OMP * simG.t, ca = Math.cos(A), sa = Math.sin(A);
+  for (const c of nuages) {
+    const b = c.base, n = b.length / 3;
+    c.X = new Float64Array(2 * n); c.V = new Float64Array(2 * n);
+    for (let i = 0; i < n; i++) {
+      const x = (b[3 * i] * ca + b[3 * i + 2] * sa) / KG, y = -(-b[3 * i] * sa + b[3 * i + 2] * ca) / KG;
+      const R = Math.max(Math.hypot(x, y), 0.02), v = vTot(R) * KMS;
+      c.X[2 * i] = x; c.X[2 * i + 1] = y; c.V[2 * i] = v * y / R; c.V[2 * i + 1] = -v * x / R;
+    }
+    c.p.rotation.y = 0;
+  }
+  etatIntact(simG.t);
+}
+function pasLeapfrog(X, V, h) {
+  for (let i = 0, n = X.length / 2; i < n; i++) {
+    let x = X[2 * i], y = X[2 * i + 1], R = Math.hypot(x, y);
+    if (R > 3000) continue;
+    let a = accVis(R) / Math.max(R, 0.02);
+    let vx = V[2 * i] - a * x * h / 2, vy = V[2 * i + 1] - a * y * h / 2;
+    x += vx * h; y += vy * h; R = Math.hypot(x, y);
+    a = accVis(R) / Math.max(R, 0.02);
+    V[2 * i] = vx - a * x * h / 2; V[2 * i + 1] = vy - a * y * h / 2;
+    X[2 * i] = x; X[2 * i + 1] = y;
+  }
+}
+function majGalaxie(dMa) {
+  const haloOn = S.state.halo;
+  if (simG.mode === "intact") {
+    simG.t += dMa;
+    for (const c of nuages) c.p.rotation.y = -OMP * simG.t;
+    etatIntact(simG.t);
+  } else if (dMa > 0) {
+    const n = Math.min(40, Math.ceil(dMa / 0.8)), h = dMa / n;
+    for (let s = 0; s < n; s++) { for (const c of nuages) pasLeapfrog(c.X, c.V, h); pasLeapfrog(temX, temV, h); }
+    simG.t += dMa;
+    for (const c of nuages) {
+      const P = c.p.geometry.attributes.position, a = P.array;
+      for (let i = 0, k = a.length / 3; i < k; i++) { a[3 * i] = c.X[2 * i] * KG; a[3 * i + 2] = -c.X[2 * i + 1] * KG; }
+      P.needsUpdate = true;
+    }
+  }
+  // étoiles témoins, flèches et points du graphe
+  const tai = pointsTem.geometry.attributes.taille, pos = pointsTem.geometry.attributes.position;
+  const v3 = new THREE.Vector3(), o = new THREE.Vector3();
+  for (const [i, T] of temoins.entries()) {
+    const x = temX[2 * i], y = temX[2 * i + 1], R = Math.hypot(x, y);
+    const vx = temV[2 * i] / KMS, vy = temV[2 * i + 1] / KMS, v = Math.hypot(vx, vy);
+    T.p3.set(x * KG, 0.02, -y * KG);
+    T.sprite.position.copy(T.p3); T.boule.position.copy(T.p3);
+    T.fl.poser(o.copy(T.p3), v3.set(vx, 0, -vy).multiplyScalar(AV), R < 120);
+    const vp = vVis(R);
+    o.copy(T.p3); o.y += 0.035;
+    T.flPrev.poser(o, v3.set(vx, 0, -vy).setLength(vp * AV), simG.mode === "intact" && S.state.prevue);
+    const dansGraphe = R <= R_MAX && v <= 300;
+    pos.setXYZ(i, R * KG, v * VY, 0.004);
+    tai.setX(i, dansGraphe && (i === I_SOL || simG.mode === "disperse") ? (i === I_SOL ? 11 : 7) : 0);
+  }
+  pos.needsUpdate = true; tai.needsUpdate = true;
+  haloPart.group.visible = haloOn;
+  graphePart.group.visible = S.state.prevue || S.state.observee;
+  lignePrevue.visible = S.state.prevue;
+  mesures.visible = S.state.observee;
+  ligneHalo.visible = haloOn;
+  if (!haloOn) {
+    const e = simG.t - simG.tOff;
+    S.notice(e < 1 ? "Sans matière noire, la matière visible ne retient plus les étoiles du bord. Lancez l'animation pour voir la suite."
+      : `Sans matière noire · ${duree(e)} : les étoiles du bord, trop rapides, s'échappent et la galaxie se disperse.`);
+  } else S.notice(null);
+}
+
+// =====================================================================
+// 2. L'amas de Coma (Zwicky, 1933)
+// =====================================================================
+const gComa = new THREE.Group(); S.scene.add(gComa);
+const N_C = 520, N_FL = 70;
+const comaX = new Float64Array(3 * N_C), comaV = new Float64Array(3 * N_C);
+const simC = { t: 0, tOff: 0, gaz: 1 };
+
+const galC = S.part("galaxies", "Galaxies de l'amas", { parent: gComa, ancre: [-1.0, 0.75, 0.2],
+  texte: "Plus d'un millier de galaxies, surtout elliptiques, rassemblées par la gravité sur une dizaine de millions d'années-lumière. Au centre trônent deux géantes, NGC 4889 et NGC 4874. Les étoiles de toutes ces galaxies ne font qu'environ 2 % de la masse de l'amas.",
+  chiffres: "Distance ≈ 320 millions d'al · plus de 1 000 galaxies · rayon ≈ 2 Mpc, soit 6,5 millions d'al · masse totale ≈ 10¹⁵ masses solaires" });
+const nuageC = (() => {
+  const r = alea(5), k = collecteur();
+  for (let i = 0; i < N_C; i++) {
+    const spirale = r() < 0.18;
+    k.ajoute(0, 0, 0, spirale ? 0xd6e2ff : 0xffe2b8, 2.4 + r() * 3, 0.75 + 0.25 * r());
+  }
+  return k.points(0.95);
+})();
+galC.group.add(nuageC);
+for (const [x, y, z] of [[-1.0, 0.1, 0.2], [1.0, -0.15, -0.2]]) {        // NGC 4889 et NGC 4874, à ≈ 200 kpc l'une de l'autre
+  const s = halo(0xffe6c0, 0.9); s.position.set(x, y, z); galC.group.add(s);
+  S.add(galC, mesh(new THREE.SphereGeometry(0.16, 16, 10), M.lumineux(0xffeacc), x, y, z));
+}
+const vitC = S.part("vitesses", "Vitesses des galaxies", { parent: gComa, etiquette: false,
+  texte: "Zwicky a mesuré le décalage Doppler de quelques galaxies : leurs vitesses s'écartent de la moyenne d'environ 1 000 km/s. Avec la masse des galaxies visibles, il calcule qu'elles ne devraient pas dépasser 80 km/s. Pour les retenir, il faut une masse bien plus grande que ce qu'on voit.",
+  chiffres: "Dispersion des vitesses : 1 082 km/s (Colless et Dunn, 1996) · Zwicky, 1933 : ≈ 1 000 km/s d'après une poignée de galaxies · flèches : vitesses de 70 galaxies" });
+const flechesC = lignes(Array.from({ length: 2 * N_FL }, () => new THREE.Vector3()), COULEURS.ambre, 0.5);
+vitC.group.add(flechesC);
+const AVC = 0.0007;                 // flèches : unités par km/s (1 000 km/s = 70 kpc)
+S.label("Vitesses des galaxies", () => { const i = iEtiq; return new THREE.Vector3(comaX[3 * i] * KA, comaX[3 * i + 1] * KA, comaX[3 * i + 2] * KA); }, { partId: "vitesses", visible: etiqVisible("coma") });
+
+const gazC = S.part("gazC", "Gaz chaud", { parent: gComa, ancre: [3.2, -2.4, 1.5],
+  texte: "Entre les galaxies flotte un gaz à près de 100 millions de degrés, découvert par les satellites à rayons X dans les années 1970. Il pèse six fois plus que toutes les étoiles, mais reste loin du compte. Sans matière noire, sa propre agitation le disperserait lui aussi.",
+  chiffres: "Température ≈ 90 millions de degrés (8 keV) · ≈ 13 % de la masse de l'amas · vu en rayons X par ROSAT, XMM-Newton et Chandra" });
+const nuageGazC = (() => {
+  const r = alea(23), k = collecteur();
+  for (let i = 0; i < 3500; i++) {
+    const R = Math.min(290 * Math.tan(r() * 1.25) * 0.7, 1800) * KA, u = r() * 2 - 1, ph = r() * 2 * Math.PI, s = Math.sqrt(1 - u * u);
+    k.ajoute(R * s * Math.cos(ph), R * u, R * s * Math.sin(ph), COULEURS.corail, 3 + r() * 4, 0.25 + 0.3 * r());
+  }
+  return k.points(0.32);
+})();
+gazC.group.add(nuageGazC);
+
+const haloC = S.part("haloC", "Matière noire de l'amas", { parent: gComa, etiquette: false,
+  texte: "Environ 85 % de la masse de l'amas : un halo invisible qui retient les galaxies et le gaz. On le mesure de trois façons qui concordent : par les vitesses des galaxies, par la température du gaz et par l'effet de lentille gravitationnelle.",
+  chiffres: "≈ 85 % de matière noire, ≈ 13 % de gaz chaud, ≈ 2 % d'étoiles · ici M200 = 10¹⁵ masses solaires dans un rayon de 2 Mpc" });
+haloC.group.add(nuageNFW({ graine: 31, n: 8000, rs: C_RS, rmax: C_R200, unite: KA, taille: [1.6, 2.8], opacite: 0.75 }));
+{ const h = halo(LILAS, 30); h.material.opacity = 0.3; haloC.group.add(h); }
+S.label("Matière noire de l'amas", ancreEcran(0.27), { partId: "haloC", visible: etiqVisible("coma", () => S.state.halo) });
+
+let avecFleche = [], iEtiq = 0;                // galaxies qui portent une flèche (choisies au départ, à moins de 1,2 Mpc du centre)
+function initComa() {
+  const r = alea(7), mc = mNFW(2200 / 250);
+  for (let i = 0; i < N_C; i++) {
+    const cible = r() * mc; let a = 0, b = 2200 / 250;
+    for (let j = 0; j < 36; j++) { const c = (a + b) / 2; if (mNFW(c) < cible) a = c; else b = c; }
+    const R = Math.max(a * 250, 30), u = r() * 2 - 1, ph = r() * 2 * Math.PI, s = Math.sqrt(1 - u * u);
+    comaX.set([R * s * Math.cos(ph), R * u, R * s * Math.sin(ph)], 3 * i);
+    const sig = 0.68 * vcComa(Math.max(R, 200)) * KMS, vmax = 0.85 * vescComa(R) * KMS;
+    let vx = gauss(r) * sig, vy = gauss(r) * sig, vz = gauss(r) * sig;
+    const v = Math.hypot(vx, vy, vz); if (v > vmax) { vx *= vmax / v; vy *= vmax / v; vz *= vmax / v; }
+    comaV.set([vx, vy, vz], 3 * i);
+  }
+  simC.t = simC.tOff = 0; simC.gaz = 1;
+  avecFleche = [];
+  for (let i = 0; i < N_C && avecFleche.length < N_FL; i++) if (Math.hypot(comaX[3 * i], comaX[3 * i + 1], comaX[3 * i + 2]) < 1200) avecFleche.push(i);
+  // l'étiquette « Vitesses » se pose sur une galaxie à l'écart du centre (≈ 800 kpc), loin de celle des galaxies
+  iEtiq = avecFleche.reduce((m, i) => (Math.abs(Math.hypot(comaX[3 * i], comaX[3 * i + 1], comaX[3 * i + 2]) - 800) < Math.abs(Math.hypot(comaX[3 * m], comaX[3 * m + 1], comaX[3 * m + 2]) - 800) ? i : m), avecFleche[0] ?? 0);
+}
+function majComa(dMa) {
+  const f = S.state.halo ? 1 : F_VIS;
+  if (dMa > 0) {
+    const n = Math.min(30, Math.ceil(dMa / 2)), h = dMa / n;
+    for (let s = 0; s < n; s++) for (let i = 0; i < N_C; i++) {
+      let x = comaX[3 * i], y = comaX[3 * i + 1], z = comaX[3 * i + 2], r = Math.hypot(x, y, z);
+      if (r > 9000) continue;
+      let a = accComa(Math.max(r, 20), f) / Math.max(r, 20);
+      let vx = comaV[3 * i] - a * x * h / 2, vy = comaV[3 * i + 1] - a * y * h / 2, vz = comaV[3 * i + 2] - a * z * h / 2;
+      x += vx * h; y += vy * h; z += vz * h; r = Math.hypot(x, y, z);
+      a = accComa(Math.max(r, 20), f) / Math.max(r, 20);
+      comaV.set([vx - a * x * h / 2, vy - a * y * h / 2, vz - a * z * h / 2], 3 * i);
+      comaX.set([x, y, z], 3 * i);
+    }
+    simC.t += dMa;
+    // sans matière noire, le gaz (≈ 90 millions de degrés) se dilate à peu près à la vitesse du son, ≈ 1 500 km/s
+    if (!S.state.halo) simC.gaz += dMa * 1500 * KMS / 600;
+  }
+  const P = nuageC.geometry.attributes.position;
+  for (let i = 0; i < N_C; i++) P.setXYZ(i, comaX[3 * i] * KA, comaX[3 * i + 1] * KA, comaX[3 * i + 2] * KA);
+  P.needsUpdate = true;
+  const F = flechesC.geometry.attributes.position;
+  for (const [k, i] of avecFleche.entries()) {
+    const x = comaX[3 * i] * KA, y = comaX[3 * i + 1] * KA, z = comaX[3 * i + 2] * KA;
+    F.setXYZ(2 * k, x, y, z);
+    F.setXYZ(2 * k + 1, x + comaV[3 * i] / KMS * AVC, y + comaV[3 * i + 1] / KMS * AVC, z + comaV[3 * i + 2] / KMS * AVC);
+  }
+  F.needsUpdate = true; flechesC.geometry.computeBoundingSphere();
+  nuageGazC.scale.setScalar(simC.gaz);
+  nuageGazC.material.uniforms.opacite.value = 0.32 / Math.min(simC.gaz ** 1.5, 8);
+  haloC.group.visible = S.state.halo;
+  if (!S.state.halo) {
+    const e = simC.t - simC.tOff;
+    S.notice(e < 1 ? "Sans matière noire, la masse visible ne retient plus les galaxies. Lancez l'animation pour voir la suite."
+      : `Sans matière noire · ${duree(e)} : les galaxies s'échappent et l'amas se défait.`);
+  } else S.notice(null);
+}
+
+// =====================================================================
+// 3. L'amas de la Balle (1E 0657-56) : collision, gaz freiné, masse décalée
+// Plan du ciel = XY (la Terre est vers +Z) ; la Balle avance vers +X.
+// τ = temps depuis le passage au plus près (Ma) ; aujourd'hui τ ≈ +150.
+// =====================================================================
+const gBalle = new THREE.Group(); S.scene.add(gBalle);
+const gMain = new THREE.Group(), gBul = new THREE.Group(), gGazM = new THREE.Group(), gGazB = new THREE.Group(), gChoc = new THREE.Group();
+gBalle.add(gMain, gBul, gGazM, gGazB, gChoc);
+const T_AUJ = 150;
+const fSep = (t) => t / (1 + Math.abs(t) / 800);
+const sepRel = (t) => 720 * fSep(t) / fSep(T_AUJ);           // écart des deux concentrations de masse, ≈ 720 kpc aujourd'hui
+const rampe = (t) => (t <= -40 ? 0 : t <= T_AUJ ? ((t + 40) / 190) ** 1.3 : 1 + (t - T_AUJ) / 380);
+
+function nuageGauss(graine, n, sig, couleur, taille, eclat, opacite, aplat = 1) {
+  const r = alea(graine), k = collecteur();
+  for (let i = 0; i < n; i++) k.ajoute(gauss(r) * sig * aplat, gauss(r) * sig, gauss(r) * sig, couleur, taille[0] + r() * (taille[1] - taille[0]), eclat * (0.5 + 0.5 * r()));
+  return k.points(opacite);
+}
+// amas principal
+const principal = S.part("principal", "Amas principal", { parent: gMain, ancre: [-0.4, 2.5, 0],
+  texte: "Un amas massif de centaines de galaxies, que la Balle a traversé de part en part. Ses galaxies n'ont presque pas été touchées : même dans un amas, elles sont très éloignées les unes des autres.",
+  chiffres: "Environ 10 fois plus massif que la Balle · distance ≈ 3,8 milliards d'al, dans la constellation de la Carène · z = 0,296" });
+principal.group.add(nuageGauss(51, 260, 2.6, 0xffe2b8, [1.8, 4], 0.9, 0.95, 1.15));
+{ const s = halo(0xffe6c0, 0.8); principal.group.add(s); S.add(principal, mesh(new THREE.SphereGeometry(0.15, 16, 10), M.lumineux(0xffeacc))); }
+// la Balle
+const balle = S.part("balle", "La Balle", { parent: gBul, ancre: [0.2, 1.5, 0],
+  texte: "Un amas plus petit, qui a traversé l'amas principal à plusieurs milliers de km/s. Il doit son nom à la forme de son gaz, en pointe de balle, dessinée par le choc.",
+  chiffres: "Front de choc à ≈ 4 700 km/s, soit 17 millions de km/h · traversée il y a 100 à 200 millions d'années" });
+balle.group.add(nuageGauss(53, 90, 1.1, 0xffe2b8, [1.8, 3.6], 0.9, 0.95));
+{ const s = halo(0xffe6c0, 0.6); balle.group.add(s); S.add(balle, mesh(new THREE.SphereGeometry(0.12, 16, 10), M.lumineux(0xffeacc))); }
+// matière noire : nuages lilas et carte de masse (lentille faible)
+const masse = S.part("masse", "Masse mesurée (matière noire)", { parent: gMain, ancre: [1.6, -2.6, 0],
+  texte: "En mesurant comment les amas déforment l'image de milliers de galaxies lointaines (effet de lentille faible), on reconstruit la carte de leur masse. Elle suit les galaxies, pas le gaz, alors que le gaz pèse bien plus lourd que les étoiles. L'essentiel de la masse est donc invisible, et il a traversé la collision sans se freiner : il n'interagit presque pas, même avec lui-même.",
+  chiffres: "Décalage entre masse et gaz mesuré à 8 sigma (Clowe et al., 2006) · ≈ 90 % de la matière des deux amas est noire" });
+masse.group.add(nuageNFW({ graine: 61, n: 3200, rs: 260, rmax: 1300, unite: KA, taille: [1.1, 2.1], opacite: 0.55 }), contours([0.9, 1.7, 2.6, 3.7], 1.2, LILAS));
+const dmBul = new THREE.Group(); gBul.add(dmBul);
+dmBul.add(nuageNFW({ graine: 67, n: 1100, rs: 110, rmax: 550, unite: KA, taille: [1.1, 2], opacite: 0.55 }), contours([0.55, 1.05, 1.6], 1.1, LILAS));
+// gaz chaud : amas principal (bulle étirée) et Balle (boule qui devient une pointe)
+const gazB = S.part("gazB", "Gaz chaud (rayons X)", { parent: gGazB, ancre: [-0.9, 1.25, 0],
+  texte: "Le gaz des deux amas, à plus de 100 millions de degrés, brille en rayons X (télescope Chandra). C'est l'essentiel de leur matière ordinaire : 5 à 10 fois plus que les étoiles. Pendant la traversée, les deux nuages de gaz se sont heurtés et freinés, comme deux vents contraires : ils sont restés derrière les galaxies.",
+  chiffres: "Plus de 100 millions de degrés · le gaz de la Balle traîne ≈ 175 kpc (570 000 al) derrière ses galaxies" });
+const gazPrincipal = nuageGauss(71, 2600, 2.4, COULEURS.corail, [3, 7], 0.55, 0.3, 1.1);
+gGazM.add(gazPrincipal);
+const N_GB = 1300;
+const gazBalle = (() => {
+  const r = alea(73), k = collecteur(), rond = [], pointe = [];
+  for (let i = 0; i < N_GB; i++) {
+    rond.push(gauss(r) * 1.0, gauss(r) * 1.0, gauss(r) * 1.0);
+    const u = r(), x = 30 - 450 * u * u, rr = 170 * Math.min(1, Math.sqrt((30 - x) / 450) * 1.15) * Math.sqrt(r()), ph = r() * 2 * Math.PI;
+    pointe.push(x * KA, rr * Math.cos(ph) * KA, rr * Math.sin(ph) * KA);
+    k.ajoute(0, 0, 0, i % 7 ? COULEURS.corail : 0xffb08a, 2.6 + r() * 4, 0.5 + 0.5 * r());
+  }
+  const p = k.points(0.42); p.userData = { rond, pointe }; return p;
+})();
+gazB.group.add(gazBalle);
+// sans matière noire, la masse suivrait le gaz : lignes de niveau corail sur les deux nuages de gaz
+const attenduM = contours([0.9, 1.7, 2.6], 1.2, COULEURS.corail), attenduB = contours([0.55, 1.05], 1.1, COULEURS.corail);
+gGazM.add(attenduM); gGazB.add(attenduB);
+S.label("Sans matière noire, la masse serait ici", () => gGazM.position.clone().add(new THREE.Vector3(0, -2.2, 0)), { visible: etiqVisible("balle", () => !S.state.halo) });
+// onde de choc : paraboloïde ouvert vers l'arrière (axe +X)
+const choc = S.part("choc", "Onde de choc", { parent: gChoc, ancre: [-0.6, 1.9, 0],
+  texte: "Le gaz de la Balle avance plus vite que le son dans le gaz de l'amas principal : il pousse devant lui une onde de choc, comme un avion supersonique. Sa forme et son saut de température donnent la vitesse de la collision.",
+  chiffres: "≈ 4 700 km/s, environ 3 fois la vitesse du son dans ce gaz (Markevitch et al., 2002) · le sous-amas lui-même va un peu moins vite que son choc" });
+{
+  const pts = []; for (let i = 0; i <= 24; i++) { const rr = (i / 24) * 2.1; pts.push(new THREE.Vector2(rr, -rr * rr / 2.4)); }
+  const g = new THREE.LatheGeometry(pts, 48).rotateZ(-Math.PI / 2);
+  S.add(choc, mesh(g, M.lumineux(COULEURS.corail, 0.08)));
+}
+const etiqDate = S.label("", ancreEcran(0.28), { lumiere: true, visible: etiqVisible("balle") });
+
+function poserBalle(e) {
+  const t = e + T_AUJ, d = sepRel(t), ramp = rampe(t);
+  const xm = -d / 11, xb = 10 * d / 11;                          // centre de masse fixe, rapport de masses 1 : 10
+  gMain.position.set(xm * KA, 0, 0);
+  gBul.position.set(xb * KA, -0.35, 0);
+  gGazM.position.set((xm + 215 * ramp) * KA, 0.05, 0);
+  gazPrincipal.scale.set(1 + 0.3 * Math.min(ramp, 1.4), 1 - 0.08 * Math.min(ramp, 1), 1);
+  const xgb = xb - 175 * ramp;
+  gGazB.position.set(xgb * KA, -0.3, 0);
+  const m = Math.min(1, Math.max(0, (t + 40) / 120));
+  const P = gazBalle.geometry.attributes.position, { rond, pointe } = gazBalle.userData;
+  for (let i = 0; i < 3 * N_GB; i++) P.array[i] = rond[i] * (1 - m) + pointe[i] * m;
+  P.needsUpdate = true;
+  const avance = 35 + 1.17 * Math.max(t, 0);                    // avance du choc sur le gaz de la Balle (kpc)
+  gChoc.visible = t > 0;
+  gChoc.position.set((xgb + avance) * KA, -0.3, 0);
+  gChoc.scale.setScalar(0.5 + 0.5 * Math.min(1, t / 150));
+  masse.group.visible = dmBul.visible = S.state.halo;
+  attenduM.visible = attenduB.visible = !S.state.halo;
+  const phase = e < -200 ? "les deux amas foncent l'un vers l'autre"
+    : e < -100 ? "la Balle traverse l'amas principal"
+    : e < -3 ? "le gaz freine, les galaxies et la masse continuent"
+    : e <= 3 ? "l'image de Chandra et de Hubble"
+    : "les amas ralentissent ; ils finiront par se rejoindre";
+  const txt = `${fmtEpoque(e)} · ${phase}`;
+  if (etiqDate.el.textContent !== txt) etiqDate.el.textContent = txt;
+}
+function majBalle(dReel, dMa) {
+  if (dReel > 0) {
+    if (maintien > 0) maintien -= dReel;
+    else {
+      const e0 = epoque; epoque += dMa;
+      if (e0 < 0 && epoque >= 0) { epoque = 0; maintien = 4; }
+      if (epoque > 150) epoque = -450;
+    }
+    const inp = document.querySelector("#c-epoque"), out = document.querySelector("#o-epoque");
+    if (inp) inp.value = epoque;
+    if (out) out.textContent = fmtEpoque(epoque);
+  }
+  poserBalle(epoque);
+  S.notice(null);
+}
+
+// =====================================================================
+// Changement d'indice, matière noire, simulation
+// =====================================================================
+function recommencer() {
+  if (scene === "galaxie") { remettreGalaxie(); if (!S.state.halo) disperserGalaxie(); }
+  else if (scene === "coma") { initComa(); simC.tOff = 0; }
+}
+function basculerHalo(on) {
+  if (scene === "galaxie") { if (on) remettreGalaxie(); else disperserGalaxie(); }
+  else if (scene === "coma") { if (on) initComa(); else simC.tOff = simC.t; }
+}
+function changerScene(v) {
+  scene = v;
+  S.regler("halo", true);
+  remettreGalaxie(); simG.t = 0; initComa();
+  epoque = S.reduced ? 0 : -450; maintien = 0;
+  gGal.visible = v === "galaxie"; gComa.visible = v === "coma"; gBalle.visible = v === "balle";
+  S.afficherCommande("prevue", v === "galaxie");
+  S.afficherCommande("observee", v === "galaxie");
+  S.afficherCommande("epoque", v === "balle");
+  const rac = document.querySelector("#r-recommencer")?.closest(".raccourcis");
+  if (rac) rac.style.display = v === "balle" ? "none" : "";
+  S.regler("vitesse", VIT_DEPART[v]);
+  const st = document.querySelector("#panel header p");
+  if (st) { st.style.minHeight = "2lh"; st.textContent = SCENES[v].sousTitre; }
+  for (const id of ["iso", "dessus", "tranche", "courbe"]) {
+    const b = document.querySelector(`[data-view="${id}"]`);
+    if (!b) continue;
+    b.style.display = SCENES[v].vues[id] ? "" : "none";
+    if (SCENES[v].vues[id]) b.textContent = SCENES[v].vues[id];
+  }
+  S.select(null);
+  S.notice(null);
+  if (pret) S.vue("iso");
+}
+
+let tPrec = 0, pret = false;
+S.onFrame(({ time }) => {
+  const dReel = Math.max(0, time - tPrec); tPrec = time;
+  const dMa = dReel * VITESSES[S.state.vitesse];
+  if (scene === "galaxie") majGalaxie(dMa);
+  else if (scene === "coma") majComa(dMa);
+  else majBalle(dReel, dMa);
+});
+
+S.start();
+pret = true;
+</script>
+</body>
+</html>
