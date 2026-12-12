@@ -1,0 +1,564 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Le fond diffus cosmologique</title>
+<meta name="description" content="Schéma 3D interactif du fond diffus cosmologique : la plus vieille lumière de l'Univers, émise 380 000 ans après le Big Bang, sur la vraie carte du satellite Planck.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, faisceau, legende, textures, halo } from "../commun/schema.js";
+
+// ---------- Échelle ----------
+// 1 unité = 2 milliards d'années-lumière de distance actuelle (distance « comobile » : celle qui sépare
+// aujourd'hui la Terre de la matière qui a émis la lumière). La Terre et le satellite Planck ne sont pas à l'échelle.
+// Repère galactique : X vers le centre de la Galaxie (l = 0°), Y vers le pôle Nord galactique, Z vers l = 270°.
+// Cosmologie ΛCDM (paramètres Planck 2018 : H0 = 67,7 km/s/Mpc, Ωm = 0,311), comme histoire-univers.
+// Carte : composante CMB « SMICA » de Planck (ESA, PR2 2015, HEALPix Nside 1024), reprojetée en
+// équirectangulaire 2048 × 1024 (longitude galactique 0 → 360° de gauche à droite), ±500 µK sur 0 → 255.
+
+// ---------- Cosmologie ----------
+const H0 = 67.7 / 3.0857e19, AN = 3.15576e7;           // s⁻¹ ; secondes par an
+const OM = 0.311, OR = 9.1e-5, OL = 1 - OM - OR;          // matière, rayonnement, énergie sombre
+const C_H0 = 299792.458 / 67.7 * 3.26156e-3;              // c/H0 en milliards d'années-lumière (≈ 14,4)
+const T0 = 2.7255, Z_DEC = 1089.9, A_DEC = 1 / (1 + Z_DEC); // température d'aujourd'hui, décalage du fond diffus
+const E = (a) => Math.sqrt(OR / a ** 4 + OM / a ** 3 + OL);
+// t(a) en années et distance comobile parcourue par la lumière, intégrées en ln a de 10⁻⁶ à 1
+const NT = 6000, LNA0 = Math.log(1e-6), PAS = -LNA0 / (NT - 1);
+const tabT = new Float64Array(NT), tabX = new Float64Array(NT);
+tabT[0] = 1e-12 / (2 * H0 * Math.sqrt(OR)) / AN;          // ère du rayonnement : t = a² / (2 H0 √Ωr)
+for (let i = 1; i < NT; i++) {
+  const a0 = Math.exp(LNA0 + (i - 1) * PAS), a1 = Math.exp(LNA0 + i * PAS);
+  tabT[i] = tabT[i - 1] + PAS * 0.5 * (1 / E(a0) + 1 / E(a1)) / H0 / AN;
+  tabX[i] = tabX[i - 1] + PAS * 0.5 * (1 / (a0 * E(a0)) + 1 / (a1 * E(a1))) * C_H0;
+}
+const AGE = tabT[NT - 1];                                 // ≈ 13,78 milliards d'années
+const lnaDeT = (t) => {
+  if (t >= AGE) return 0;
+  let lo = 0, hi = NT - 1;
+  while (hi - lo > 1) { const m = (lo + hi) >> 1; if (tabT[m] < t) lo = m; else hi = m; }
+  const f = Math.log(t / tabT[lo]) / Math.log(tabT[hi] / tabT[lo]);
+  return LNA0 + (lo + f) * PAS;
+};
+const aDeT = (t) => Math.exp(lnaDeT(t));
+const interp = (tab, lna) => { const x = (lna - LNA0) / PAS, i = Math.min(NT - 2, Math.max(0, Math.floor(x))); return tab[i] + (x - i) * (tab[i + 1] - tab[i]); };
+const tDeA = (a) => interp(tabT, Math.log(a));
+const T_DEC = tDeA(A_DEC);                                // ≈ 372 000 ans (« ≈ 380 000 ans » en arrondi courant)
+/** Distance comobile (milliards d'al) parcourue par la lumière entre les instants t1 et t2 (années). */
+const trajet = (t1, t2) => interp(tabX, lnaDeT(t2)) - interp(tabX, lnaDeT(t1));
+const D_DEC = trajet(T_DEC, AGE);                         // ≈ 45,2 milliards d'al
+
+// ---------- Mise en forme des nombres ----------
+const nb = (v) => v.toLocaleString("fr-FR", { maximumFractionDigits: 6 });
+const sig = (v, n) => Number(v.toPrecision(n));
+function duree(ans) {
+  if (ans < 1e6) return nb(sig(ans, 2)) + " ans";
+  if (ans < 1e9) { const v = sig(ans / 1e6, 2); return `${nb(v)} million${v >= 2 ? "s" : ""} d'années`; }
+  const v = sig(ans / 1e9, 3); return `${nb(v)} milliard${v >= 2 ? "s" : ""} d'années`;
+}
+/** Âge court pour le curseur (sur une ligne) : « 380 000 », « 2,6 millions », « 13,8 milliards ». */
+function ageCourt(ans) {
+  if (ans < 1e6) return nb(sig(ans, 2));
+  if (ans < 1e9) { const v = sig(ans / 1e6, 2); return `${nb(v)} million${v >= 2 ? "s" : ""}`; }
+  const v = sig(ans / 1e9, 3); return `${nb(v)} milliard${v >= 2 ? "s" : ""}`;
+}
+function longueur(m) {
+  if (m < 1e-6) return nb(sig(m * 1e9, 3)) + " nm";
+  if (m < 1e-3) return nb(sig(m * 1e6, 2)) + " µm";
+  if (m < 1e-2) return nb(sig(m * 1e3, 3)) + " mm";
+  return nb(sig(m * 100, 2)) + " cm";
+}
+const temperature = (T) => (T < 10 ? nb(sig(T, 4)) : nb(T < 1e4 ? Math.round(T / 10) * 10 : sig(T, 2))) + " K";
+
+// ---------- Lumière d'un corps noir ----------
+const C2 = 1.4388e-2;                                     // hc/k (m·K)
+const planck = (l, T) => 1 / (l ** 5 * (Math.exp(Math.min(700, C2 / (l * T))) - 1));
+const wien = (T) => 2.8978e-3 / T;                        // maximum en longueur d'onde (m)
+// fonctions colorimétriques CIE 1931 (ajustement de Wyman, Sloan et Shirley, 2013)
+const g3 = (x, m, s1, s2) => Math.exp(-0.5 * ((x - m) / (x < m ? s1 : s2)) ** 2);
+const cmf = (l) => [
+  1.056 * g3(l, 599.8, 37.9, 31.0) + 0.362 * g3(l, 442.0, 16.0, 26.7) - 0.065 * g3(l, 501.1, 20.4, 26.2),
+  0.821 * g3(l, 568.8, 46.9, 40.5) + 0.286 * g3(l, 530.9, 16.3, 31.1),
+  1.217 * g3(l, 437.0, 11.8, 36.0) + 0.681 * g3(l, 459.0, 26.0, 13.8)];
+/** Couleur (RVB linéaire, composante max = 1) et luminance relative d'un corps noir à T kelvins. */
+function corpsNoir(T) {
+  let X = 0, Y = 0, Z = 0;
+  for (let l = 380; l <= 780; l += 5) { const b = planck(l * 1e-9, T), [x, y, z] = cmf(l); X += b * x; Y += b * y; Z += b * z; }
+  const r = 3.2406 * X - 1.5372 * Y - 0.4986 * Z, v = -0.9689 * X + 1.8758 * Y + 0.0415 * Z, bl = 0.0557 * X - 0.2040 * Y + 1.0570 * Z;
+  const m = Math.max(r, v, bl, 1e-300);
+  return { rvb: [Math.max(0, r / m), Math.max(0, v / m), Math.max(0, bl / m)], Y };
+}
+const Y_DEC = corpsNoir(T0 / A_DEC).Y;
+
+// ---------- Repères ----------
+const SAT = new THREE.Vector3(1.3, 0.25, 0.85);          // satellite Planck (position symbolique)
+/** Direction dans le repère galactique (l, b en degrés). */
+function dir(l, b) {
+  const L = l * Math.PI / 180, B = b * Math.PI / 180;
+  return new THREE.Vector3(Math.cos(L) * Math.cos(B), Math.sin(B), -Math.sin(L) * Math.cos(B));
+}
+const DIP = dir(264.021, 48.253);                         // dipôle de Planck 2018 : 3,362 mK, vers la Coupe
+const AXE_PLANCK = dir(276.34, 60.19);                    // axe de rotation de Planck, à l'opposé du Soleil (vers le 21 mars)
+const GALAXIES = [
+  { id: "q3c273", nom: "Quasar 3C 273", z: 0.158, l: 289.95, b: 64.36, taille: 0.9, couleur: COULEURS.etoile,
+    texte: "Le quasar le plus brillant du ciel, dans la Vierge : le cœur d'une galaxie où un trou noir géant avale de la matière et brille autant que cent galaxies comme la nôtre. Avec sa magnitude 12,9, il se voit dans un télescope de 200 mm de club. C'est l'un des objets les plus lointains qu'on puisse voir à l'oculaire.",
+    chiffres: "z = 0,158 · lumière partie il y a ≈ 2 milliards d'années · aujourd'hui à ≈ 2,2 milliards d'al · magnitude 12,9" },
+  { id: "gnz11", nom: "Galaxie GN-z11", z: 10.6, l: 125.96, b: 54.80, taille: 0.75, couleur: COULEURS.ambre,
+    texte: "Une toute jeune galaxie de la Grande Ourse, découverte par le télescope spatial Hubble : elle a détenu le record de distance de 2016 à 2022. On la voit telle qu'elle était ≈ 430 millions d'années après le Big Bang. Elle forme déjà des étoiles à toute vitesse.",
+    chiffres: "z = 10,6 · lumière partie il y a ≈ 13,3 milliards d'années · aujourd'hui à ≈ 32 milliards d'al" },
+  { id: "momz14", nom: "Galaxie MoM-z14", z: 14.44, l: 236.73, b: 42.14, taille: 0.75, couleur: COULEURS.orange,
+    texte: "Une galaxie du Sextant, découverte par le télescope spatial James Webb : record de distance confirmé en 2025. Sa lumière est partie ≈ 280 millions d'années après le Big Bang, et elle contient déjà des étoiles de plusieurs générations. Au-delà viennent les toutes premières étoiles (vers 100 à 250 millions d'années), pas encore observées, puis les âges sombres : du gaz, pas encore d'étoiles, jusqu'au fond diffus.",
+    chiffres: "z = 14,44 · lumière partie il y a ≈ 13,5 milliards d'années · aujourd'hui à ≈ 34 milliards d'al" },
+];
+for (const g of GALAXIES) { g.tEmis = tDeA(1 / (1 + g.z)); g.d = trajet(g.tEmis, AGE); g.dir = dir(g.l, g.b); }
+const VISEE = dir(262, 50);                               // regard de départ depuis la Terre (Lion, Coupe, Vierge)
+
+// ---------- Époque choisie ----------
+const LG0 = 5, LG1 = Math.log10(AGE), NS = 1000;          // curseur logarithmique de 100 000 ans à aujourd'hui
+const tDeS = (s) => (s >= NS ? AGE : 10 ** (LG0 + (s / NS) * (LG1 - LG0)));
+const sDeT = (t) => Math.round((Math.log10(t) - LG0) / (LG1 - LG0) * NS);
+const T_ROUGE = tDeA(T0 / 900);                           // lumière du fond diffus à 900 K : lueur rouge sombre
+// On suit à rebours la lumière du fond diffus qui nous arrive aujourd'hui : à l'instant t, elle est en route
+// sur une sphère (le « front ») de rayon égal à la distance qu'il lui reste à parcourir, à la température T0 / a(t).
+// Avant ≈ 380 000 ans, elle n'est pas encore partie : tout est plasma opaque.
+const ep = { t: AGE, a: 1, T: T0, R: D_DEC / 2, rF: 0, opaque: false, aujourdhui: true };
+function calculerEpoque(t) {
+  ep.t = t; ep.a = aDeT(t); ep.T = T0 / ep.a; ep.opaque = t < T_DEC;
+  ep.rF = ep.opaque ? ep.R : Math.min(ep.R, trajet(t, AGE) / 2);
+  ep.aujourdhui = t >= AGE;
+}
+
+const SEG = [COULEURS.etoile, COULEURS.ambre, COULEURS.orange, COULEURS.corail];
+const contrasteDe = (v) => sig(10 ** v, 2);
+/** Recul des vues d'ensemble : sur téléphone, l'écran est étroit et la sphère doit tenir en largeur. */
+const recul = () => (innerWidth < 760 ? 2.4 : 1);
+const V_PLANCK = Math.log10(T0 / 300e-6);                  // ±300 µK sur toute l'échelle de couleurs (≈ × 9 100)
+
+const S = createSchema({
+  surtitre: "Support de formation · Cosmologie",
+  titre: "Le fond diffus cosmologique",
+  sousTitre: "Carte du satellite Planck (ESA, 2009-2013) · 2,725 K",
+  distanceMin: 0.4, distanceMax: 260,
+  commandes: [
+    { type: "curseur", id: "epoque", label: "Âge (ans)", min: 0, max: NS, pas: 1, valeur: NS,
+      format: (v) => ageCourt(tDeS(v)), onInput: (v) => majEpoque(tDeS(v)) },
+    { type: "raccourcis", id: "aller", label: "Aller à", boutons: [
+      { id: "aujourdhui", label: "Aujourd'hui", onClick: () => S.regler("epoque", NS) },
+      { id: "rouge", label: "Lueur rouge", onClick: () => S.regler("epoque", sDeT(T_ROUGE)) },
+      { id: "emission", label: "Émission", onClick: () => S.regler("epoque", sDeT(380e3)) },
+    ] },
+    { type: "curseur", id: "contraste", label: "Contraste", min: 0, max: 5, pas: 0.01, valeur: +V_PLANCK.toFixed(2),
+      format: (v) => "× " + nb(contrasteDe(v)), onInput: (v) => { U.gain.value = 10 ** v; }, retour: "Échelle de Planck" },
+    { type: "bascule", id: "lumiere", label: "Trajet lumière", actif: true },
+    { type: "bascule", id: "carte", label: "Carte de Planck", actif: true, onChange: (v) => { U.avecCarte.value = v ? 1 : 0; } },
+    { type: "bascule", id: "dipole", label: "Mouvement de la Terre", actif: false, onChange: (v) => { U.dipole.value = v ? 1 : 0; } },
+    { type: "bascule", id: "ouverte", label: "Sphère ouverte", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", exacte: true, pos: () => [50 * recul(), 31 * recul(), 60 * recul()], cible: [0, -1, 0] },
+    { id: "terre", label: "Depuis la Terre", immersif: true, pos: [0, 0, 0], cible: () => VISEE.clone().multiplyScalar(10), fov: 75, fovMin: 20, fovMax: 120 },
+    { id: "loin", label: "Regarder loin", exacte: true, pos: () => [9 - 18 * (recul() - 1) / 2, 90 * recul(), 29 * recul()], cible: [-9, 0, 7] }, // la règle part vers la gauche
+    { id: "planck", label: "Satellite Planck", exacte: true, pos: () => SAT.clone().add(new THREE.Vector3(1.55, 0.75, 2.05)), cible: () => SAT.clone().add(new THREE.Vector3(-0.25, 0.15, 0)) },
+  ],
+  apercu: { titre: "Le spectre de cette lumière" },
+  intro: () => `
+    <div class="eyebrow">La plus vieille lumière de l'Univers</div>
+    <p>Au-delà des étoiles et des galaxies, le ciel tout entier brille faiblement en micro-ondes. Cette lumière voyage depuis 13,8 milliards d'années : c'est la plus ancienne image de l'Univers. Regarder loin, c'est regarder dans le passé, et dans toutes les directions on finit par voir ce « mur » de lumière.</p>
+    ${legende([
+      { couleur: SEG[0], texte: "380 000 ans après le Big Bang, l'Univers devient transparent : la lumière part à ≈ 3 000 K, jaune-orangé." },
+      { couleur: SEG[1], texte: "Pendant son voyage, l'expansion de l'Univers l'étire ≈ 1 100 fois." },
+      { couleur: SEG[2], texte: "Elle nous arrive en micro-ondes, à 2,725 K, de toutes les directions." },
+      { couleur: SEG[3], texte: "Ses minuscules écarts de température, ≈ 1/100 000, sont les germes des futures galaxies." },
+    ])}
+    <p>Le fond diffus a été découvert par hasard en 1964-1965 par Arno Penzias et Robert Wilson, deux radioastronomes des laboratoires Bell : leur antenne captait un bruit venu de partout, que rien ne faisait disparaître, même pas le nettoyage des fientes de pigeons. Une petite partie de la « neige » des anciens téléviseurs venait de lui.</p>
+    <p class="spec">Émis ≈ 380 000 ans après le Big Bang · ≈ 3 000 K → 2,725 K · maximum vers 1 mm · ≈ 1 % de la neige des téléviseurs · prix Nobel 1978</p>`,
+});
+S.ciel.visible = false; // pas d'étoiles « au-delà » de l'Univers observable
+
+// ---------- Surface de dernière diffusion (carte de Planck) ----------
+const texCarte = new THREE.TextureLoader().load("planck-smica.webp");
+texCarte.colorSpace = THREE.NoColorSpace;                 // des données (écarts de température), pas des couleurs
+texCarte.anisotropy = S.renderer.capabilities.getMaxAnisotropy();
+const lin = (hex) => new THREE.Color(hex);
+const COUPE = Math.cos(52 * Math.PI / 180);               // ouverture tournée vers la caméra
+const U = {
+  carte: { value: texCarte }, gain: { value: 10 ** V_PLANCK }, avecCarte: { value: 1 }, dipole: { value: 0 },
+  dipDir: { value: DIP }, camDir: { value: new THREE.Vector3(1, 0, 0) }, ouvert: { value: 0 }, coupe: { value: COUPE },
+  mode: { value: 1 }, lum: { value: 1 }, base: { value: new THREE.Color(1, 0.7, 0.4) }, uniforme: { value: 0 },
+  surbrillance: { value: 0 }, accent: { value: lin(COULEURS.accent) },
+  cFroid2: { value: lin(0x1c2470) }, cFroid: { value: lin(COULEURS.bleu) }, cMoy: { value: lin(COULEURS.etoile) },
+  cChaud: { value: lin(COULEURS.orange) }, cChaud2: { value: lin(0xd23a2e) },
+};
+const matSphere = new THREE.ShaderMaterial({
+  uniforms: U, side: THREE.DoubleSide, toneMapped: false,
+  vertexShader: `varying vec2 vUv; varying vec3 vW;
+    void main() { vUv = uv; vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: `uniform sampler2D carte; uniform float gain, avecCarte, dipole, ouvert, coupe, mode, lum, uniforme, surbrillance;
+    uniform vec3 dipDir, camDir, base, accent, cFroid2, cFroid, cMoy, cChaud, cChaud2;
+    varying vec2 vUv; varying vec3 vW;
+    void main() {
+      vec3 d = normalize(vW);
+      if (ouvert > 0.5 && dot(d, camDir) > coupe) discard;
+      float dT = (texture2D(carte, vUv).r * 255.0 - 127.5) / 127.5 * 500.0e-6 * avecCarte;  // kelvins
+      dT += dipole * 3.3621e-3 * dot(d, dipDir);
+      float x = (1.0 - uniforme) * gain * dT / 2.7255;                                   // écart relatif × contraste
+      vec3 f = x < 0.0 ? mix(cMoy, cFroid, clamp(-x, 0.0, 1.0)) : mix(cMoy, cChaud, clamp(x, 0.0, 1.0));
+      if (x < -1.0) f = mix(cFroid, cFroid2, clamp(-x - 1.0, 0.0, 1.0));
+      if (x > 1.0) f = mix(cChaud, cChaud2, clamp(x - 1.0, 0.0, 1.0));
+      vec3 n = base * lum * clamp(1.0 + 2.5 * x, 0.15, 3.0);                               // vraies couleurs : plus chaud, plus clair
+      n = mix(n, vec3(lum), clamp(x, 0.0, 1.0) * 0.3);
+      vec3 c = mix(n, f * 0.72, mode);
+      if (ouvert > 0.5) {
+        c *= gl_FrontFacing ? 0.42 : 0.62;                                                 // vu de dehors : intérieur du bol tamisé, extérieur plus sombre
+        c = mix(c, vec3(0.9), smoothstep(coupe - 0.006, coupe, dot(d, camDir)) * 0.8);     // liseré du bord découpé
+      }
+      gl_FragColor = vec4(mix(c, accent, surbrillance), 1.0);
+      #include <colorspace_fragment>
+    }`,
+});
+const surface = S.part("surface", "Surface de dernière diffusion", {
+  texte: "Jusqu'à 380 000 ans après le Big Bang, l'Univers est un plasma opaque : la lumière rebondit sans cesse sur les électrons libres, comme dans un brouillard. Vers 3 000 K, les électrons se lient aux noyaux, les atomes se forment, et la lumière file enfin en ligne droite. Celle qui nous arrive aujourd'hui est partie d'une sphère dont la matière se trouve maintenant à 45 milliards d'années-lumière : dans toutes les directions, on bute sur ce mur.",
+  chiffres: "Émise ≈ 380 000 ans après le Big Bang · décalage z ≈ 1 090 · ≈ 3 000 K · à ≈ 42 millions d'al de nous à l'émission, ≈ 45 milliards aujourd'hui",
+  extra: () => `<p>La carte de Planck montre des écarts typiques de quelques cent-millièmes de degré autour de 2,725 K (≈ 1/100 000), ±0,0003 K au plus : au contraste réel (× 1), la sphère est parfaitement uniforme. Ces taches trahissent d'infimes écarts de densité dans le plasma, qui ont grandi par gravité pendant des milliards d'années : ce sont les germes des galaxies et des amas de galaxies. Vue de l'extérieur, la carte apparaît à l'envers, comme les constellations sur un globe céleste.</p>
+    <p class="spec">Carte : ESA et collaboration Planck (composante SMICA, 2015), en coordonnées galactiques. Fausses couleurs : bleu plus froid, orange plus chaud.</p>`,
+});
+const sphereGeo = new THREE.SphereGeometry(1, 192, 96);
+const sphere = S.add(surface, new THREE.Mesh(sphereGeo, matSphere));
+sphere.scale.setScalar(D_DEC / 2);
+surface.ancre.copy(new THREE.Vector3(-0.8, 0.5, -0.33).normalize().multiplyScalar(D_DEC / 2));
+sphere.rotation.y = Math.PI;                              // u = longitude galactique : l = 0° vers +X, l = 90° vers −Z
+// clic : ignorer la calotte découpée devant la caméra
+sphere.raycast = function (rc, hits) {
+  const tmp = []; THREE.Mesh.prototype.raycast.call(this, rc, tmp);
+  for (const h of tmp) if (!(U.ouvert.value > 0.5 && h.point.clone().normalize().dot(U.camDir.value) > COUPE)) hits.push(h);
+};
+
+// plasma opaque au-delà : lueur sur le bord de la sphère (non cliquable, fiche par son étiquette)
+const plasma = S.part("plasma", "Plasma opaque", {
+  texte: "Au-delà de la surface, on remonte avant 380 000 ans : l'Univers est un plasma de noyaux et d'électrons libres, plus chaud que 3 000 K. La lumière y est sans cesse déviée, comme les phares d'une voiture dans le brouillard : aucune image n'en sort. C'est une limite définitive pour tous les télescopes qui captent la lumière.",
+  chiffres: "Avant ≈ 380 000 ans · plus de 3 000 K · Univers plus de 1 090 fois plus petit qu'aujourd'hui",
+});
+const UP = { camDir: U.camDir, ouvert: U.ouvert, coupe: U.coupe, couleur: { value: lin(COULEURS.orange) }, force: { value: 1 } };
+const coquille = new THREE.Mesh(new THREE.SphereGeometry(1.07, 128, 64), new THREE.ShaderMaterial({
+  uniforms: UP, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false,
+  vertexShader: `varying vec3 vW, vN;
+    void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; vN = normalize(mat3(modelMatrix) * normal); gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: `uniform vec3 camDir, couleur; uniform float ouvert, coupe, force; varying vec3 vW, vN;
+    void main() {
+      if (ouvert > 0.5 && dot(normalize(vW), camDir) > coupe) discard;
+      float k = 1.0 - abs(dot(normalize(vN), normalize(cameraPosition - vW)));
+      gl_FragColor = vec4(couleur * force * pow(k, 2.2) * 0.9, 1.0);
+      #include <colorspace_fragment>
+    }`,
+}));
+plasma.group.add(coquille);
+coquille.raycast = () => {}; // décor : la fiche s'ouvre par l'étiquette, les clics passent au travers
+coquille.scale.setScalar(D_DEC / 2);
+
+// front de la lumière en route (suivie à rebours depuis aujourd'hui) ; avant l'émission, brouillard qui remplit tout
+const front = S.part("front", "La lumière en route", {
+  ancre: new THREE.Vector3(0.25, 0.7, -0.67).normalize().toArray(),
+  texte: "Suivons à rebours la lumière du fond diffus qui nous arrive aujourd'hui. À l'époque choisie, elle était encore en route, quelque part sur cette sphère, et convergeait vers nous de toutes les directions. Plus on remonte le temps, plus elle est loin (en distances d'aujourd'hui) et plus elle est chaude : l'Univers était plus petit, et sa longueur d'onde n'avait pas encore été étirée.",
+  chiffres: "Température = 2,725 K × (taille actuelle de l'Univers ÷ taille à cette époque) · départ à ≈ 3 000 K, ≈ 380 000 ans après le Big Bang",
+});
+const UF = { camDir: U.camDir, ouvert: U.ouvert, coupe: U.coupe, couleur: { value: new THREE.Color() }, opacite: { value: 0.22 } };
+front.group.add(new THREE.Mesh(new THREE.SphereGeometry(1, 96, 48), new THREE.ShaderMaterial({
+  uniforms: UF, transparent: true, depthWrite: false, side: THREE.DoubleSide, toneMapped: false,
+  vertexShader: `varying vec3 vW, vN;
+    void main() { vec4 w = modelMatrix * vec4(position, 1.0); vW = w.xyz; vN = normalize(mat3(modelMatrix) * normal); gl_Position = projectionMatrix * viewMatrix * w; }`,
+  fragmentShader: `uniform vec3 camDir, couleur; uniform float ouvert, coupe, opacite; varying vec3 vW, vN;
+    void main() {
+      if (ouvert > 0.5 && dot(normalize(vW), camDir) > coupe) discard;
+      float k = 1.0 - abs(dot(normalize(vN), normalize(cameraPosition - vW)));
+      gl_FragColor = vec4(couleur, opacite * (0.55 + 0.9 * k * k));
+      #include <colorspace_fragment>
+    }`,
+})));
+front.group.children[0].raycast = () => {}; // idem : ne pas cacher la surface et les galaxies au clic
+
+// ---------- La Terre ----------
+const terre = S.part("terre", "La Terre (nous)", {
+  ancre: [0, 0.42, 0],
+  texte: "Nous sommes au centre de la sphère, mais pas au centre de l'Univers : chaque observateur, où qu'il soit, est au centre de sa propre sphère, à la même distance. Le fond diffus nous arrive de toutes les directions, de jour comme de nuit, avec la même température à 1/1 000 près, et même à 1/100 000 près une fois retiré l'effet de notre propre mouvement. Chaque centimètre cube autour de vous contient environ 411 de ses grains de lumière.",
+  chiffres: "2,725 K · ≈ 411 photons par cm³ · ici, la Terre et le satellite sont très grossis",
+});
+const globe = S.add(terre, mesh(new THREE.SphereGeometry(0.3, 48, 32), M.astre(textures.terre())));
+const haloTerre = halo(0xf6f9fd, 1.4); terre.group.add(haloTerre); // repère visible de loin
+globe.rotation.z = 0.4;
+
+// ---------- Satellite Planck (1 unité locale = 1 m, réduit à 0,1) ----------
+const planckP = S.part("planck", "Satellite Planck", {
+  ancre: SAT.clone().addScaledVector(AXE_PLANCK, 0.48).toArray(),
+  texte: "Le satellite européen Planck a cartographié tout le ciel en micro-ondes de 2009 à 2013, depuis le point L2, à 1,5 million de km de la Terre, à l'abri de sa chaleur. Il tournait sur lui-même une fois par minute, et son télescope, pointé presque à angle droit de l'axe, balayait le ciel en grands cercles. Ses détecteurs les plus sensibles, refroidis à 0,1 K, mesuraient des écarts de quelques millionièmes de degré.",
+  chiffres: "Lancé le 14 mai 2009 · télescope de 1,5 m · 9 bandes de 30 à 857 GHz (0,35 à 10 mm) · détails de 5′ · éteint le 23 octobre 2013",
+  extra: () => `<p>Ses prédécesseurs : COBE (NASA, 1989), qui a montré que le spectre est celui d'un corps noir parfait et détecté les premières taches (prix Nobel 2006), puis WMAP (NASA, 2001-2010).</p>`,
+});
+planckP.etiquette.visible = () => planckP.group.visible && S.camera.position.distanceTo(SAT) < 12; // de près seulement
+// schema.js replace le groupe de l'élément à chaque image : le satellite est posé dans un sous-groupe
+const satRepere = new THREE.Group(); planckP.group.add(satRepere);
+satRepere.position.copy(SAT);
+satRepere.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), AXE_PLANCK);
+satRepere.scale.setScalar(0.1);
+const satTourne = new THREE.Group(); satRepere.add(satTourne);
+{
+  const add = (m) => { S.add(planckP, m); satTourne.add(m); return m; };
+  // panneau solaire tourné vers le Soleil (en bas) et module de service octogonal
+  add(mesh(new THREE.CylinderGeometry(2.1, 2.1, 0.08, 48), M.noir(), 0, 0, 0));
+  add(mesh(new THREE.CylinderGeometry(1.75, 1.85, 1.1, 8), M.feuilleOr(), 0, 0.6, 0));
+  // trois écrans thermiques en « V »
+  for (const [y, r0, r1] of [[1.35, 1.9, 2.15], [1.6, 2.1, 1.85], [1.85, 1.9, 2.2]])
+    add(mesh(new THREE.CylinderGeometry(r1, r0, 0.18, 48, 1, true), M.alu(), 0, y, 0));
+  for (let i = 0; i < 6; i++) {
+    const a = i * Math.PI / 3, b = add(mesh(new THREE.CylinderGeometry(0.04, 0.04, 1.0, 8), M.alu(), 0.9 * Math.cos(a), 2.4, 0.9 * Math.sin(a)));
+    b.rotation.z = 0.15 * Math.cos(a); b.rotation.x = -0.15 * Math.sin(a);
+  }
+  // pare-soleil : écope ouverte du côté de la ligne de visée (+X), télescope à l'intérieur
+  const baffle = add(mesh(new THREE.CylinderGeometry(1.75, 1.75, 1.9, 48, 1, true, Math.PI * 0.85, Math.PI * 1.3), M.alu(), 0, 3.0, 0));
+  baffle.material.side = THREE.DoubleSide;
+  add(mesh(new THREE.CylinderGeometry(1.75, 1.75, 0.06, 48), M.alu(), 0, 2.05, 0));
+  const primaire = add(mesh(new THREE.CylinderGeometry(0.95, 0.95, 0.08, 40), M.miroir(), -0.75, 3.0, 0));
+  primaire.scale.set(1, 1, 0.8); primaire.rotation.z = -1.2;
+  const secondaire = add(mesh(new THREE.CylinderGeometry(0.4, 0.4, 0.06, 32), M.miroir(), 0.35, 2.55, 0));
+  secondaire.rotation.z = 0.9;
+  add(mesh(new THREE.CylinderGeometry(0.28, 0.32, 0.5, 20), M.noir(), -0.25, 2.35, 0));
+}
+// ligne de visée (85° de l'axe) et cercle balayé sur le ciel
+const viseeMat = new THREE.LineBasicMaterial({ color: COULEURS.ambre, transparent: true, opacity: 0.8, depthWrite: false });
+const visee = new THREE.Line(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(), new THREE.Vector3(1, 0, 0)]), viseeMat);
+visee.frustumCulled = false; S.scene.add(visee);
+const balayage = new THREE.LineLoop(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: COULEURS.ambre, transparent: true, opacity: 0.55, depthWrite: false }));
+S.scene.add(balayage);
+const A85 = 85 * Math.PI / 180;
+function poserBalayage() {
+  const e1 = new THREE.Vector3(1, 0, 0).cross(AXE_PLANCK).normalize(), e2 = AXE_PLANCK.clone().cross(e1), pts = [];
+  for (let i = 0; i < 180; i++) {
+    const p = i / 180 * 2 * Math.PI;
+    pts.push(AXE_PLANCK.clone().multiplyScalar(Math.cos(A85)).addScaledVector(e1, Math.sin(A85) * Math.cos(p)).addScaledVector(e2, Math.sin(A85) * Math.sin(p)).multiplyScalar(ep.R * 0.985));
+  }
+  balayage.geometry.dispose(); balayage.geometry = new THREE.BufferGeometry().setFromPoints(pts);
+}
+
+// ---------- Galaxies lointaines (vues telles qu'elles étaient) ----------
+for (const g of GALAXIES) {
+  const p = S.part(g.id, g.nom, { ancre: g.dir.clone().multiplyScalar(g.d / 2 + 0.6).toArray(), texte: g.texte, chiffres: g.chiffres });
+  const pos = g.dir.clone().multiplyScalar(g.d / 2);
+  g.boule = S.add(p, mesh(new THREE.SphereGeometry(0.16, 16, 12), M.lumineux(g.couleur), pos.x, pos.y, pos.z));
+  g.halo = halo(g.couleur, g.taille); g.halo.position.copy(pos); p.group.add(g.halo);
+  g.part = p;
+}
+
+// ---------- Règle des temps de trajet de la lumière (vers la gauche de la vue 3/4) ----------
+const DIR_REGLE = new THREE.Vector3(-0.76, 0, 0.65).normalize();
+const RECULS = [5e9, 10e9, 13e9, 13.5e9];
+const regle = S.part("regle", "Temps de trajet de la lumière", {
+  texte: "Chaque graduation marque d'où vient une lumière qui a voyagé 5, 10, 13 ou 13,5 milliards d'années pour nous parvenir. Les distances sont celles d'aujourd'hui : pendant le voyage, l'espace s'est étiré et la source s'est éloignée. Plus on regarde loin, plus de courts écarts de temps couvrent de grandes distances : les derniers 0,3 milliard d'années de recul couvrent à eux seuls 11 milliards d'années-lumière.",
+  chiffres: "Temps de trajet → distance d'aujourd'hui : 1 milliard d'années → 1 milliard d'al · 5 → 6 · 10 → 16 · 13,5 → 34 · fond diffus : 13,8 → 45",
+});
+const regleLigne = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xc4d0e0, transparent: true, opacity: 0.75, depthWrite: false }));
+regle.group.add(regleLigne);
+regle.ancre.copy(DIR_REGLE).multiplyScalar(9).setY(1.3);
+const graduations = RECULS.map((r) => ({ recul: r, x: 0, ok: false }));
+function poserRegle() {
+  const pts = [DIR_REGLE.clone().multiplyScalar(0.35), DIR_REGLE.clone().multiplyScalar(ep.R)];
+  for (const g of graduations) {
+    g.ok = true;
+    g.x = trajet(AGE - g.recul, AGE) / 2;
+    const c = DIR_REGLE.clone().multiplyScalar(g.x);
+    pts.push(c.clone().setY(-0.35), c.clone().setY(0.35));
+  }
+  regleLigne.geometry.dispose(); regleLigne.geometry = new THREE.BufferGeometry().setFromPoints(pts);
+}
+const TXT_RECUL = ["5 milliards d'années", "10 milliards", "13 milliards", "13,5 milliards"];
+graduations.forEach((g, i) => S.label(TXT_RECUL[i], () => DIR_REGLE.clone().multiplyScalar(g.x).setY(i % 2 ? -1.6 : -0.5),
+  { lumiere: true, visible: () => regle.group.visible && g.ok }));
+
+// ---------- Lumière du fond diffus : rayons de la sphère vers la Terre ----------
+const rayons = faisceau(0.7, 1.3, 64);
+S.scene.add(rayons.group);
+const DIRS_RAYONS = [];
+for (let i = 0; i < 14; i++) { // directions réparties (spirale de Fibonacci)
+  const y = 1 - (i + 0.5) / 14 * 2, r = Math.sqrt(1 - y * y), p = i * 2.39996;
+  DIRS_RAYONS.push(new THREE.Vector3(r * Math.cos(p), y, r * Math.sin(p)));
+}
+function poserRayons() {
+  rayons.poser(DIRS_RAYONS.map((d) => {
+    const pts = [];
+    const r1 = Math.max(0.34, ep.rF);  // la lumière n'est allée que jusqu'au front
+    for (let k = 0; k <= 4; k++) pts.push(d.clone().multiplyScalar(ep.R * 0.99 + (r1 - ep.R * 0.99) * k / 4));
+    return { pts, cols: SEG };
+  }));
+}
+
+// ---------- Étiquettes libres ----------
+S.label("Lumière du fond diffus", () => DIRS_RAYONS[4].clone().multiplyScalar((ep.R + Math.max(0.34, ep.rF)) / 2), { lumiere: true, visible: () => rayons.group.visible && ep.rF < ep.R * 0.8 });
+S.label("Premières étoiles, puis âges sombres", () => DIR_REGLE.clone().multiplyScalar((GALAXIES[2].d / 2 + ep.R) / 2).setY(3.2),
+  { lumiere: true, visible: () => regle.group.visible });
+S.label("Plus chaud : on va vers lui à 370 km/s", () => DIP.clone().multiplyScalar(ep.R * 0.9), { lumiere: true, visible: () => S.state.dipole && !ep.opaque });
+S.label("Plus froid : on s'en éloigne", () => DIP.clone().multiplyScalar(-ep.R * 0.9), { lumiere: true, visible: () => S.state.dipole && !ep.opaque });
+
+// ---------- Époque : taille et couleur de la sphère ----------
+function majEpoque(t) {
+  calculerEpoque(t);
+  const cn = corpsNoir(ep.T);
+  U.base.value.setRGB(...cn.rvb);
+  U.lum.value = Math.min(1.25, Math.max(0, 1 + Math.log10(cn.Y / Y_DEC) / 10));
+  // vraies couleurs tant que la lumière est visible, fausses couleurs en dessous de ≈ 700 K
+  U.mode.value = ep.opaque ? 0 : THREE.MathUtils.clamp((1100 - ep.T) / 400, 0, 1);
+  U.uniforme.value = ep.opaque ? 1 : 0;
+  // en dessous de 1 100 K, fondu vers une lueur orange (fausses couleurs), en même temps que la carte
+  const fondu = THREE.MathUtils.clamp((1100 - ep.T) / 400, 0, 1);
+  UP.couleur.value.setRGB(...cn.rvb).multiplyScalar(Math.max(0.35, Math.min(1, U.lum.value)));
+  UP.couleur.value.lerp(lin(COULEURS.orange).multiplyScalar(0.55), fondu);
+  // front de lumière : teinte de la lumière à cet instant (pâle quand elle est invisible à l'œil), brouillard avant l'émission
+  front.group.scale.setScalar(Math.min(ep.rF, ep.R * 0.995)); // juste sous la surface : pas de scintillement
+  UF.couleur.value.setRGB(...cn.rvb).multiplyScalar(Math.max(0.2, Math.min(1, U.lum.value)));
+  UF.couleur.value.lerp(lin(COULEURS.etoile), fondu);
+  UF.opacite.value = ep.opaque ? 0.75 : 0.22;
+  for (const g of GALAXIES) g.part.group.visible = ep.t >= g.tEmis; // on la montre à partir de l'époque où sa lumière est partie
+  poserRayons();
+  apercuSale = true;
+}
+
+// ---------- Encart : le spectre ----------
+let apercuSale = true, largeurApercu = 0;
+const ENCRE = "#c4d0e0", FILET = "rgba(255,255,255,0.12)", DOUX = "rgba(196,208,224,0.55)";
+const police = (w) => (w < 280 ? "9px Arial" : "10.5px Arial");
+/** Couleur approximative d'une longueur d'onde visible (nm). */
+function arcEnCiel(l) {
+  const P = [[380, 0.38, 0.1, 0.55], [440, 0.25, 0.2, 1], [490, 0.1, 0.75, 1], [510, 0.15, 0.95, 0.35], [580, 1, 0.95, 0.1], [645, 1, 0.25, 0.08], [750, 0.45, 0.05, 0.05]];
+  let k = 0; while (k < P.length - 2 && l > P[k + 1][0]) k++;
+  const [a, b] = [P[k], P[k + 1]], f = Math.min(1, Math.max(0, (l - a[0]) / (b[0] - a[0])));
+  return `rgb(${[1, 2, 3].map((i) => Math.round(255 * (a[i] + (b[i] - a[i]) * f))).join(",")})`;
+}
+function dessinerSpectre() {
+  const ap = S.apercu, cv = ap.canvas, W = cv.clientWidth; if (!W) return;
+  const H = Math.round(W * 0.62), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; }
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  const court = W < 300, x0 = 8, x1 = W - 8, L0 = -7, L1 = 0;          // de 100 nm à 1 m
+  const X = (m) => x0 + (Math.log10(m) - L0) / (L1 - L0) * (x1 - x0);
+  const yBande = H - 34, hBande = 12, yBas = yBande - 6, yHaut = 30;
+  // domaines de longueurs d'onde
+  ctx.font = police(W); ctx.textBaseline = "top"; ctx.textAlign = "center";
+  const domaines = [[1e-7, 3.8e-7, "UV", "rgba(176,98,255,0.25)"], [7.5e-7, 1e-3, "infrarouge", "rgba(255,107,94,0.18)"], [1e-3, 1, "micro-ondes", "rgba(196,208,224,0.16)"]];
+  for (const [a, b, nom, c] of domaines) {
+    ctx.fillStyle = c; ctx.fillRect(X(a), yBande, X(b) - X(a), hBande);
+    ctx.fillStyle = ENCRE; if (nom !== "UV") ctx.fillText(court && nom === "infrarouge" ? "IR" : nom, (X(a) + X(b)) / 2, yBande + hBande + 3);
+  }
+  for (let l = 380; l < 750; l += 2) { ctx.fillStyle = arcEnCiel(l); ctx.fillRect(X(l * 1e-9), yBande, X((l + 2) * 1e-9) - X(l * 1e-9) + 0.5, hBande); }
+  ctx.fillStyle = ENCRE; if (!court) ctx.fillText("visible", X(5.3e-7), yBande + hBande + 3);
+  ctx.strokeStyle = FILET; ctx.strokeRect(x0 - 0.5, yBande - 0.5, x1 - x0 + 1, hBande + 1);
+  // graduations : 1 µm, 1 mm, 1 cm, 10 cm
+  ctx.strokeStyle = DOUX; ctx.fillStyle = DOUX;
+  for (const [m, t] of [[1e-6, "1 µm"], [1e-3, "1 mm"], [1e-2, "1 cm"], [1e-1, "10 cm"]]) {
+    ctx.beginPath(); ctx.moveTo(X(m), yBande - 4); ctx.lineTo(X(m), yBande); ctx.stroke();
+    ctx.textBaseline = "bottom"; ctx.fillText(t, X(m), yBande - 5); ctx.textBaseline = "top";
+  }
+  // repères : Planck, Penzias et Wilson, télévision
+  const reperes = [[3.5e-4, 1e-2, court ? "Planck" : "bandes de Planck"], [0.0735, 0.0735, court ? "" : "Penzias et Wilson"], [0.38, 0.64, court ? "" : "télévision"]];
+  ctx.textBaseline = "top";
+  reperes.forEach(([a, b, t], i) => {
+    const y = 4 + (i % 2) * 12, xa = X(a), xb = Math.max(X(b), xa + 2);
+    ctx.strokeStyle = "rgba(246,249,253,0.7)"; ctx.fillStyle = "rgba(246,249,253,0.12)";
+    ctx.fillRect(xa, yHaut - 2, xb - xa, yBas - yHaut + 2);
+    ctx.beginPath(); ctx.moveTo(xa, y + 11); ctx.lineTo(xb, y + 11); ctx.stroke();
+    ctx.fillStyle = ENCRE; ctx.textAlign = i === 2 ? "right" : "center"; ctx.fillText(t, i === 2 ? x1 : (xa + xb) / 2, y);
+  });
+  ctx.textAlign = "center";
+  // courbes du corps noir (chacune ramenée à son maximum : sur une échelle logarithmique, la forme ne change pas)
+  const courbe = (T, style, tirets, remplir) => {
+    const bmax = planck(wien(T), T), n = 260, pts = [];
+    for (let i = 0; i <= n; i++) { const lg = L0 + i / n * (L1 - L0), m = 10 ** lg; pts.push([X(m), yBas - planck(m, T) / bmax * (yBas - yHaut)]); }
+    if (remplir) { // part visible sous la courbe
+      for (let l = 380; l < 750; l += 2) {
+        const v = planck(l * 1e-9, T) / bmax; if (v < 0.002) continue;
+        ctx.fillStyle = arcEnCiel(l); ctx.globalAlpha = 0.55; ctx.fillRect(X(l * 1e-9), yBas - v * (yBas - yHaut), X((l + 2) * 1e-9) - X(l * 1e-9) + 0.5, v * (yBas - yHaut));
+      }
+      ctx.globalAlpha = 1;
+    }
+    ctx.setLineDash(tirets ? [3, 3] : []); ctx.strokeStyle = style; ctx.lineWidth = tirets ? 1 : 1.6;
+    ctx.beginPath(); pts.forEach(([x, y], i) => (i ? ctx.lineTo(x, y) : ctx.moveTo(x, y))); ctx.stroke(); ctx.setLineDash([]); ctx.lineWidth = 1;
+  };
+  const T_EM = T0 / A_DEC;
+  if (Math.abs(Math.log(ep.T / T_EM)) > 0.05) courbe(T_EM, "rgba(255,200,97,0.6)", true);
+  if (Math.abs(Math.log(ep.T / T0)) > 0.05) courbe(T0, "rgba(255,107,94,0.6)", true);
+  courbe(ep.T, "#f6f9fd", false, true);
+  // maximum (loi de Wien)
+  const lm = wien(ep.T), xm = X(lm);
+  ctx.setLineDash([2, 3]); ctx.strokeStyle = "rgba(255,200,97,0.8)"; ctx.beginPath(); ctx.moveTo(xm, yHaut); ctx.lineTo(xm, yBas); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = "#ffc861"; ctx.textBaseline = "top"; ctx.textAlign = xm > W * 0.6 ? "right" : "left";
+  ctx.fillText(`${temperature(ep.T)} : max. ${longueur(lm)}`, xm + (xm > W * 0.6 ? -4 : 4), yHaut + 1);
+  ctx.strokeStyle = FILET; ctx.beginPath(); ctx.moveTo(x0, yBas); ctx.lineTo(x1, yBas); ctx.stroke();
+
+  // légende : où en est la lumière
+  const age = `<strong>Univers âgé de ${duree(ep.t)}.</strong>`;
+  let t;
+  if (ep.opaque) t = `<p>${age} Un plasma opaque à ${temperature(ep.T)} remplit tout : la lumière rebondit sans cesse sur les électrons libres, comme dans un brouillard éblouissant. Impossible de voir au loin.</p>`;
+  else {
+    const dom = lm < 3.8e-7 ? "ultraviolet" : lm < 7.5e-7 ? "visible" : lm < 1e-3 ? "infrarouge" : "micro-ondes";
+    const vu = ep.T > 2500 ? "elle brille d'un jaune-orangé éclatant" : ep.T > 1500 ? "elle brille orange" : ep.T > 1100 ? "elle rougeoie"
+      : ep.T > 700 ? "elle n'est plus qu'une lueur rouge très sombre : fausses couleurs" : "elle est invisible à l'œil : fausses couleurs";
+    const etire = ep.a / A_DEC, plusPetit = 1 / ep.a;
+    const ou = ep.aujourdhui ? "La lumière du fond diffus nous arrive" : "La lumière du fond diffus que nous recevons aujourd'hui est en route";
+    t = `<p>${age} ${ou}, à ${temperature(ep.T)}, maximum vers ${longueur(lm)} (${dom}) : ${vu}.</p>`
+      + `<p>${etire < 1.05 ? "Elle vient de partir" : `Étirée ${nb(sig(etire, etire < 100 ? 2 : 3))} fois depuis son départ`}`
+      + `${ep.aujourdhui ? "" : ` · encore ${duree(AGE - ep.t)} de trajet`}${plusPetit > 1.05 ? ` · Univers ${nb(sig(plusPetit, 3))} fois plus petit qu'aujourd'hui` : ""}.</p>`;
+  }
+  if (ap.legende.innerHTML !== t) ap.legende.innerHTML = t;
+}
+
+// ---------- Animation ----------
+const cam = new THREE.Vector3(), v = new THREE.Vector3(), qSat = new THREE.Quaternion();
+S.onFrame(({ time }) => {
+  cam.copy(S.camera.position);
+  const dCam = cam.length();
+  U.camDir.value.copy(cam).normalize();
+  U.ouvert.value = S.state.ouverte && dCam > ep.R * 1.08 ? 1 : 0;
+  U.surbrillance.value = S.state.selected === "surface" ? 0.22 : S.state.hovered === "surface" ? 0.1 : 0;
+  UP.force.value = S.state.selected === "plasma" ? 1.6 : 1;
+  // le plasma se voit sur le pourtour, vu de dehors : son étiquette s'y pose, en bas
+  plasma.group.visible = dCam > ep.R * 1.1;
+  if (plasma.group.visible) {
+    v.set(0, 1, 0).addScaledVector(U.camDir.value, -U.camDir.value.y).normalize();
+    plasma.ancre.copy(v).multiplyScalar(-ep.R * 1.04).addScaledVector(U.camDir.value, 0.2 * ep.R);
+  }
+  // près de la Terre (vue depuis la Terre), on cache ce qui partirait de l'œil
+  const dansLaTerre = dCam < 0.45;
+  rayons.group.visible = S.state.lumiere && !ep.opaque && !dansLaTerre;
+  regle.group.visible = !ep.opaque && !dansLaTerre;
+  planckP.group.visible = !dansLaTerre;
+  front.group.visible = ep.rF > 0.45;
+  haloTerre.visible = dCam > 4;
+  rayons.animer(time, 4);
+  // galaxies : taille apparente bornée quand la caméra s'en approche (vue depuis la Terre)
+  for (const g of GALAXIES) { const k = Math.min(1, g.boule.position.distanceTo(cam) / 15); g.boule.scale.setScalar(k); g.halo.scale.setScalar(g.taille * k); }
+  // satellite : un tour par minute (vitesse réelle)
+  satTourne.rotation.y = time * 2 * Math.PI / 60;
+  const pres = cam.distanceTo(SAT) < 6 || S.state.selected === "planck";
+  visee.visible = balayage.visible = pres && planckP.group.visible && !ep.opaque;
+  if (visee.visible) {
+    v.set(Math.sin(A85), Math.cos(A85), 0).applyQuaternion(satTourne.getWorldQuaternion(qSat)).normalize();
+    // intersection de la visée avec la sphère
+    const b = SAT.dot(v), c = SAT.lengthSq() - (ep.R * 0.985) ** 2, s = -b + Math.sqrt(b * b - c);
+    const P = visee.geometry.attributes.position;
+    P.setXYZ(0, SAT.x, SAT.y, SAT.z); P.setXYZ(1, SAT.x + v.x * s, SAT.y + v.y * s, SAT.z + v.z * s); P.needsUpdate = true;
+  }
+  const w = S.apercu.canvas.clientWidth;
+  if (apercuSale || w !== largeurApercu) { largeurApercu = w; apercuSale = false; dessinerSpectre(); }
+});
+
+poserRegle(); poserBalayage(); // une fois : la surface ne change pas de taille
+S.start();          // start() règle le curseur « Âge », donc l'époque de départ
+</script>
+</body>
+</html>
