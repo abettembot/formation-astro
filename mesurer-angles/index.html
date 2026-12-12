@@ -1,0 +1,894 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mesurer le ciel avec la main</title>
+<meta name="description" content="Schéma 3D interactif : mesurer les angles du ciel avec la main tendue (petit doigt 1°, poing 10°, main 22°) et relier les angles aux durées, 1 h = 15°, sous le vrai ciel de Rouvroy.">
+<link rel="stylesheet" href="../commun/charte.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.186.1/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.186.1/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import { createSchema, THREE, COULEURS, materiaux as M, mesh, legende, css, teinteBV } from "../commun/schema.js";
+import { ETOILES, TRACES, CONSTELLATIONS } from "../commun/ciel.js";
+
+// ---------- Échelle et repères ----------
+// 1 unité = 1 m. L'origine est l'œil de l'observateur, au centre de la sphère céleste (rayon 10 m, symbolique) :
+// ainsi les angles vus depuis l'œil sont exacts. Le sol est 1,6 m plus bas.
+// Repère local : zénith = +Y, nord = −Z, sud = +Z, est = +X, ouest = −X.
+// Sphère céleste : groupe « sphere » dont l'axe Y local vise le pôle nord céleste ;
+// le groupe « voute » tourne autour de cet axe et porte les étoiles (ascension droite α, déclinaison δ).
+// La main est dessinée en centimètres, à plat, à D = 57,3 cm de l'œil : à cette distance, 1 cm couvre 1°.
+const DEG = Math.PI / 180;
+const LAT = 49 + 38 / 60 + 55 / 3600;   // Rouvroy-les-Merles (Oise), commune du club : 49° 38′ 55″ N
+const LON = 2 + 21 / 60 + 31 / 3600;    // 2° 21′ 31″ E
+const ANNEE = 2027, J2000 = Date.UTC(2000, 0, 1, 12), JOUR = Date.UTC(ANNEE, 0, 15);   // nuit du 15 au 16 janvier 2027
+const H_DEPART = 22.75;                 // 22 h 45, heure d'hiver (UTC + 1) : Orion passe plein sud
+const R = 10, Y_SOL = -1.6;
+const CM = 0.01, D = 0.573;             // la main à 57,3 cm de l'œil
+const VITESSES = [1, 60, 240, 900, 3600]; // secondes de ciel par seconde d'animation
+
+// ---------- Calculs astronomiques ----------
+const mod = (v, m) => ((v % m) + m) % m;
+/** Heure sidérale locale (degrés) à l'heure légale h de la nuit du 15 janvier (h > 24 : le 16 au matin). */
+const tsl = (h) => mod(280.46061837 + 360.98564736629 * ((JOUR - J2000) / 864e5 + (h - 1) / 24) + LON, 360);
+/** Précession J2000 → 2027 (Meeus, chap. 21) : les étoiles du catalogue sont données pour l'an 2000. */
+function precession(ad, dec) {
+  const T = (ANNEE + 0.04 - 2000) / 100, s = 1 / 3600;
+  const zeta = 2306.2181 * T * s * DEG, z = 2306.2181 * T * s * DEG, th = 2004.3109 * T * s * DEG;
+  const a = ad * DEG + zeta, d = dec * DEG;
+  const A = Math.cos(d) * Math.sin(a), B = Math.cos(th) * Math.cos(d) * Math.cos(a) - Math.sin(th) * Math.sin(d);
+  const C = Math.sin(th) * Math.cos(d) * Math.cos(a) + Math.cos(th) * Math.sin(d);
+  return [mod((Math.atan2(A, B) + z) / DEG, 360), Math.asin(C) / DEG];
+}
+/** Angle (degrés) entre deux directions. */
+const ecart = (u, v) => Math.acos(Math.min(1, Math.max(-1, u.dot(v)))) / DEG;
+/** Direction obtenue en tournant u vers v d'un angle a (degrés), sur le grand cercle qui les joint. */
+function versA(u, v, a) {
+  const axe = new THREE.Vector3().crossVectors(u, v);
+  if (axe.lengthSq() < 1e-12) return u.clone();
+  return u.clone().applyAxisAngle(axe.normalize(), a * DEG);
+}
+
+// ---------- Mise en forme ----------
+const fmt = (v, n = 0) => v.toLocaleString("fr-FR", { minimumFractionDigits: n, maximumFractionDigits: n });
+const fmtHeure = (h) => { const m = Math.round(mod(h, 24) * 60) % 1440; return `${Math.floor(m / 60)} h ${String(m % 60).padStart(2, "0")}`; };
+const fmtDuree = (h) => {
+  const m = Math.round(h * 60);
+  if (m < 60) return `${m} min`;
+  return `${Math.floor(m / 60)} h${m % 60 ? " " + String(m % 60).padStart(2, "0") : ""}`;
+};
+// espaces insécables : la valeur tient sur une ligne, sa largeur ne change pas (la colonne du panneau ne saute pas)
+const fmtVitesse = (i) => ["temps réel", "1 min par s", "4 min par s", "15 min par s", "1 h par s"][i].replace(/ /g, " ");
+
+// =====================================================================
+//  LA MAIN : six mesures, dessinées en centimètres (vue du dos de la main droite, doigts en haut)
+// =====================================================================
+// Formes : bloc (dos de la main ou poing), doigt (tronc de cône arrondi, de la base au bout), bosse (jointure repliée).
+// p0 et p1 : les deux bords qui servent à viser ; l'angle mesuré est celui de p0p1 vu depuis l'œil, à D.
+const bloc = (x0, y0, x1, y1, r) => ({ t: "bloc", x0, y0, x1, y1, r });
+const doigt = (bx, by, rb, x, y, rt, ongle = true) => ({ t: "doigt", bx, by, rb, x, y, rt, ongle });
+const bosse = (x, y, r) => ({ t: "bosse", x, y, r });
+const poignet = (x, y, x2, y2) => doigt(x, y, 2.7, x2, y2, 2.5, false);
+const POSES = [
+  { id: "petit", nom: "Petit doigt", court: "petit doigt", p0: [-0.5, 0], p1: [0.5, 0], haut: 0.5, coude: [-3.9, -16.2],
+    formes: [poignet(-4.5, -12.6, -3.9, -16.2), bloc(-9.5, -13.5, 0.6, -6.2, 1.8),
+      bosse(-7.7, -6.3, 1.25), bosse(-5.2, -6.2, 1.25), bosse(-2.7, -6.3, 1.2), doigt(-0.55, -6.6, 0.62, 0, 0, 0.5)],
+    texte: "Bras tendu, le petit doigt couvre environ 1°. C'est deux fois le diamètre de la pleine Lune : deux Lunes côte à côte tiennent derrière. Le ciel tourne de 1° en 4 minutes : en un quart d'heure, une étoile proche de l'équateur céleste avance de près de quatre petits doigts.",
+    chiffres: "≈ 1 cm de large à ≈ 57 cm de l'œil · pleine Lune et Soleil : 0,5° · 1° = 4 min de rotation du ciel" },
+  { id: "pouce", nom: "Pouce", court: "pouce", p0: [-1, 0], p1: [1, 0], haut: 1, coude: [3.1, -16.2],
+    formes: [poignet(2.5, -12.4, 3.1, -16.2), bloc(-1.6, -13.2, 8.2, -4.4, 1.8),
+      doigt(2.6, -5.6, 1.15, 8.3, -5.4, 1.05, false), doigt(2.6, -7.9, 1.15, 8.6, -7.8, 1.05, false),
+      doigt(2.6, -10.1, 1.1, 8.3, -10.1, 1.0, false), doigt(2.6, -12.1, 1.0, 7.6, -12.2, 0.9, false),
+      doigt(0.3, -5.8, 1.2, 0, 0, 1)],
+    texte: "Le pouce dressé, bras tendu, couvre environ 2°, la largeur de quatre pleines Lunes. Il sert pour les petits écarts : les trois étoiles de la ceinture d'Orion tiennent derrière un pouce et demi.",
+    chiffres: "≈ 2 cm de large · ceinture d'Orion : 2,7° de Mintaka à Alnitak · 2° = 8 min de rotation du ciel" },
+  { id: "trois", nom: "Trois doigts", court: "trois doigts", p0: [-2.5, 0], p1: [2.5, 0], haut: 1.65, coude: [0.6, -17.2],
+    formes: [poignet(0, -14.2, 0.6, -17.2), bloc(-4.4, -15.0, 4.4, -6.6, 1.8), bosse(3.4, -6.9, 1.05),
+      doigt(-3.0, -7.2, 1.05, -1.67, 0, 0.83), doigt(1.4, -7.2, 1.0, 1.67, 0, 0.83), doigt(-0.8, -7.0, 1.05, 0, 0.8, 0.85)],
+    texte: "L'index, le majeur et l'annulaire serrés couvrent environ 5°. C'est l'écart entre Merak et Dubhe, les deux étoiles du bord de la casserole de la Grande Ourse qui montrent la Polaire.",
+    chiffres: "≈ 5 cm de large · Merak–Dubhe 5,4° · Castor–Pollux 4,5° · 5° = 20 min de rotation du ciel" },
+  { id: "poing", nom: "Poing", court: "poing", p0: [-5.01, 0], p1: [5.01, 0], haut: 1.25, coude: [0.9, -11.6],
+    formes: [poignet(0.3, -7.4, 0.9, -11.6), bloc(-5.01, -8.6, 5.01, -0.3, 1.8),
+      bosse(-3.76, 0, 1.25), bosse(-1.25, 0.1, 1.25), bosse(1.25, 0.05, 1.25), bosse(3.76, -0.1, 1.25)],
+    texte: "Le poing fermé, bras tendu, couvre environ 10°, d'un bord à l'autre des jointures. C'est la mesure la plus utile : on empile les poings pour mesurer une hauteur au-dessus de l'horizon. Une étoile proche de l'équateur céleste avance d'un poing et demi par heure.",
+    chiffres: "≈ 10 cm d'un bord à l'autre · Dubhe–Megrez 10,2° · hauteur de la Polaire : 5 poings · 10° = 40 min de rotation du ciel" },
+  { id: "cornes", nom: "Cornes", court: "cornes", p0: [-7.55, 0], p1: [7.55, 0], haut: 0.8, coude: [0.6, -17.0],
+    formes: [poignet(0, -13.8, 0.6, -17.0), bloc(-4.4, -14.6, 4.4, -6.2, 1.8), bosse(-0.9, -6.3, 1.2), bosse(1.5, -6.4, 1.15),
+      doigt(-3.1, -6.8, 1.05, -6.75, 0, 0.8), doigt(3.7, -6.6, 0.75, 6.95, 0, 0.6)],
+    texte: "L'index et le petit doigt écartés, les autres repliés : environ 15° d'un bout à l'autre. Le ciel tourne de 15° en une heure : une étoile proche de l'équateur céleste passe d'une corne à l'autre.",
+    chiffres: "≈ 15 cm de bout à bout · 15° = 1 h de rotation du ciel" },
+  { id: "main", nom: "Main ouverte", court: "main ouverte", p0: [-11.14, 0], p1: [11.14, 0], haut: 9.4, coude: [0.6, -12.6],
+    formes: [poignet(0, -8.6, 0.6, -12.6), bloc(-4.4, -9.6, 4.4, -0.6, 2.0),
+      doigt(-4.4, -6.0, 1.25, -10.14, 0, 1.0), doigt(-3.2, -1.2, 1.0, -5.6, 7.4, 0.8), doigt(1.5, -1.0, 0.95, 5.2, 7.2, 0.78),
+      doigt(3.7, -1.6, 0.8, 10.54, 0, 0.6), doigt(-0.9, -0.9, 1.0, 0.2, 8.6, 0.82)],
+    texte: "La main grande ouverte, du bout du pouce au bout du petit doigt : 22 à 25° selon les mains. La Grande Ourse entière, de Dubhe au bout du manche, dépasse à peine d'une main ouverte.",
+    chiffres: "≈ 22 cm de bout à bout · Dubhe–Alkaid 25,7° · 22° ≈ 1 h 30 de rotation du ciel" },
+];
+for (const p of POSES) {
+  const w = Math.hypot(p.p1[0] - p.p0[0], p.p1[1] - p.p0[1]);
+  p.angle = 2 * Math.atan(w * CM / 2 / D) / DEG;   // angle vu depuis l'œil
+}
+const pose = (id) => POSES.find((p) => p.id === id);
+
+// ---------- Dessin des poses sur canvas ----------
+const E = 18, N_TEX = 1024;   // le canvas couvre 36 cm × 36 cm autour du point visé
+function tracer(ctx, f) {
+  ctx.beginPath();
+  if (f.t === "bloc") ctx.roundRect(f.x0, f.y0, f.x1 - f.x0, f.y1 - f.y0, f.r);
+  else if (f.t === "bosse") ctx.arc(f.x, f.y, f.r, 0, 2 * Math.PI);
+  else {
+    // enveloppe de deux cercles : base (rayon rb) et bout du doigt (rayon rt)
+    const dx = f.x - f.bx, dy = f.y - f.by, d = Math.hypot(dx, dy), phi = Math.atan2(dy, dx);
+    const al = Math.acos(Math.min(1, Math.max(-1, (f.rb - f.rt) / d)));
+    ctx.arc(f.bx, f.by, f.rb, phi + al, phi + 2 * Math.PI - al);
+    ctx.arc(f.x, f.y, f.rt, phi - al, phi + al);
+    ctx.closePath();
+  }
+}
+function toile() {
+  const cv = document.createElement("canvas"); cv.width = cv.height = N_TEX;
+  const ctx = cv.getContext("2d");
+  const s = N_TEX / (2 * E);
+  ctx.setTransform(s, 0, 0, -s, N_TEX / 2, N_TEX / 2);   // centimètres, y vers le haut
+  return { cv, ctx };
+}
+/** La main en silhouette, à contre-jour sous le ciel nocturne : peau sombre, liseré clair. */
+function dessinerPeau(p) {
+  const { cv, ctx } = toile();
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = "rgba(196,208,224,0.55)"; ctx.lineWidth = 0.35;
+  for (const f of p.formes) { tracer(ctx, f); ctx.stroke(); }
+  const g = ctx.createRadialGradient(0, -5, 1, 0, -5, 16);
+  g.addColorStop(0, "#7d6252"); g.addColorStop(1, "#4b392e");
+  for (const f of p.formes) {
+    tracer(ctx, f); ctx.fillStyle = g; ctx.fill();
+    if (f.t !== "bloc" && !(f.t === "doigt" && !f.ongle && f.rb > 2)) { ctx.strokeStyle = "rgba(28,20,16,0.75)"; ctx.lineWidth = 0.1; ctx.stroke(); }
+    if (f.t === "doigt" && f.ongle) {
+      const phi = Math.atan2(f.y - f.by, f.x - f.bx);
+      ctx.save(); ctx.translate(f.x - Math.cos(phi) * f.rt * 0.75, f.y - Math.sin(phi) * f.rt * 0.75); ctx.rotate(phi - Math.PI / 2);
+      ctx.beginPath(); ctx.roundRect(-f.rt * 0.6, -f.rt * 0.85, f.rt * 1.2, f.rt * 1.55, f.rt * 0.45);
+      ctx.fillStyle = "#93796a"; ctx.fill(); ctx.restore();
+    }
+    if (f.t === "bosse") {
+      ctx.beginPath(); ctx.arc(f.x - f.r * 0.2, f.y + f.r * 0.25, f.r * 0.45, 0, 2 * Math.PI);
+      ctx.fillStyle = "rgba(160,130,112,0.35)"; ctx.fill();
+    }
+  }
+  return cv;
+}
+/** Le gabarit d'une main posée plus tôt : son seul contour, en ambre. */
+function dessinerGabarit(p) {
+  const { cv, ctx } = toile();
+  const formes = p.formes.slice(1);   // sans le poignet
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = css(COULEURS.ambre); ctx.lineWidth = 0.55;
+  for (const f of formes) { tracer(ctx, f); ctx.stroke(); }
+  ctx.globalCompositeOperation = "destination-out";
+  for (const f of formes) { tracer(ctx, f); ctx.fill(); }
+  ctx.globalCompositeOperation = "source-over";
+  ctx.fillStyle = rgba(COULEURS.ambre, 0.1);
+  for (const f of formes) { tracer(ctx, f); ctx.fill(); }
+  return cv;
+}
+/** Couleur 3D (COULEURS) en rgba pour le canvas. */
+function rgba(hex, a) { return `rgba(${hex >> 16 & 255},${hex >> 8 & 255},${hex & 255},${a})`; }
+const texture = (cv) => { const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; t.anisotropy = 8; return t; };
+for (const p of POSES) { p.toile = dessinerPeau(p); p.tex = texture(p.toile); p.texG = texture(dessinerGabarit(p)); }
+
+// =====================================================================
+//  LES EXERCICES
+// =====================================================================
+const HIP = { Polaire: 11767, Mintaka: 25930, Alnilam: 26311, Alnitak: 26727, Merak: 53910, Dubhe: 54061, Megrez: 59774,
+  Alkaid: 67301, Castor: 36850, Pollux: 37826, "Bételgeuse": 27989, Rigel: 24436 };
+const EXOS = [
+  { id: "libre", label: "Main libre", libre: true,
+    texte: "La main suit votre regard. Dans une vue « Face au… », glissez pour viser, choisissez une mesure et posez-la entre deux étoiles. Le curseur « Rotation de la main » la tourne, par exemple pour empiler les poings depuis l'horizon." },
+  { id: "lune", label: "La Lune et le petit doigt", libre: true, pose: "petit",
+    texte: "Posez le petit doigt sur la pleine Lune : elle tient deux fois derrière. Près de l'horizon, la Lune paraît énorme, mais le petit doigt la cache toujours aussi bien : c'est une illusion de notre cerveau, pas un vrai changement de taille." },
+  { id: "ceinture", label: "Ceinture d'Orion", a: "Mintaka", b: "Alnitak", pose: "pouce", vue: "sud", fov: 32, h: H_DEPART,
+    texte: "Les trois étoiles de la ceinture d'Orion s'étendent sur 2,7°, de Mintaka à Alnitak : un pouce et demi." },
+  { id: "merak", label: "Merak → Dubhe", a: "Merak", b: "Dubhe", pose: "trois", vue: "nord", fov: 42, h: H_DEPART,
+    texte: "Les deux étoiles du bord avant de la casserole, à l'opposé du manche, sont à 5,4° l'une de l'autre : trois doigts serrés. En reportant cet écart un peu plus de cinq fois au-delà de Dubhe, on tombe sur la Polaire, à 28,7° de Dubhe." },
+  { id: "gemeaux", label: "Castor → Pollux", a: "Castor", b: "Pollux", pose: "trois", vue: "sud", fov: 42, h: 24,
+    texte: "Les deux têtes des Gémeaux sont à 4,5° l'une de l'autre : un peu moins que trois doigts." },
+  { id: "bol", label: "Dubhe → Megrez", a: "Dubhe", b: "Megrez", pose: "poing", vue: "nord", fov: 52, h: H_DEPART,
+    texte: "Le bord ouvert de la casserole, de Dubhe à Megrez, là où commence le manche, mesure 10,2° : un poing." },
+  { id: "orion", label: "Bételgeuse → Rigel", a: "Bételgeuse", b: "Rigel", pose: "poing", n: 2, vue: "sud", fov: 62, h: H_DEPART,
+    texte: "De l'épaule d'Orion à son pied, de Bételgeuse à Rigel : 18,6°, presque deux poings. On pose le premier poing contre Bételgeuse, le second juste après." },
+  { id: "ourse", label: "Dubhe → Alkaid", a: "Dubhe", b: "Alkaid", pose: "main", vue: "nord", fov: 72, h: H_DEPART,
+    texte: "La Grande Ourse entière, de Dubhe au bout du manche, Alkaid : 25,7°. Elle dépasse un peu d'une main grande ouverte, qui couvre 22 à 25°." },
+  { id: "polaire", label: "Hauteur de la Polaire", a: "horizon", b: "Polaire", pose: "poing", n: 5, vue: "nord", fov: 88, h: H_DEPART,
+    texte: "On empile les poings depuis l'horizon nord : il en faut cinq pour atteindre la Polaire. La hauteur du pôle céleste est égale à la latitude du lieu, 49,6° à Rouvroy, et celle de la Polaire, à 0,6° près. À Marseille (43,3° N), quatre poings et un tiers suffiraient." },
+  { id: "heure", label: "Une heure de rotation", a: "Alnilam", b: "Alnilam", pose: "cornes", vue: "sud", fov: 50 },
+];
+const exo = (id) => EXOS.find((e) => e.id === id);
+
+// ---------- État ----------
+const sim = { h: H_DEPART, exo: "polaire", pose: "poing", roll: 0, h0: H_DEPART };
+let pilote = false;
+const regardLibre = new THREE.Vector3();   // direction visée par la main libre (fixée dans les vues « Face au… »)
+
+const S = createSchema({
+  surtitre: "Support de formation · Ciel",
+  titre: "Mesurer le ciel avec la main",
+  sousTitre: "Exemple : Rouvroy, 49° 39′ N · 15 janvier, 22 h 45",
+  distanceMax: 70,
+  commandes: [
+    { type: "raccourcis", id: "mesure", label: "Mesure", boutons: POSES.map((p) => ({ id: "m-" + p.id, label: p.nom, onClick: () => choisirPose(p.id) })) },
+    { type: "liste", id: "exo", label: "Exercice", valeur: sim.exo, options: EXOS.map((e) => ({ valeur: e.id, label: e.label })), onChange: (v) => choisirExo(v) },
+    { type: "curseur", id: "roll", label: "Rotation de la main", min: -90, max: 90, pas: 5, valeur: 0,
+      format: (v) => v === 0 ? "0°" : `${v > 0 ? "+" : "−"}${Math.abs(v)}°`, onInput: (v) => { sim.roll = v; } },
+    { type: "curseur", id: "heure", label: "Heure", min: 19, max: 30, pas: 1 / 60, valeur: H_DEPART, retour: "Revenir à 22 h 45",
+      format: (v) => v < 24 ? fmtHeure(v) : `${fmtHeure(v)} · le 16`, onInput: (v) => { if (!pilote) sim.h = v; } },
+    { type: "curseur", id: "vitesse", label: "Vitesse du temps", min: 0, max: 4, pas: 1, valeur: 2, format: fmtVitesse },
+    { type: "bascule", id: "main", label: "Main", actif: true },
+    { type: "bascule", id: "uneheure", label: "1 h = 15°", actif: false },
+    { type: "bascule", id: "constel", label: "Constellations", actif: true },
+  ],
+  vues: [
+    { id: "iso", label: "3/4", pos: () => innerWidth < 760 ? [16, 15, 21] : [13.5, 10, 17], cible: () => innerWidth < 760 ? [0, 3.5, -3] : [0, 1.6, -2.5] },
+    { id: "nord", label: "Face au nord", immersif: true, pos: [0, 0, 0], cible: () => cibleVue("nord"), fov: () => champVue("nord"), fovMin: 15, fovMax: 110 },
+    { id: "sud", label: "Face au sud", immersif: true, pos: [0, 0, 0], cible: () => cibleVue("sud"), fov: () => champVue("sud"), fovMin: 15, fovMax: 110 },
+  ],
+  apercu: { titre: "La main comme rapporteur" },
+  aide: "3/4 : glisser pour tourner autour, molette ou pincer pour zoomer · Face au… : vous êtes l'observateur, glisser pour viser, molette ou pincer pour élargir le champ · Cliquer un élément : l'expliquer",
+  intro: () => intro(),
+});
+
+// ---------- Fond et éclairage ----------
+S.ciel.visible = false;                       // le ciel de fond aléatoire cède la place à la vraie carte
+S.scene.environmentIntensity = 0.25;
+S.lumieres.contre.intensity = 0;
+S.scene.add(S.camera);                        // la main libre est accrochée à la caméra dans les vues « Face au… »
+const parLesYeux = () => S.camera.position.length() < 0.05;
+
+// uniforms partagés par les étoiles et les lignes du ciel
+const U = { sous: { value: 0.15 } };          // visibilité de ce qui est sous l'horizon (de l'extérieur : estompé ; par les yeux : caché)
+const FONDU = "mix(sous, 1.0, smoothstep(-0.08, 0.08, w.y))";
+function matLigne(couleur, opacite) {
+  return new THREE.ShaderMaterial({
+    uniforms: { couleur: { value: new THREE.Color(couleur) }, opacite: { value: opacite }, sous: U.sous },
+    vertexShader: `uniform float sous; varying float vA;
+      void main() { vec4 w = modelMatrix * vec4(position, 1.0); vA = ${FONDU}; gl_Position = projectionMatrix * viewMatrix * w; }`,
+    fragmentShader: `uniform vec3 couleur; uniform float opacite; varying float vA;
+      void main() { float a = opacite * vA; if (a < 0.003) discard; gl_FragColor = vec4(couleur, a);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false,
+  });
+}
+const ligne = (pts, couleur, op) => new THREE.Line(new THREE.BufferGeometry().setFromPoints(pts), matLigne(couleur, op));
+/** Ligne dont on change les points à chaque image (n points au plus). */
+function ligneMobile(n, couleur, op, parent = S.scene) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(n * 3), 3));
+  const l = new THREE.Line(g, matLigne(couleur, op)); l.frustumCulled = false; parent.add(l);
+  l.poser = (pts) => {
+    const a = g.attributes.position;
+    pts.forEach((p, i) => a.setXYZ(i, p.x, p.y, p.z));
+    g.setDrawRange(0, pts.length); a.needsUpdate = true;
+  };
+  return l;
+}
+/** Position d'une étoile dans le repère de la voûte (qui tourne). */
+const surVoute = (ad, dec, r = R) => new THREE.Vector3(Math.cos(dec * DEG) * Math.cos(ad * DEG), Math.sin(dec * DEG), -Math.cos(dec * DEG) * Math.sin(ad * DEG)).multiplyScalar(r);
+/** Position dans le repère de la sphère (fixe) : déclinaison et angle horaire. */
+const surSphere = (dec, H, r = R) => new THREE.Vector3(Math.cos(dec * DEG) * Math.cos(H * DEG), Math.sin(dec * DEG), Math.cos(dec * DEG) * Math.sin(H * DEG)).multiplyScalar(r);
+
+// ---------- Sphère céleste, orientée pour Rouvroy ----------
+const sphere = new THREE.Group(), voute = new THREE.Group();
+sphere.add(voute); S.scene.add(sphere);
+{
+  const p = LAT * DEG;
+  const A = new THREE.Vector3(0, Math.cos(p), Math.sin(p));   // équateur céleste au méridien sud
+  const C = new THREE.Vector3(0, Math.sin(p), -Math.cos(p));  // pôle nord céleste
+  const B = new THREE.Vector3(-1, 0, 0);                      // équateur céleste à l'ouest
+  sphere.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(A, C, B));
+  sphere.updateMatrixWorld(true);
+}
+/** Direction (vecteur unitaire, repère du lieu) d'un astre d'ascension droite ad et de déclinaison dec, à l'heure h. */
+const direction = (ad, dec, h = sim.h) => surSphere(dec, tsl(h) - ad, 1).applyQuaternion(sphere.quaternion);
+const hauteurDe = (u) => Math.asin(u.y) / DEG;
+
+// ---------- Les étoiles : la vraie carte du ciel, précessée pour 2027 ----------
+const CAT = ETOILES.map(([ad, dec, m, bv, hip]) => { const [a, d] = precession(ad, dec); return { ad: a, dec: d, m, bv, hip }; });
+const ETOILE = Object.fromEntries(Object.entries(HIP).map(([nom, hip]) => [nom, { nom, ...CAT.find((e) => e.hip === hip) }]));
+{
+  const n = CAT.length, pos = new Float32Array(n * 3), col = new Float32Array(n * 3), mag = new Float32Array(n);
+  CAT.forEach(({ ad, dec, m, bv }, i) => {
+    pos.set(surVoute(ad, dec, R * 0.99).toArray(), i * 3);
+    const c = teinteBV(bv); col.set([c.r, c.g, c.b], i * 3);
+    mag[i] = m;
+  });
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(pos, 3));
+  g.setAttribute("teinte", new THREE.BufferAttribute(col, 3));
+  g.setAttribute("mag", new THREE.BufferAttribute(mag, 1));
+  const etoiles = new THREE.Points(g, new THREE.ShaderMaterial({
+    uniforms: U,
+    vertexShader: `attribute float mag; attribute vec3 teinte; uniform float sous; varying vec3 vC; varying float vA;
+      void main() {
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        vA = clamp(1.3 - 0.16 * mag, 0.4, 1.0) * ${FONDU}; vC = teinte;
+        gl_PointSize = max(2.6, 11.0 - 1.7 * mag);
+        gl_Position = projectionMatrix * viewMatrix * w;
+      }`,
+    fragmentShader: `varying vec3 vC; varying float vA;
+      void main() {
+        float d = length(gl_PointCoord - 0.5) * 2.0; if (d > 1.0) discard;
+        float c = pow(1.0 - d, 1.6) + 0.6 * (1.0 - smoothstep(0.0, 0.35, d));   // halo doux et cœur net
+        gl_FragColor = vec4(vC, min(1.0, c) * vA * 1.4);
+        #include <colorspace_fragment>
+      }`,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+  }));
+  etoiles.frustumCulled = false;
+  voute.add(etoiles);
+}
+// tracés et noms des constellations
+const constellations = new THREE.Group(); voute.add(constellations);
+{
+  const pts = [];
+  for (const t of TRACES) for (let i = 0; i + 3 < t.length; i += 2) {
+    const [a1, d1] = precession(t[i], t[i + 1]), [a2, d2] = precession(t[i + 2], t[i + 3]);
+    pts.push(surVoute(a1, d1, R * 0.992), surVoute(a2, d2, R * 0.992));
+  }
+  constellations.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), matLigne(0x8b9ab0, 0.45)));
+}
+function texteSprite(txt) {
+  const cv = document.createElement("canvas"), ctx = cv.getContext("2d"), H = 64;
+  ctx.font = `${H * 0.6}px Arial`;
+  cv.width = Math.ceil(ctx.measureText(txt).width) + 16; cv.height = H;
+  ctx.font = `${H * 0.6}px Arial`; ctx.fillStyle = "#c4d0e0"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.fillText(txt, cv.width / 2, H / 2);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, opacity: 0.6, depthWrite: false }));
+  s.scale.set(0.36 * cv.width / H, 0.36, 1);
+  return s;
+}
+const nomsConst = CONSTELLATIONS.filter((c) => c[3] <= 2).map(([nom, ad, dec]) => {
+  const [a, d] = precession(ad, dec);
+  const s = texteSprite(nom); s.position.copy(surVoute(a, d, R * 0.97)); constellations.add(s);
+  return s;
+});
+
+// ---------- Sol et horizon ----------
+const sol = S.part("horizon", "Horizon", {
+  etiquette: false,
+  texte: "La ligne où le ciel rencontre le sol. Les hauteurs se mesurent à partir d'elle : 0° sur l'horizon, 90° au zénith, juste au-dessus de la tête. Pour mesurer une hauteur, on pose le bas du premier poing sur l'horizon et on empile les poings jusqu'à l'étoile.",
+  chiffres: "Horizon : 0° · zénith : 90°, soit 9 poings · de l'horizon nord à l'horizon sud en passant par le zénith : 180°",
+});
+{
+  const bol = S.add(sol, mesh(new THREE.SphereGeometry(R, 72, 18, 0, 2 * Math.PI, Math.PI / 2, Math.PI / 2), M.sol()));
+  bol.material.side = THREE.BackSide;            // vu de l'intérieur : le paysage sous l'horizon
+  bol.renderOrder = -2;
+  const disque = S.add(sol, mesh(new THREE.CircleGeometry(Math.sqrt(R * R - Y_SOL * Y_SOL), 96).rotateX(-Math.PI / 2), M.sol(), 0, Y_SOL, 0));
+  disque.renderOrder = -2;
+}
+S.scene.add(ligne(Array.from({ length: 129 }, (_, i) => new THREE.Vector3(Math.cos(i / 64 * Math.PI) * R * 0.995, 0.01, Math.sin(i / 64 * Math.PI) * R * 0.995)), 0xc4d0e0, 0.55));
+for (const [nom, x, z] of [["Nord", 0, -1], ["Est", 1, 0], ["Sud", 0, 1], ["Ouest", -1, 0]]) {
+  S.label(nom, () => new THREE.Vector3(x * R * 0.97, 0.15, z * R * 0.97), { partId: "horizon" });
+}
+
+// ---------- La Polaire ----------
+const pPolaire = S.part("polaire", "Polaire", {
+  etiquette: false, parent: voute,
+  texte: "L'étoile brillante la plus proche du pôle nord céleste, le point autour duquel tourne tout le ciel. Elle semble immobile et indique le nord. Sa hauteur au-dessus de l'horizon est égale à la latitude du lieu : à Rouvroy, cinq poings.",
+  chiffres: "Magnitude 2,0 · à 0,6° du pôle nord céleste en 2027 · hauteur à Rouvroy : 49,0° à 50,3° selon l'heure, pôle à 49,6°",
+  extra: () => `<p class="spec">À ${fmtHeure(sim.h)} : Polaire à ${fmt(hauteurDe(direction(ETOILE.Polaire.ad, ETOILE.Polaire.dec)), 1)}° au-dessus de l'horizon nord.</p>`,
+});
+{
+  const P = ETOILE.Polaire;
+  const c = S.add(pPolaire, mesh(new THREE.SphereGeometry(0.3, 12, 8), M.lumineux(0xffffff, 0)));
+  c.position.copy(surVoute(P.ad, P.dec, R * 0.99));
+}
+
+// ---------- Étiquettes des étoiles des exercices ----------
+const NOMS_VISIBLES = () => {
+  const e = exo(sim.exo), s = new Set(["Polaire"]);
+  if (e.a && e.a !== "horizon") s.add(e.a);
+  if (e.b) s.add(e.b);
+  if (S.state.uneheure) { s.add("Dubhe"); s.add("Alnilam"); }
+  return s;
+};
+for (const nom of Object.keys(ETOILE)) {
+  const et = ETOILE[nom];
+  S.label(nom, () => direction(et.ad, et.dec).multiplyScalar(R), {
+    partId: nom === "Polaire" ? "polaire" : undefined, lumiere: true,
+    visible: () => NOMS_VISIBLES().has(nom) && direction(et.ad, et.dec).y > 0.01,
+  });
+}
+
+// =====================================================================
+//  UNE HEURE = 15° : horloge de la Polaire et équateur gradué en heures
+// =====================================================================
+const groupeHeure = new THREE.Group(); sphere.add(groupeHeure);
+let fuseaux;
+const pCadran = S.part("cadran", "Horloge de la Polaire", {
+  etiquette: false, parent: groupeHeure,
+  texte: "Le ciel tourne autour du pôle, tout près de la Polaire, comme l'aiguille d'une horloge qui ferait un tour en un peu moins de 24 heures, à l'envers : 360° ÷ 24 h ≈ 15° par heure. Plus une étoile est proche de la Polaire, plus son cercle est petit : en une heure, Dubhe tourne bien de 15° autour du pôle, mais ne parcourt que 7° sur le ciel.",
+  chiffres: "24 rayons de 15° · un tour en 23 h 56 min · Dubhe : 7,1° d'arc par heure, Alnilam : 15°",
+});
+const pEquateur = S.part("equateur", "Équateur céleste", {
+  etiquette: false, parent: groupeHeure,
+  texte: "Le prolongement de l'équateur terrestre sur le ciel. Les étoiles qui en sont proches, comme la ceinture d'Orion, décrivent le plus grand des cercles : elles avancent de 15° par heure, un poing et demi. C'est sur elles que la règle « 1 h = 15° » se vérifie à la main.",
+  chiffres: "Graduations toutes les 15°, soit toutes les heures · 1° = 4 min · une Lune (0,5°) = 2 min",
+});
+{
+  // horloge : 24 rayons depuis le pôle et le cercle où passe Dubhe (déclinaison 61,6° en 2027)
+  const pts = [];
+  for (let k = 0; k < 24; k++) pts.push(surSphere(89.4, k * 15), surSphere(56, k * 15));
+  const rayons = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), matLigne(COULEURS.etoile, 0.28));
+  groupeHeure.add(rayons);
+  // vus de l'extérieur, les rayons se prolongent en 24 fuseaux de 15°, comme les quartiers d'une orange
+  const fus = [];
+  for (let k = 0; k < 24; k++) for (let d = 56; d > -60; d -= 4) fus.push(surSphere(d, k * 15), surSphere(d - 4, k * 15));
+  fuseaux = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(fus), matLigne(COULEURS.etoile, 0.16));
+  groupeHeure.add(fuseaux);
+  const cercle = Array.from({ length: 145 }, (_, i) => surSphere(61.6, i * 2.5));
+  groupeHeure.add(ligne(cercle, COULEURS.etoile, 0.35));
+  // surface cliquable de l'horloge
+  const disque = S.add(pCadran, mesh(new THREE.SphereGeometry(R * 0.985, 48, 8, 0, 2 * Math.PI, 0, 34 * DEG), M.lumineux(COULEURS.etoile, 0.035)));
+  disque.material.side = THREE.DoubleSide;
+  // équateur céleste, graduation à chaque heure
+  groupeHeure.add(ligne(Array.from({ length: 145 }, (_, i) => surSphere(0, i * 2.5)), 0x8b9ab0, 0.7));
+  const tics = [];
+  for (let k = 0; k < 24; k++) tics.push(surSphere(-1.6, k * 15), surSphere(1.6, k * 15));
+  groupeHeure.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(tics), matLigne(0xc4d0e0, 0.8)));
+  const bande = S.add(pEquateur, mesh(new THREE.SphereGeometry(R * 0.985, 96, 2, 0, 2 * Math.PI, Math.PI / 2 - 1.6 * DEG, 3.2 * DEG), M.lumineux(0x8b9ab0, 0.03)));
+  bande.material.side = THREE.DoubleSide;
+}
+const versMonde = (v) => v.clone().applyQuaternion(sphere.quaternion);
+S.label("1 h = 15°", () => versMonde(surSphere(-4, -7.5)), { partId: "equateur", lumiere: true, visible: () => S.state.uneheure });
+S.label("1 h = 15° autour de la Polaire", () => versMonde(surSphere(53, 180 - 7.5)), { partId: "cadran", lumiere: true, visible: () => S.state.uneheure });
+// trajets d'une heure : Dubhe (près du pôle) et Alnilam (sur l'équateur), depuis l'heure de départ
+const arcHeure = { Dubhe: ligneMobile(40, COULEURS.ambre, 0.95), Alnilam: ligneMobile(40, COULEURS.ambre, 0.95) };
+const rayonsDubhe = ligneMobile(3, COULEURS.ambre, 0.6);
+const marques = {};
+for (const nom of ["Dubhe", "Alnilam"]) {
+  const m = new THREE.Mesh(new THREE.RingGeometry(0.1, 0.14, 32), M.lumineux(COULEURS.ambre, 0.9));
+  S.scene.add(m); marques[nom] = m;
+}
+const hDepartHeure = () => sim.exo === "heure" ? sim.h0 : sim.h;
+function trajetHeure(nom) {
+  const et = ETOILE[nom], h0 = hDepartHeure();
+  return Array.from({ length: 31 }, (_, i) => direction(et.ad, et.dec, h0 + i / 30).multiplyScalar(R * 0.985));
+}
+const finHeure = (nom) => direction(ETOILE[nom].ad, ETOILE[nom].dec, hDepartHeure() + 1).multiplyScalar(R * 0.985);
+S.label("Dubhe dans 1 h", () => finHeure("Dubhe"), { lumiere: true, visible: () => S.state.uneheure && finHeure("Dubhe").y > 0.1 });
+S.label("Alnilam dans 1 h", () => finHeure("Alnilam"), { lumiere: true, visible: () => (S.state.uneheure || sim.exo === "heure") && finHeure("Alnilam").y > 0.1 });
+
+// =====================================================================
+//  L'OBSERVATEUR ET SA MAIN
+// =====================================================================
+// porteur : repère du regard (x à droite, y en haut, −z vers le point visé), centré sur l'œil.
+// La main y est posée à D, tournée de « roll » autour de l'axe du regard.
+const porteur = new THREE.Group(); S.scene.add(porteur);
+const tenue = new THREE.Group(); tenue.position.z = -D; porteur.add(tenue);   // tourne avec la main
+const pMain = S.part("main", "Main tendue", { etiquette: false, parent: tenue, texte: "", chiffres: "" });
+const plan = new THREE.PlaneGeometry(2 * E * CM, 2 * E * CM);
+const matMain = M.lumineux(0xffffff, 1);      // silhouette à contre-jour : même rendu dans toutes les directions
+matMain.transparent = true; matMain.depthWrite = false; matMain.alphaTest = 0.02;
+const main = new THREE.Mesh(plan, matMain); tenue.add(main);   // le dessin : un carré de 36 cm, en grande partie transparent
+// pour le clic : la silhouette seule (formes de la pose, sans le poignet), invisible
+const matCible = M.lumineux(0xffffff, 0);
+function cibleMain(p) {
+  const sh = [];
+  for (const f of p.formes.slice(1)) {
+    const s = new THREE.Shape();
+    if (f.t === "bloc") {
+      const { x0, y0, x1, y1, r } = f;
+      s.moveTo(x0 + r, y0); s.lineTo(x1 - r, y0); s.absarc(x1 - r, y0 + r, r, -Math.PI / 2, 0);
+      s.lineTo(x1, y1 - r); s.absarc(x1 - r, y1 - r, r, 0, Math.PI / 2);
+      s.lineTo(x0 + r, y1); s.absarc(x0 + r, y1 - r, r, Math.PI / 2, Math.PI);
+      s.lineTo(x0, y0 + r); s.absarc(x0 + r, y0 + r, r, Math.PI, 1.5 * Math.PI);
+    } else if (f.t === "bosse") s.absarc(f.x, f.y, f.r, 0, 2 * Math.PI);
+    else {
+      const phi = Math.atan2(f.y - f.by, f.x - f.bx), d = Math.hypot(f.x - f.bx, f.y - f.by);
+      const al = Math.acos(Math.min(1, Math.max(-1, (f.rb - f.rt) / d)));
+      s.absarc(f.bx, f.by, f.rb, phi + al, phi + 2 * Math.PI - al);
+      s.absarc(f.x, f.y, f.rt, phi - al, phi + al);
+    }
+    sh.push(s);
+  }
+  S.viderElement(pMain);
+  S.add(pMain, new THREE.Mesh(new THREE.ShapeGeometry(sh, 6).scale(CM, CM, CM), matCible));
+}
+main.renderOrder = 10;
+// les deux Lunes du petit doigt : 0,52° chacune
+const lunes = new THREE.Group(); tenue.add(lunes);
+{
+  const r = Math.tan(0.26 * DEG) * D;
+  for (const x of [-1, 1]) {
+    const l = new THREE.Mesh(new THREE.CircleGeometry(r, 40), M.lumineux(0xe4e8ee, 1));
+    l.position.set(x * r * 1.02, 1.6 * CM, 0.002); l.renderOrder = 11; lunes.add(l);
+  }
+}
+// accolade de mesure, en avant de la main
+const accolade = ligneMobile(6, COULEURS.ambre, 1, tenue);
+accolade.renderOrder = 12; accolade.material.depthTest = false;
+// manche (de l'épaule au poignet) : on le voit en bas de l'écran dans les vues « Face au… »
+const EPAULE = new THREE.Vector3(0.17, -0.21, -0.02);
+const manche = new THREE.Mesh(new THREE.CylinderGeometry(0.034, 0.05, 1, 24, 1, true), M.lumineux(0x121826, 1));
+manche.material.side = THREE.DoubleSide; manche.renderOrder = 9; porteur.add(manche);
+
+// gabarits : les poings déjà posés, en contour
+const gabarits = Array.from({ length: 4 }, () => {
+  const g = new THREE.Group(), t = new THREE.Group(); t.position.z = -D; g.add(t);
+  const mat = M.lumineux(0xffffff, 0.999); mat.depthWrite = false;
+  const m = new THREE.Mesh(plan, mat);
+  m.renderOrder = 8; t.add(m); g.visible = false; S.scene.add(g);
+  return { g, t, m };
+});
+
+// mannequin (vu de l'extérieur)
+const pObs = S.part("observateur", "Observateur", {
+  etiquette: false,
+  texte: "Il tend le bras bien droit et ferme un œil pour viser. Bras tendu, sa main est à environ 57 cm de son œil : à cette distance, un objet de 1 cm couvre 1°. Les grands bras portent en général de grandes mains : l'angle couvert varie peu d'un adulte à l'autre.",
+  chiffres: "Œil au centre de la sphère céleste · main entre 57 et 65 cm de l'œil · le poing couvre de 8 à 12° selon les personnes",
+});
+const corps = new THREE.Group(); S.scene.add(corps);
+const brasObs = S.add(pObs, mesh(new THREE.CylinderGeometry(0.04, 0.05, 1, 12), M.peinture()));
+{
+  const mat = () => M.peinture();
+  const ajoute = (m) => { S.add(pObs, m); corps.add(m); return m; };
+  for (const s of [-1, 1]) ajoute(mesh(new THREE.CylinderGeometry(0.075, 0.065, 0.85, 12), mat(), s * 0.1, Y_SOL + 0.43, 0.04));
+  ajoute(mesh(new THREE.CylinderGeometry(0.2, 0.17, 0.65, 16), mat(), 0, -0.52, 0.06));
+  ajoute(mesh(new THREE.SphereGeometry(0.115, 20, 14), mat(), 0, 0.02, 0.08));
+  const g = ajoute(mesh(new THREE.CylinderGeometry(0.045, 0.04, 0.6, 12), mat(), -0.25, -0.5, 0.06));
+  g.rotation.z = -0.12;
+}
+S.label("Observateur", () => new THREE.Vector3(0, 0.45, 0), { partId: "observateur", visible: () => !parLesYeux() });
+
+// éventails des angles (vus de l'extérieur) : de l'œil jusqu'à la voûte, par les bords de chaque main
+const NA = 16;
+const eventails = Array.from({ length: 5 }, (_, k) => {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.BufferAttribute(new Float32Array(NA * 9), 3));
+  const m = new THREE.Mesh(g, M.lumineux(COULEURS.ambre, k % 2 ? 0.1 : 0.17));
+  m.frustumCulled = false; m.renderOrder = 5; S.scene.add(m);
+  const arc = ligneMobile(NA + 1, COULEURS.ambre, 0.95);
+  const bords = ligneMobile(3, COULEURS.ambre, 0.5);
+  const e = { m, arc, bords, milieu: new THREE.Vector3(), texte: "", actif: false };
+  e.lbl = S.label("", () => e.milieu, { lumiere: true, visible: () => e.actif && !parLesYeux() && S.state.main });
+  return e;
+});
+// l'écart vrai entre les deux étoiles de l'exercice, sur la voûte
+const vraie = ligneMobile(41, COULEURS.etoile, 0.9);
+
+// =====================================================================
+//  PLACEMENT DE LA MAIN
+// =====================================================================
+const Y = new THREE.Vector3(0, 1, 0);
+/** Repère du regard vers c : droite, haut (vers le zénith), arrière. */
+function repere(c) {
+  const droite = new THREE.Vector3().crossVectors(c, Y);
+  if (droite.lengthSq() < 1e-6) droite.set(1, 0, 0);
+  droite.normalize();
+  const haut = new THREE.Vector3().crossVectors(droite, c).normalize();
+  return { droite, haut, q: new THREE.Quaternion().setFromRotationMatrix(new THREE.Matrix4().makeBasis(droite, haut, c.clone().negate())) };
+}
+/** Pose d'une main entre deux directions u0 et u1 : centre, rotation autour du regard (doigts vers le haut). */
+function poseEntre(u0, u1) {
+  const c = u0.clone().add(u1).normalize(), { droite, haut, q } = repere(c);
+  const t = u1.clone().sub(u0);
+  let roll = Math.atan2(t.dot(haut), t.dot(droite));
+  // des deux sens possibles, garder les doigts vers le haut et à gauche : le bras vient d'en bas à droite
+  const score = (r) => 0.45 * Math.sin(r) + Math.cos(r);
+  if (score(roll + Math.PI) > score(roll)) roll += Math.PI;
+  roll = Math.atan2(Math.sin(roll), Math.cos(roll));
+  return { c, q, roll };
+}
+/** Les mains de l'exercice : segments successifs de la mesure, de a vers b. */
+function mesuresExo(e) {
+  const p = pose(e.pose);
+  if (e.libre) return null;
+  let a, b;
+  if (e.id === "heure") { a = direction(ETOILE.Alnilam.ad, ETOILE.Alnilam.dec, sim.h0); b = direction(ETOILE.Alnilam.ad, ETOILE.Alnilam.dec, sim.h0 + 1); }
+  else {
+    b = direction(ETOILE[e.b].ad, ETOILE[e.b].dec);
+    a = e.a === "horizon" ? new THREE.Vector3(b.x, 0, b.z).normalize() : direction(ETOILE[e.a].ad, ETOILE[e.a].dec);
+  }
+  const sep = ecart(a, b), th = p.angle, segs = [];
+  if (!e.n || e.n === 1) segs.push([versA(a, b, (sep - th) / 2), versA(a, b, (sep + th) / 2)]);
+  else for (let i = 0; i < e.n; i++) segs.push([versA(a, b, i * th), versA(a, b, (i + 1) * th)]);
+  return { a, b, sep, segs };
+}
+
+/** Point de la main (en cm, repère de la pose) exprimé dans le repère du porteur. */
+function pointMain(xcm, ycm, roll, z = -D) {
+  const x = xcm * CM, y = ycm * CM, c = Math.cos(roll), s = Math.sin(roll);
+  return new THREE.Vector3(x * c - y * s, x * s + y * c, z);
+}
+function poserManche(roll, p) {
+  const w = pointMain(p.coude[0], p.coude[1], roll), d = w.clone().sub(EPAULE);
+  manche.position.copy(EPAULE).addScaledVector(d, 0.5);
+  manche.quaternion.setFromUnitVectors(Y, d.clone().normalize());
+  manche.scale.set(1, d.length(), 1);
+}
+const _v = new THREE.Vector3();
+/** Met un éventail entre l'œil et la voûte, par les deux bords d'une main (repère : objet qui porte la main). */
+function poserEventail(e, objet, roll, p, texte) {
+  const d0 = objet.localToWorld(pointMain(p.p0[0], p.p0[1], roll)).normalize();
+  const d1 = objet.localToWorld(pointMain(p.p1[0], p.p1[1], roll)).normalize();
+  const ang = ecart(d0, d1), pos = e.m.geometry.attributes.position, pts = [];
+  for (let i = 0; i <= NA; i++) pts.push(versA(d0, d1, ang * i / NA).multiplyScalar(R * 0.98));
+  for (let i = 0; i < NA; i++) { pos.setXYZ(i * 3, 0, 0, 0); pos.setXYZ(i * 3 + 1, pts[i].x, pts[i].y, pts[i].z); pos.setXYZ(i * 3 + 2, pts[i + 1].x, pts[i + 1].y, pts[i + 1].z); }
+  pos.needsUpdate = true;
+  e.arc.poser(pts); e.bords.poser([pts[0], new THREE.Vector3(), pts[NA]]);
+  e.milieu.copy(versA(d0, d1, ang / 2)).multiplyScalar(R * 1.03);
+  if (e.texte !== texte) { e.texte = texte; e.lbl.el.textContent = texte; }
+  e.actif = true;
+}
+function cacherEventail(e) { e.actif = false; e.m.visible = e.arc.visible = e.bords.visible = false; }
+
+// étiquette de la main (vue par les yeux) et des gabarits
+let texteMain = "";
+const lblMain = S.label("", () => tenue.localToWorld(new THREE.Vector3(0, (pose(sim.pose).haut + 1.6) * CM, 0)),
+  { partId: "main", lumiere: true, visible: () => S.state.main && parLesYeux() });
+const lblGab = gabarits.map((gb, k) => S.label("", () => gb.t.localToWorld(new THREE.Vector3(pose(sim.pose).p1[0] * CM, 2.2 * CM, 0)),
+  { lumiere: true, visible: () => gb.g.visible && parLesYeux() }));
+
+// =====================================================================
+//  CHOIX DE LA MESURE ET DE L'EXERCICE
+// =====================================================================
+let demarre = false, heureParExo = false;
+function choisirPose(id) {
+  sim.pose = id;
+  const p = pose(id);
+  matMain.map = p.tex; matMain.needsUpdate = true;
+  for (const gb of gabarits) { gb.m.material.map = p.texG; gb.m.material.needsUpdate = true; }
+  lunes.visible = id === "petit";
+  pMain.nom = p.nom;
+  cibleMain(p);
+  pMain.texte = p.texte; pMain.chiffres = p.chiffres;
+  // accolade : d'un bord à l'autre, petits traits aux extrémités
+  const [x0, y0] = p.p0, [x1, y1] = p.p1, k = 0.9 * CM;
+  accolade.poser([new THREE.Vector3(x0 * CM, y0 * CM - k, 0.003), new THREE.Vector3(x0 * CM, y0 * CM + k, 0.003), new THREE.Vector3(x0 * CM, y0 * CM, 0.003),
+    new THREE.Vector3(x1 * CM, y1 * CM, 0.003), new THREE.Vector3(x1 * CM, y1 * CM + k, 0.003), new THREE.Vector3(x1 * CM, y1 * CM - k, 0.003)]);
+  // une main choisie à la main remet l'exercice en « main libre » si elle ne lui correspond pas
+  const e = exo(sim.exo);
+  if (!e.libre && e.pose !== id) S.regler("exo", "libre");
+  else if (e.id === "lune" && id !== "petit") S.regler("exo", "libre");
+  for (const q of POSES) document.getElementById("r-m-" + q.id)?.setAttribute("aria-pressed", String(q.id === id));
+  dessinerEncart(true);
+  S.refreshInfo();
+}
+function choisirExo(id) {
+  sim.exo = id;
+  const e = exo(id);
+  if (e.pose && e.pose !== sim.pose) choisirPose(e.pose);
+  if (e.h && demarre) { sim.h = e.h; S.regler("vitesse", 0); }   // étoiles bien placées, ciel quasi immobile
+  if (id === "heure" && demarre && S.state.vitesse === 0) S.regler("vitesse", 2);   // 1° par seconde : l'heure passe en 15 s
+  if (id === "heure") { sim.h0 = sim.h; if (!S.state.uneheure) { S.regler("uneheure", true); heureParExo = true; } }
+  else if (heureParExo) { S.regler("uneheure", false); heureParExo = false; }
+  S.activerCommande("roll", !!e.libre);
+  if (demarre && e.vue) S.vue(e.vue);
+  S.refreshInfo();
+}
+/** Point visé par les vues « Face au… » : le milieu de l'exercice s'il est de ce côté, sinon un point par défaut. */
+function cibleVue(cote) {
+  const e = exo(sim.exo), m = mesuresExo(e);
+  if (m && e.vue === cote) {
+    const s = m.segs, c = s[0][0].clone().add(s[s.length - 1][1]).normalize();
+    // on vise un peu au-dessus : la main et son étiquette passent sous l'encart, en haut à droite
+    return versA(c, Y, champVue(cote) * 0.1).multiplyScalar(R);
+  }
+  const az = cote === "nord" ? 0 : 180, h = cote === "nord" ? 32 : 28;
+  return new THREE.Vector3(Math.sin(az * DEG) * Math.cos(h * DEG), Math.sin(h * DEG), -Math.cos(az * DEG) * Math.cos(h * DEG)).multiplyScalar(R);
+}
+function champVue(cote) {
+  const e = exo(sim.exo), f = e.vue === cote && !e.libre ? e.fov : 75;
+  return innerWidth < 760 ? Math.min(110, f * 1.6) : f;   // écran de téléphone, étroit : on élargit le champ
+}
+
+// =====================================================================
+//  TEXTES
+// =====================================================================
+const heuresPour = (ang) => ang / 15.041;   // durée (heures) pour que le ciel tourne d'un angle (degrés)
+function blocExo() {
+  const e = exo(sim.exo), p = pose(sim.pose), m = mesuresExo(e);
+  if (e.libre) {
+    return `<div class="eyebrow">${e.id === "lune" ? "La Lune et le petit doigt" : "Main libre"}</div>
+      <p>${e.texte}</p>
+      <p class="spec">${p.nom} ≈ ${fmt(p.angle)}° · une étoile proche de l'équateur céleste avance de ${fmt(p.angle)}° en ${fmtDuree(heuresPour(p.angle))}</p>`;
+  }
+  if (e.id === "heure") {
+    const et = ETOILE.Alnilam, ecoule = sim.h - sim.h0;
+    const ang = ecart(direction(et.ad, et.dec, sim.h0), direction(et.ad, et.dec));
+    return `<div class="eyebrow">Une heure de rotation</div>
+      <p>Alnilam, l'étoile du milieu de la ceinture d'Orion, est presque sur l'équateur céleste. À ${fmtHeure(sim.h0)}, elle est sur une corne de la main ; la main reste fixe et le ciel tourne. Une heure plus tard, Alnilam atteint l'autre corne : 15° en une heure, 1° toutes les 4 minutes.</p>
+      <p class="spec">${ecoule >= 0 ? `Écoulé : ${fmtDuree(ecoule)} · Alnilam a tourné de ${fmt(ang, 1)}°, soit ${fmt(ang / 10, 1)} poing` : "Avancez l'heure pour voir Alnilam traverser la main"}</p>`;
+  }
+  const tout = e.n > 1 ? `${e.n} ${p.court}s` : p.court;
+  const mesure = e.n > 1 ? e.n * p.angle : p.angle;
+  const nomA = e.a === "horizon" ? "Horizon" : e.a;
+  return `<div class="eyebrow">Exercice · ${nomA} → ${e.b}</div>
+    <p>${e.texte}</p>
+    <p class="spec">${e.id === "polaire" ? "Hauteur réelle" : "Écart réel"} : ${fmt(m.sep, 1)}° · ${tout} ≈ ${fmt(mesure)}°</p>`;
+}
+function intro() {
+  return `
+    <div class="eyebrow">Une main, un rapporteur</div>
+    ${legende([
+      { couleur: COULEURS.etoile, texte: "Tendre le bras bien droit et fermer un œil : la main est alors entre 57 et 65 cm de l'œil." },
+      { couleur: COULEURS.ambre, texte: "Le petit doigt couvre 1°, le pouce 2°, trois doigts 5°, le poing 10°, l'index et le petit doigt écartés (les « cornes ») 15° et la main grande ouverte 22 à 25°." },
+      { couleur: COULEURS.orange, texte: "La Terre tourne sur elle-même : le ciel semble faire un tour, 360°, en 24 h environ (23 h 56 min). 360 ÷ 24 = 15° par heure, 1° toutes les 4 minutes." },
+      { couleur: COULEURS.corail, texte: "D'un angle, on tire une durée : une étoile proche de l'équateur céleste (au-dessus de l'équateur terrestre, là où passe la ceinture d'Orion) qui a avancé de deux poings (20°) a mis 20 ÷ 15 ≈ 1 h 20." },
+    ])}
+    ${blocExo()}
+    <p class="spec">Bras et mains varient d'une personne à l'autre : étalonnez votre main sur la Grande Ourse (Merak–Dubhe 5,4°, Dubhe–Alkaid 25,7°).</p>`;
+}
+
+// =====================================================================
+//  ENCART : LES SIX MESURES
+// =====================================================================
+let cleEncart = "";
+function dessinerEncart(force = false) {
+  const ap = S.apercu, cv = ap.canvas;
+  // vu de l'extérieur, les éventails font office de rapporteur : l'encart ne sert que par les yeux
+  ap.el.style.display = parLesYeux() ? "" : "none";
+  const W = cv.clientWidth;
+  if (!W) { cleEncart = ""; return; }
+  const cle = [W, sim.pose].join("|");
+  if (!force && cle === cleEncart) return;
+  cleEncart = cle;
+  const H = Math.round(W * 0.72), dpr = Math.min(devicePixelRatio, 2);
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); cv.style.height = H + "px"; }
+  const ctx = cv.getContext("2d"); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+  const cw = W / 3, ch = H / 2, taille = Math.min(cw, ch - 18);
+  POSES.forEach((p, i) => {
+    const x = (i % 3) * cw, y = Math.floor(i / 3) * ch, on = p.id === sim.pose;
+    if (on) { ctx.fillStyle = rgba(COULEURS.accent, 0.14); ctx.strokeStyle = css(COULEURS.accent); ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.roundRect(x + 3, y + 3, cw - 6, ch - 6, 8); ctx.fill(); ctx.stroke(); }
+    // la pose, recadrée sur ±14 cm, et son accolade
+    const k = taille / 28, cx = x + cw / 2, cy = y + (ch - 18) / 2 + 4;
+    ctx.drawImage(p.toile, (E - 14) / (2 * E) * N_TEX, (E - 12) / (2 * E) * N_TEX, 28 / (2 * E) * N_TEX, 28 / (2 * E) * N_TEX, cx - taille / 2, cy - taille / 2, taille, taille);
+    const X = (u) => cx + u * k, Yp = (v) => cy - (v - 2) * k;
+    ctx.strokeStyle = css(COULEURS.ambre); ctx.lineWidth = 1.5; ctx.beginPath();
+    ctx.moveTo(X(p.p0[0]), Yp(p.p0[1]) - 4); ctx.lineTo(X(p.p0[0]), Yp(p.p0[1]) + 4);
+    ctx.moveTo(X(p.p0[0]), Yp(p.p0[1])); ctx.lineTo(X(p.p1[0]), Yp(p.p1[1]));
+    ctx.moveTo(X(p.p1[0]), Yp(p.p1[1]) - 4); ctx.lineTo(X(p.p1[0]), Yp(p.p1[1]) + 4); ctx.stroke();
+    ctx.fillStyle = on ? "#f6f9fd" : "#c4d0e0"; ctx.font = `${on ? "bold " : ""}${cw < 110 ? 11 : 12}px Arial`; ctx.textAlign = "center";
+    const val = `${p.id === "main" ? "22 à 25" : fmt(p.angle)}°`;
+    ctx.fillText(cw < 110 ? val : `${p.id === "main" ? "Main" : p.nom} · ${val}`, cx, y + ch - 8);
+  });
+  ap.legende.innerHTML = `<p>Bras tendu, chaque mesure et l'angle qu'elle couvre sur le ciel.</p>`;
+}
+
+// =====================================================================
+//  ANIMATION
+// =====================================================================
+let hPrec = -1, minutePrec = -1, introPrec = "";
+S.onFrame(({ dt }) => {
+  // le temps : la vitesse choisie, sur la nuit de 19 h à 6 h
+  if (S.state.anim && !S.reduced) {
+    sim.h += dt * VITESSES[S.state.vitesse] / 3600;
+    if (sim.h > 30) { sim.h = 19; if (sim.exo === "heure") sim.h0 = 19; }
+  }
+  if (Math.round(sim.h * 600) !== hPrec) { hPrec = Math.round(sim.h * 600); pilote = true; S.regler("heure", sim.h); pilote = false; }
+  const T = tsl(sim.h);
+  voute.rotation.y = -T * DEG;
+  voute.updateMatrixWorld(true);
+  constellations.visible = S.state.constel;
+  for (const n of nomsConst) n.visible = n.getWorldPosition(_v).y > 0.3;   // pas de nom sous l'horizon
+  const yeux = parLesYeux();
+  U.sous.value = yeux ? 0 : 0.06;
+  corps.visible = brasObs.visible = S.camera.position.length() > 1;   // pas de traversée pendant le trajet de la caméra
+  manche.visible = yeux;
+
+  const e = exo(sim.exo), p = pose(sim.pose), m = mesuresExo(e);
+  const montre = S.state.main;
+  // --- la main principale ---
+  if (e.libre) {
+    if (yeux) {
+      // accrochée à la caméra : elle suit le regard sans retard
+      if (porteur.parent !== S.camera) S.camera.add(porteur);
+      porteur.position.set(0, 0, 0); porteur.rotation.set(-5 * DEG, 0, 0);   // un peu sous le centre : l'encart occupe le haut
+      regardLibre.set(0, 0, -1).applyQuaternion(porteur.quaternion).applyQuaternion(S.camera.quaternion);
+    } else {
+      if (porteur.parent !== S.scene) S.scene.add(porteur);
+      if (regardLibre.lengthSq() < 0.5) regardLibre.set(0, Math.sin(32 * DEG), -Math.cos(32 * DEG));
+      porteur.position.set(0, 0, 0); porteur.quaternion.copy(repere(regardLibre).q);
+    }
+    tenue.rotation.z = sim.roll * DEG;
+  } else {
+    if (porteur.parent !== S.scene) S.scene.add(porteur);
+    const s = m.segs[m.segs.length - 1], pe = poseEntre(s[0], s[1]);
+    porteur.position.set(0, 0, 0); porteur.quaternion.copy(pe.q);
+    tenue.rotation.z = pe.roll;
+    regardLibre.copy(pe.c);
+  }
+  porteur.visible = montre;
+  porteur.updateMatrixWorld(true);
+  poserManche(tenue.rotation.z, p);
+
+  // --- gabarits : les poings déjà posés ---
+  gabarits.forEach((gb, k) => {
+    const s = m && m.segs.length > 1 && k < m.segs.length - 1 ? m.segs[k] : null;
+    gb.g.visible = !!s && montre && yeux;
+    if (!s) return;
+    const pe = poseEntre(s[0], s[1]);
+    gb.g.quaternion.copy(pe.q); gb.t.rotation.z = pe.roll; gb.g.updateMatrixWorld(true);
+  });
+
+  // --- éventails vus de l'extérieur ---
+  const nEv = m ? m.segs.length : 1;
+  eventails.forEach((ev, k) => {
+    if (yeux || !montre || k >= nEv) { cacherEventail(ev); return; }
+    ev.m.visible = ev.arc.visible = ev.bords.visible = true;
+    if (!m) { poserEventail(ev, porteur, tenue.rotation.z, p, `${p.nom} ≈ ${fmt(p.angle)}°`); return; }
+    const s = m.segs[k], pe = poseEntre(s[0], s[1]);
+    _o.quaternion.copy(pe.q); _o.updateMatrixWorld(true);
+    poserEventail(ev, _o, pe.roll, p, nEv > 1 ? `${fmt((k + 1) * p.angle)}°` : `${fmt(p.angle)}°`);
+  });
+
+  // --- écart réel entre les deux étoiles ---
+  vraie.visible = !!m && e.id !== "heure";
+  if (vraie.visible) vraie.poser(Array.from({ length: 41 }, (_, i) => versA(m.a, m.b, m.sep * i / 40).multiplyScalar(R * 0.985)));
+
+  // --- étiquette de la main ---
+  let t;
+  if (e.libre) t = e.id === "lune" ? "Petit doigt ≈ 1° : deux pleines Lunes" : `${p.nom} ≈ ${fmt(p.angle)}°`;
+  else if (e.id === "heure") t = "Cornes ≈ 15° = 1 h de rotation du ciel";
+  else if (e.id === "polaire") t = `Polaire à ${fmt(hauteurDe(m.b), 1)}° · 5 poings`;
+  else t = `${e.a} → ${e.b} : ${fmt(m.sep, 1)}° · ${e.n > 1 ? `${e.n} ${p.court}s` : p.court} ≈ ${fmt((e.n || 1) * p.angle)}°`;
+  if (t !== texteMain) { texteMain = t; lblMain.el.textContent = t; }
+
+  // --- une heure : horloge, trajets et marques ---
+  const heure = S.state.uneheure;
+  groupeHeure.visible = heure;
+  fuseaux.visible = !yeux;
+  rayonsDubhe.visible = arcHeure.Dubhe.visible = marques.Dubhe.visible = heure;
+  arcHeure.Alnilam.visible = marques.Alnilam.visible = heure || e.id === "heure";
+  if (heure || e.id === "heure") for (const nom of ["Dubhe", "Alnilam"]) {
+    if (!arcHeure[nom].visible) continue;
+    arcHeure[nom].poser(trajetHeure(nom));
+    marques[nom].position.copy(finHeure(nom)); marques[nom].lookAt(0, 0, 0);
+  }
+  if (heure) {
+    const pole = versMonde(new THREE.Vector3(0, R * 0.985, 0)), et = ETOILE.Dubhe;
+    rayonsDubhe.poser([direction(et.ad, et.dec, hDepartHeure()).multiplyScalar(R * 0.985), pole, finHeure("Dubhe")]);
+  }
+
+  // --- mannequin : il se tourne vers ce qu'il vise ---
+  if (!yeux) {
+    const az = Math.atan2(regardLibre.x, -regardLibre.z);
+    corps.rotation.y = -az;
+    const epaule = new THREE.Vector3(0.17, -0.21, 0).applyAxisAngle(Y, -az);
+    const poing = porteur.localToWorld(pointMain(p.coude[0], p.coude[1] + 4, tenue.rotation.z));
+    const d = poing.clone().sub(epaule);
+    brasObs.position.copy(epaule).addScaledVector(d, 0.5);
+    brasObs.quaternion.setFromUnitVectors(Y, d.clone().normalize());
+    brasObs.scale.set(1, d.length(), 1);
+  }
+
+  // --- fiche : mise à jour chaque minute de ciel ---
+  // fiche : relue toutes les 5 minutes de ciel, réécrite seulement si son texte a changé (lecteurs d'écran)
+  const cinq = Math.floor(sim.h * 12);
+  if (cinq !== minutePrec) {
+    minutePrec = cinq;
+    if (S.state.selected === "polaire") S.refreshInfo();
+    else if (!S.state.selected) { const t = intro(); if (t !== introPrec) { introPrec = t; S.refreshInfo(); } }
+  }
+  lblGab.forEach((l, k) => { const t = `${fmt((k + 1) * p.angle)}°`; if (l.el.textContent !== t) l.el.textContent = t; });
+  dessinerEncart();
+});
+const _o = new THREE.Object3D();
+
+choisirPose(sim.pose);
+choisirExo(sim.exo);
+S.start();
+demarre = true;   // après start() : son premier réglage de la liste ne doit pas changer de vue
+</script>
+</body>
+</html>
